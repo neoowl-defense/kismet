@@ -5,12 +5,12 @@
 #
 # The workspace deploy_kismet.ps1 builds the tree (./configure, make) and then
 # runs this. It:
-#   1. removes Kismet installed from apt (kismet-core, kismet-capture-*, ...):
-#      the hub runs this fork only, from /usr/local
-#   2. installs the build with the suid-root capture helpers (make suidinstall),
+#   1. installs the build with the suid-root capture helpers (make suidinstall),
 #      and the stock configs from this tree, replacing older ones
 #      (make forceconfigs)
-#   3. installs neoowl/kismet_site.conf as <prefix>/etc/kismet_site.conf
+#   2. installs neoowl/kismet_site.conf as <prefix>/etc/kismet_site.conf
+#   3. removes Kismet installed from apt (kismet-core, kismet-capture-*, ...):
+#      the hub runs this fork only, from /usr/local
 #   4. puts the runtime user in the kismet group and creates the pcapng ring
 #      and capture directories it writes to
 #   5. removes leftovers of hand installs: old binaries kept next to the
@@ -28,22 +28,23 @@ PREFIX=$(sed -n 's/^prefix[[:space:]]*=[[:space:]]*//p' Makefile.inc)
 [ -n "$PREFIX" ] || { echo "pi-install: no prefix in Makefile.inc" >&2; exit 1; }
 log() { echo "[pi-install] $*"; }
 
-# 1. apt Kismet
+# 1. binaries, helpers, stock configs
+log "installing into $PREFIX"
+make -s suidinstall >/dev/null
+make -s forceconfigs >/dev/null
+
+# 2. site config
+install -o root -g root -m 644 neoowl/kismet_site.conf "$PREFIX/etc/kismet_site.conf"
+log "installed $PREFIX/etc/kismet_site.conf"
+
+# 3. apt Kismet, once this build is in place. Not undone by a rollback: nothing here
+#    runs it (the fork in /usr/local comes first and finds its own capture helpers).
 pkgs=$(dpkg-query -W -f='${binary:Package} ${Status}\n' 'kismet*' 'python3-kismet*' 2>/dev/null \
     | awk '$NF == "installed" { print $1 }' || true)
 if [ -n "$pkgs" ]; then
     log "removing apt Kismet packages: $(echo $pkgs)"
     DEBIAN_FRONTEND=noninteractive apt-get purge -y -q $pkgs >/dev/null
 fi
-
-# 2. binaries, helpers, stock configs
-log "installing into $PREFIX"
-make -s suidinstall >/dev/null
-make -s forceconfigs >/dev/null
-
-# 3. site config
-install -o root -g root -m 644 neoowl/kismet_site.conf "$PREFIX/etc/kismet_site.conf"
-log "installed $PREFIX/etc/kismet_site.conf"
 
 # 4. runtime user
 getent group kismet >/dev/null || groupadd -r kismet
