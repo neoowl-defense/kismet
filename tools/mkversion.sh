@@ -1,6 +1,7 @@
 #!/bin/sh
 
-rev=$(git rev-parse --short HEAD 2>/dev/null || echo "non-git-release")
+# A tree exported without .git (git archive) can pass its commit in
+rev=${KISMET_GIT_REV:-$(git rev-parse --short HEAD 2>/dev/null || echo "non-git-release")}
 
 if test $# -ge 1; then
     BUILD_TIME=$1

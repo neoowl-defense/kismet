@@ -1,0 +1,63 @@
+#!/bin/bash
+# Install a built Kismet tree on a NeoOwl hub. Re-runnable.
+#
+#   sudo neoowl/pi-install.sh <runtime-user>      (from the built source tree)
+#
+# The workspace deploy_kismet.ps1 builds the tree (./configure, make) and then
+# runs this. It:
+#   1. removes Kismet installed from apt (kismet-core, kismet-capture-*, ...):
+#      the hub runs this fork only, from /usr/local
+#   2. installs the build with the suid-root capture helpers (make suidinstall),
+#      and the stock configs from this tree, replacing older ones
+#      (make forceconfigs)
+#   3. installs neoowl/kismet_site.conf as <prefix>/etc/kismet_site.conf
+#   4. puts the runtime user in the kismet group and creates the pcapng ring
+#      and capture directories it writes to
+#   5. removes leftovers of hand installs: old binaries kept next to the
+#      installed ones, and ~/.kismet/kismet_site.conf (Kismet never reads it)
+#
+# It never touches the runtime user's ~/.kismet/kismet_httpd.conf (the web login).
+set -euo pipefail
+
+RUN_USER="${1:-${SUDO_USER:-}}"
+[ "$(id -u)" -eq 0 ] || { echo "pi-install: run as root (sudo)" >&2; exit 1; }
+[ -n "$RUN_USER" ] && id "$RUN_USER" >/dev/null 2>&1 || { echo "pi-install: usage: sudo $0 <runtime-user>" >&2; exit 1; }
+[ -f Makefile ] && [ -x kismet ] || { echo "pi-install: run from a built Kismet tree (no ./kismet here)" >&2; exit 1; }
+
+PREFIX=$(sed -n 's/^prefix[[:space:]]*=[[:space:]]*//p' Makefile.inc)
+[ -n "$PREFIX" ] || { echo "pi-install: no prefix in Makefile.inc" >&2; exit 1; }
+log() { echo "[pi-install] $*"; }
+
+# 1. apt Kismet
+pkgs=$(dpkg-query -W -f='${binary:Package} ${Status}\n' 'kismet*' 'python3-kismet*' 2>/dev/null \
+    | awk '$NF == "installed" { print $1 }' || true)
+if [ -n "$pkgs" ]; then
+    log "removing apt Kismet packages: $(echo $pkgs)"
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -q $pkgs >/dev/null
+fi
+
+# 2. binaries, helpers, stock configs
+log "installing into $PREFIX"
+make -s suidinstall >/dev/null
+make -s forceconfigs >/dev/null
+
+# 3. site config
+install -o root -g root -m 644 neoowl/kismet_site.conf "$PREFIX/etc/kismet_site.conf"
+log "installed $PREFIX/etc/kismet_site.conf"
+
+# 4. runtime user
+getent group kismet >/dev/null || groupadd -r kismet
+id -nG "$RUN_USER" | tr ' ' '\n' | grep -qx kismet || { usermod -aG kismet "$RUN_USER"; log "added $RUN_USER to the kismet group"; }
+install -d -o "$RUN_USER" -g "$RUN_USER" -m 755 /var/lib/kismet /var/lib/kismet/ring /var/lib/kismet/captures
+
+# 5. leftovers
+for f in "$PREFIX"/bin/kismet.prev-* "$PREFIX"/bin/kismet.vanilla-* "$PREFIX"/etc/kismet_site.conf.bak*; do
+    [ -e "$f" ] && { rm -f "$f"; log "removed leftover $f"; }
+done
+home=$(getent passwd "$RUN_USER" | cut -d: -f6)
+if [ -f "$home/.kismet/kismet_site.conf" ]; then
+    rm -f "$home/.kismet/kismet_site.conf"
+    log "removed $home/.kismet/kismet_site.conf (Kismet doesn't read it; sources are in $PREFIX/etc/kismet_site.conf)"
+fi
+
+log "done: $("$PREFIX/bin/kismet" --version 2>/dev/null | head -1)"
