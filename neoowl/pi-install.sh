@@ -47,7 +47,13 @@ if [ -n "$pkgs" ]; then
 fi
 
 # 4. runtime user
-getent group kismet >/dev/null || groupadd -r kismet
+if ! getent group kismet >/dev/null; then
+    # Gone (removed with apt Kismet?): recreate it and give the capture helpers
+    # the new group again, setuid bits included
+    groupadd -r kismet
+    make -s binsuidinstall >/dev/null
+    log "recreated the kismet group and reinstalled the capture helpers"
+fi
 id -nG "$RUN_USER" | tr ' ' '\n' | grep -qx kismet || { usermod -aG kismet "$RUN_USER"; log "added $RUN_USER to the kismet group"; }
 install -d -o "$RUN_USER" -g "$RUN_USER" -m 755 /var/lib/kismet /var/lib/kismet/ring /var/lib/kismet/captures
 
