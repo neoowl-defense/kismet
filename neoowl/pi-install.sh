@@ -48,6 +48,11 @@ if [ -n "$pkgs" ]; then
     log "removing apt Kismet packages: $(echo $pkgs)"
     DEBIAN_FRONTEND=noninteractive dpkg --purge $pkgs >/dev/null
 fi
+# apt Kismet's config dir; this build reads $PREFIX/etc only
+if [ "$PREFIX" != /usr ] && [ -d /etc/kismet ]; then
+    rm -rf /etc/kismet
+    log "removed /etc/kismet (left by apt Kismet)"
+fi
 
 # 4. runtime user
 if ! getent group kismet >/dev/null; then
