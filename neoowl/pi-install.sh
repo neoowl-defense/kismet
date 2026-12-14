@@ -39,11 +39,14 @@ log "installed $PREFIX/etc/kismet_site.conf"
 
 # 3. apt Kismet, once this build is in place. Not undone by a rollback: nothing here
 #    runs it (the fork in /usr/local comes first and finds its own capture helpers).
+#    dpkg, not apt-get: apt also retries every other half-configured package on the
+#    system and fails on any of them; dpkg touches only the packages named here.
+#    Anything still known to dpkg goes, including packages left with config files only.
 pkgs=$(dpkg-query -W -f='${binary:Package} ${Status}\n' 'kismet*' 'python3-kismet*' 2>/dev/null \
-    | awk '$NF == "installed" { print $1 }' || true)
+    | awk '$NF != "not-installed" { print $1 }' || true)
 if [ -n "$pkgs" ]; then
     log "removing apt Kismet packages: $(echo $pkgs)"
-    DEBIAN_FRONTEND=noninteractive apt-get purge -y -q $pkgs >/dev/null
+    DEBIAN_FRONTEND=noninteractive dpkg --purge $pkgs >/dev/null
 fi
 
 # 4. runtime user
