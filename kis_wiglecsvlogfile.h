@@ -28,6 +28,7 @@
 #include "phy_80211.h"
 #include "phy_btle.h"
 #include "phy_bluetooth.h"
+#include "phy_cell.h"
 
 class kis_phy_handler;
 
@@ -41,6 +42,17 @@ public:
 
 protected:
     static int packet_handler(CHAINCALL_PARMS);
+
+    // One Wi-Fi AP row; caller holds the log mutex and the device lock
+    void print_wifi_row(const std::shared_ptr<kis_tracked_device_base>& dev,
+            const std::shared_ptr<dot11_tracked_device>& dot11,
+            const std::shared_ptr<kis_packet>& in_pack, int signal);
+
+    // Rows for the BSSs the transmitter of this frame advertises in its multiple BSSID
+    // element; caller holds the log mutex and no device lock
+    void log_mbssid_hosted(const std::shared_ptr<kis_packet>& in_pack,
+            const std::shared_ptr<kis_tracked_device_info>& devs, const mac_addr& transmitter,
+            int signal);
 
     FILE *csvfile;
 
@@ -56,6 +68,7 @@ protected:
     kis_80211_phy *dot11_phy;
     kis_bluetooth_phy *bt_phy;
     kis_btle_phy *btle_phy;
+    kis_cellular_phy *cell_phy;
 };
 
 class wiglecsv_logfile_builder : public kis_logfile_builder {
@@ -92,7 +105,7 @@ public:
         set_log_name("Wigle CSV");
         set_stream(true);
         set_singleton(false);
-        set_log_description("CSV log of Access Points and Bluetooth for uploading to Wigle");
+        set_log_description("CSV log of Access Points, Bluetooth, and Cellular cells for uploading to Wigle");
     }
 };
 

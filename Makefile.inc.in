@@ -13,9 +13,19 @@ CCLD		= @CC@
 # make current gcc/clang awful cranky under -wall
 
 LDFLAGS		+= @LDFLAGS@
-CFLAGS		+= -Wall -Wno-unknown-warning-option -Wno-format-truncation -Wno-unused-function -g -I. -fPIE @NMCFLAGS@ @NLCFLAGS@ @CPPFLAGS@ @PTHREAD_CFLAGS@ @PCAPCFLAGS@ @LIBWSCFLAGS@
-CXXFLAGS 	+= -Wall -Wno-unknown-warning-option -Wno-deprecated-declarations -Wno-format-truncation -Wno-unused-local-typedefs -Wno-unused-function -Wno-infinite-recursion -g -I. -fPIE @CXXFLAGS@ -DKS_STR_ENCODING_NONE @PCAPCFLAGS@ @OPENSSL_INCLUDES@
+CFLAGS		+= -Wall @WNOCFLAGS@ -g -I. -fPIE @CFLAGS@ @NMCFLAGS@ @NLCFLAGS@ @CPPFLAGS@ @PTHREAD_CFLAGS@ @PCAPCFLAGS@ @LIBWSCFLAGS@
+CXXFLAGS 	+= -Wall @WNOCXXFLAGS@ -g -I. -fPIE @CXXFLAGS@ -DKS_STR_ENCODING_NONE @PCAPCFLAGS@ @OPENSSL_INCLUDES@
 CPPFLAGS 	+= @CPPFLAGS@
+
+# configure's CFLAGS and CPPFLAGS (optimization, hardening, sanitizers) for code built against
+# kcompat's kernel headers, without include paths; flags whose argument is a separate word are
+# dropped.  Then the kernel's own codegen assumptions, which the user can't undo.
+KC_CONF_CFLAGS = $(filter-out -D -U -mllvm,$(filter -O% -g% -f% -m% -W% -D% -U% -pipe --param=%,@CFLAGS@ @CPPFLAGS@)) \
+	-fno-strict-aliasing -fno-strict-overflow -fno-delete-null-pointer-checks
+
+# Links of that code take the same flags: with -flto the code is generated at link time, and with
+# --gc-sections only the link's -frecord-gcc-switches leaves the .GCC.command.line distros check.
+KC_LDFLAGS = $(KC_CONF_CFLAGS) $(LDFLAGS)
 
 INSTALL		= @INSTALL@
 INSTALL_DATA = @INSTALL_DATA@

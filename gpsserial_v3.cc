@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <future>
 
+#include "config_definition.h"
 #include "gpsnmea_v3.h"
 #include "gpsserial_v3.h"
 #include "gpstracker.h"
@@ -263,7 +264,8 @@ void kis_gps_serial_v3::open_impl() {
         // Retried until it works, so only say so once
         if (!in_error) {
             in_error = true;
-            _MSG_ERROR("(GPS) Serial GPS could not open and configure {}: {}", device, ec.message());
+            _MSG_ERROR("(GPS) Serial GPS could not open and configure {}: {}",
+                    config_definition_display(device), ec.message());
         }
 
         close_port();
@@ -271,7 +273,7 @@ void kis_gps_serial_v3::open_impl() {
         return;
     }
 
-    active_device = device;
+    active_device = config_definition_display(device);
     garbage_since_frame = 0;
     last_data_time = time(0);
 
@@ -286,7 +288,7 @@ void kis_gps_serial_v3::open_impl() {
         state = serial_state::running;
 
         if (!in_error)
-            _MSG_INFO("(GPS) Opened serial port {}@{}", device, rate);
+            _MSG_INFO("(GPS) Opened serial port {}@{}", active_device, rate);
 
         arm_data_timer();
         return;
@@ -304,7 +306,7 @@ void kis_gps_serial_v3::open_impl() {
     }
 
     if (!in_error)
-        _MSG_INFO("(GPS) Opened serial port {}, detecting the baud rate", device);
+        _MSG_INFO("(GPS) Opened serial port {}, detecting the baud rate", active_device);
 
     start_probe(0);
 }
@@ -711,16 +713,20 @@ void kis_gps_serial_v3::handle_port_error(const std::string& what, const boost::
 }
 
 void kis_gps_serial_v3::arm_cfg_timer(std::chrono::milliseconds delay, std::function<void ()> fn) {
+    cfg_fn = std::move(fn);
     cfg_timer.expires_after(delay);
     cfg_timer.async_wait(boost::asio::bind_executor(strand_,
-                [weak = weak_from_this(), gen = generation, step = ++cfg_step, fn = std::move(fn)]
+                [weak = weak_from_this(), gen = generation, step = ++cfg_step]
                 (const boost::system::error_code& ec) {
                     auto self = weak.lock();
 
                     if (ec || self == nullptr || gen != self->generation || step != self->cfg_step)
                         return;
 
-                    fn();
+                    // Moved out first: fn may arm the timer again, replacing cfg_fn
+                    auto step_fn = std::move(self->cfg_fn);
+                    self->cfg_fn = nullptr;
+                    step_fn();
                 }));
 }
 
@@ -886,6 +892,7 @@ void kis_gps_serial_v3::ubx_cfg_observed() {
 
 std::vector<ubx_msg_rate> kis_gps_serial_v3::ubx_wanted_msgs(bool port_keys, bool uart) {
     std::vector<ubx_msg_rate> msgs;
+    msgs.reserve(5);
 
     if (!ubx_seen_pos) {
         // u-blox 6 and older don't report a protocol version or have NAV-PVT

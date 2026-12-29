@@ -571,8 +571,13 @@ setifchan(const char *ifname, unsigned int chan, int d)
         strlcpy(channel.i_name, ifname, sizeof(channel.i_name));
         channel.i_channel = (u_int16_t)chan;
 	getsock(AF_INET);
-        if (ioctl(sock, SIOCS80211CHANNEL, (caddr_t)&channel) == -1)
-                fprintf(stderr, "setifchan: %s: SIOCS80211CHANNEL", channel.i_name);
+        if (ioctl(sock, SIOCS80211CHANNEL, (caddr_t)&channel) == -1) {
+                flockfile(stderr);
+                fputs("setifchan: ", stderr);
+                cf_fputs_printable(stderr, channel.i_name, sizeof(channel.i_name));
+                fputs(": SIOCS80211CHANNEL\n", stderr);
+                funlockfile(stderr);
+        }
 }
 
 /* Measure timing, returns in ns */
@@ -690,11 +695,19 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
     local_wifi_t *local_wifi = (local_wifi_t *) caph->userdata;
     local_channel_t *ret_localchan = NULL;
     unsigned int parsechan;
-    sscanf(chanstr, "%u", &parsechan);
+    enum wifi_chan_band band;
+
+    if (sscanf(chanstr, "%u", &parsechan) != 1)
+        return NULL;
+
+    band = parsechan <= 14 ? wifi_band_2ghz : wifi_band_5ghz;
+
     ret_localchan = (local_channel_t *) malloc(sizeof(local_channel_t));
+    if (ret_localchan == NULL)
+        return NULL;
     memset(ret_localchan, 0, sizeof(local_channel_t));
-    ret_localchan->chan_band = wifi_band_2ghz;
-    (ret_localchan)->control_freq = wifi_chan_to_freq(parsechan, wifi_band_2ghz);
+    ret_localchan->chan_band = band;
+    (ret_localchan)->control_freq = wifi_chan_to_freq(parsechan, band);
     return ret_localchan;
 }
 
@@ -702,6 +715,7 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
  * 'chanstr' should hold at least STATUS_MAX characters; we'll never use
  * that many but it lets us do some cheaty stuff and re-use errstrs */
 void local_channel_to_str(local_channel_t *chan, char *chanstr) {
+    snprintf(chanstr, STATUS_MAX, "%u", wifi_freq_to_chan(chan->control_freq));
 }
 
 int populate_chanlist(kis_capture_handler_t *caph, char *interface, char *msg, 
@@ -721,7 +735,11 @@ int populate_chanlist(kis_capture_handler_t *caph, char *interface, char *msg,
 
 	getsock(AF_INET);
         if (ioctl(sock, SIOCG80211ALLCHANS, &ca) != 0) {
-                fprintf(stderr, "CAPTURE_OPENBSD_WIFI populate_chanlist %s: SIOCG80211ALLCHANS", ca.i_name);
+                flockfile(stderr);
+                fputs("CAPTURE_OPENBSD_WIFI populate_chanlist ", stderr);
+                cf_fputs_printable(stderr, ca.i_name, sizeof(ca.i_name));
+                fputs(": SIOCG80211ALLCHANS\n", stderr);
+                funlockfile(stderr);
                 return -1;
 	}
 	cp = 0;
@@ -740,6 +758,32 @@ int populate_chanlist(kis_capture_handler_t *caph, char *interface, char *msg,
 
 /* Channel control callback; actually set a channel.  Determines if our
  * custom channel needs a VHT frequency set. */
+/* Band of a channel, so hop timing reports band switches apart from channel
+ * switches */
+unsigned int chanband_callback(kis_capture_handler_t *caph, void *privchan) {
+    local_channel_t *channel = (local_channel_t *) privchan;
+
+    switch (channel->chan_band) {
+        case wifi_band_2ghz:
+            return 2400;
+        case wifi_band_5ghz:
+            return 5000;
+        case wifi_band_6ghz:
+            return 5925;
+        default:
+            break;
+    }
+
+    if (channel->control_freq >= 2400 && channel->control_freq < 2500)
+        return 2400;
+    if (channel->control_freq >= 4900 && channel->control_freq < 5925)
+        return 5000;
+    if (channel->control_freq >= 5925 && channel->control_freq < 7200)
+        return 5925;
+
+    return 0;
+}
+
 int chancontrol_callback(kis_capture_handler_t *caph, uint32_t seqno, void *privchan,
         char *msg) {
 
@@ -1505,9 +1549,15 @@ void pcap_dispatch_cb(u_char *user, const struct pcap_pkthdr *header,
                                 header->len,
                                 header->caplen,
                                 (uint8_t *) data)) < 0) {
+            char note[STATUS_MAX];
+
             pcap_breakloop(local_wifi->pd);
-            fprintf(stderr, "%s %s/%s could not send packet to Kismet server, terminating.", 
+            snprintf(note, sizeof(note), "%s %s/%s could not send packet to Kismet server, terminating.",
                     local_wifi->name, local_wifi->interface, local_wifi->cap_interface);
+            flockfile(stderr);
+            cf_fputs_printable(stderr, note, sizeof(note));
+            fputc('\n', stderr);
+            funlockfile(stderr);
             cf_handler_spindown(caph);
         } else if (ret == 0) {
             /* Go into a wait for the write buffer to get flushed */
@@ -1612,6 +1662,7 @@ int main(int argc, char *argv[]) {
 
     /* Set the control cb */
     cf_handler_set_chancontrol_cb(caph, chancontrol_callback);
+    cf_handler_set_chanband_cb(caph, chanband_callback);
 
     /* Set the capture thread */
     cf_handler_set_capture_cb(caph, capture_thread);

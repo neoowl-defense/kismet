@@ -263,12 +263,13 @@ protected:
     const gps_protocol fixed_protocol;
 
     // Closed by the user; nothing reopens the port
-    std::atomic<bool> stopped;
-    std::atomic<bool> port_open;
+    std::atomic<bool> stopped{true};
+    std::atomic<bool> port_open{false};
     std::atomic<time_t> last_data_time;
 
     // Strand only; completions from an earlier open are ignored
     uint64_t generation = 0;
+    // For messages; printable
     std::string active_device;
     unsigned int active_baud = 0;
 
@@ -295,6 +296,9 @@ protected:
     // Strand only; UBX configuration of this open
     ubx_cfg_state ubx_cfg = ubx_cfg_state::idle;
     uint64_t cfg_step = 0;
+    // What the cfg_timer of cfg_step runs; kept here, not in the handler (gcc 15 false
+    // -Wuninitialized through asio's handler moves)
+    std::function<void ()> cfg_fn;
     bool ubx_writes_allowed = false;
     bool ublox_hint = false;
     bool sirf_hint = false;

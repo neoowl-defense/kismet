@@ -24,7 +24,9 @@
 #include "messagebus.h"
 #include "gpstracker.h"
 #include "kis_gps.h"
+#include "config_definition.h"
 #include "configfile.h"
+#include "kis_external.h"
 
 #include "gpsserial_v3.h"
 #include "gpstcp_v2.h"
@@ -32,6 +34,7 @@
 #include "gpsfake.h"
 #include "gpsweb.h"
 #include "gpsmeta.h"
+#include "gpscellmodem.h"
 #include "kis_databaselogfile.h"
 
 gps_tracker::gps_tracker() :
@@ -52,11 +55,12 @@ gps_tracker::gps_tracker() :
 gps_tracker::~gps_tracker() {
     Globalreg::globalreg->remove_global("GPSTRACKER");
 
-    // Globalreg::globalreg->packetchain->remove_handler(&kis_gpspack_hook, CHAINPOS_POSTCAP);
-
     timetracker->remove_timer(log_snapshot_timer);
     timetracker->remove_timer(log_satellites_timer);
     timetracker->remove_timer(event_timer_id);
+
+    if (eventbus != nullptr && database_open_evt_id != 0)
+        eventbus->remove_listener(database_open_evt_id);
 }
 
 void gps_tracker::trigger_deferred_startup() {
@@ -73,7 +77,7 @@ void gps_tracker::trigger_deferred_startup() {
     log_satellites_timer = -1;
 
     database_logging = 
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_gps_track", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.gps_track", true);
 
     if (database_logging) {
         _MSG("GPS track will be logged to the Kismet logfile", MSGFLAG_INFO);
@@ -81,13 +85,19 @@ void gps_tracker::trigger_deferred_startup() {
         log_snapshot_timer =
             timetracker->register_timer(SERVER_TIMESLICES_SEC * 10, NULL, 1, 
                     [this](int) -> int { log_snapshot_gps(); return 1; });
+
+        // A new kismetdb file, at startup or when the log rotates, gets a position right
+        // away instead of at the next timer
+        database_open_evt_id =
+            eventbus->register_listener(kis_database_logfile::event_log_open(),
+                    [this](std::shared_ptr<eventbus_event>) { log_snapshot_gps(); });
     } else {
         _MSG("GPS track logging disabled", MSGFLAG_INFO);
     }
 
     // The satellites in view change slowly, and are much larger than a location
     const auto sat_rate =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_gps_satellites_rate", 30);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.gps_satellites_rate", 30);
 
     if (database_logging && sat_rate > 0) {
         log_satellites_timer =
@@ -103,11 +113,12 @@ void gps_tracker::trigger_deferred_startup() {
     register_gps_builder(shared_gps_builder(new gps_fake_builder()));
     register_gps_builder(shared_gps_builder(new gps_web_builder()));
     register_gps_builder(shared_gps_builder(new gps_meta_builder()));
+    register_gps_builder(shared_gps_builder(new gps_cellmodem_builder()));
 
     // Process any gps options in the config file
-    std::vector<std::string> gpsvec = Globalreg::globalreg->kismet_config->fetch_opt_vec("gps");
-    for (auto g : gpsvec) {
-        create_gps(g);
+    for (const auto& def : Globalreg::globalreg->kismet_config->fetch_opt_definitions("kismet.gps")) {
+        warn_definition_strays(def.line());
+        create_gps(def.line());
     }
 
     auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
@@ -137,7 +148,7 @@ void gps_tracker::trigger_deferred_startup() {
                         loctrip->set_location(pi->lat, pi->lon);
                         loctrip->set_alt(pi->alt);
                         loctrip->set_speed(pi->speed);
-                        loctrip->set_heading(pi->heading);
+                        loctrip->set_heading_known(pi->heading_if_valid());
                         loctrip->set_fix(pi->fix);
                         loctrip->set_time_sec(pi->tv.tv_sec);
                         loctrip->set_time_usec(pi->tv.tv_usec);
@@ -151,13 +162,11 @@ void gps_tracker::trigger_deferred_startup() {
             std::make_shared<kis_net_web_tracked_endpoint>(
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     auto gpsuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
-                    if (gpsuuid.error)
-                        throw std::runtime_error("invalid UUID");
 
                     auto gps = find_gps(gpsuuid);
 
                     if (gps == nullptr)
-                        throw std::runtime_error("unknown GPS");
+                        throw kis_net_web_not_found_error("unknown GPS");
 
                     auto loctrip = std::make_shared<kis_tracked_location_full>();
                     auto ue = std::make_shared<tracker_element_uuid>(tracked_uuid_addition_id);
@@ -168,7 +177,7 @@ void gps_tracker::trigger_deferred_startup() {
                         loctrip->set_location(pi->lat, pi->lon);
                         loctrip->set_alt(pi->alt);
                         loctrip->set_speed(pi->speed);
-                        loctrip->set_heading(pi->heading);
+                        loctrip->set_heading_known(pi->heading_if_valid());
                         loctrip->set_fix(pi->fix);
                         loctrip->set_time_sec(pi->tv.tv_sec);
                         loctrip->set_time_usec(pi->tv.tv_usec);
@@ -194,7 +203,7 @@ void gps_tracker::trigger_deferred_startup() {
                             loctrip->set_location(pi->lat, pi->lon);
                             loctrip->set_alt(pi->alt);
                             loctrip->set_speed(pi->speed);
-                            loctrip->set_heading(pi->heading);
+                            loctrip->set_heading_known(pi->heading_if_valid());
                             loctrip->set_fix(pi->fix);
                             loctrip->set_time_sec(pi->tv.tv_sec);
                             loctrip->set_time_usec(pi->tv.tv_usec);
@@ -213,12 +222,15 @@ void gps_tracker::trigger_deferred_startup() {
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
                     std::shared_ptr<kis_gps> new_gps;
 
-                    auto definition = con->json()["definition"].get<std::string>();
+                    const auto definition = kis_net_web_request_string(con->json(), "definition");
 
-                    new_gps = create_gps(definition);
+                    warn_definition_strays(definition);
+
+                    auto result = create_result::ok;
+                    new_gps = create_gps(definition, result);
 
                     if (new_gps == nullptr) {
-                        con->set_status(500);
+                        con->set_status(result == create_result::duplicate_uuid ? 409 : 500);
                         return std::make_shared<tracker_element_map>();
                     }
 
@@ -231,13 +243,11 @@ void gps_tracker::trigger_deferred_startup() {
                     std::ostream stream(&con->response_stream());
 
                     auto gpsuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
-                    if (gpsuuid.error)
-                        throw std::runtime_error("invalid UUID");
 
                     auto gps = find_gps(gpsuuid);
 
                     if (gps == nullptr)
-                        throw std::runtime_error("unknown GPS");
+                        throw kis_net_web_not_found_error("unknown GPS");
 
                     if (!remove_gps(gpsuuid))
                         throw std::runtime_error("could not remove specified GPS");
@@ -245,7 +255,7 @@ void gps_tracker::trigger_deferred_startup() {
                     _MSG_INFO("GPS {} ({}) removed", gps->get_gps_name(), gpsuuid);
 
                     stream << "Removed GPS\n";
-                }));
+                }), kis_net_route_effect::changes_state);
 
     event_timer_id = 
         timetracker->register_timer(std::chrono::seconds(1), true, 
@@ -266,7 +276,7 @@ void gps_tracker::trigger_deferred_startup() {
                         loctrip->set_location(pi->lat, pi->lon);
                         loctrip->set_alt(pi->alt);
                         loctrip->set_speed(pi->speed);
-                        loctrip->set_heading(pi->heading);
+                        loctrip->set_heading_known(pi->heading_if_valid());
                         loctrip->set_fix(pi->fix);
                         loctrip->set_time_sec(pi->tv.tv_sec);
                         loctrip->set_time_usec(pi->tv.tv_usec);
@@ -351,21 +361,66 @@ void gps_tracker::register_gps_builder(shared_gps_builder in_builder) {
     gps_prototypes_vec->push_back(in_builder);
 }
 
+void gps_tracker::warn_definition_strays(const std::string& in_definition) {
+    const auto def = config_definition::from_line(in_definition);
+    const auto msg = config_definition_stray_message(def, "");
+
+    if (msg.empty())
+        return;
+
+    // Kept in memory only, with its secrets out
+    const auto key = "gps:" + config_definition_secrets_redacted(in_definition);
+    std::optional<uint64_t> repeat;
+
+    {
+        kis_lock_guard<kis_mutex> lk(definition_warning_mutex, "gps_tracker warn_definition_strays");
+        repeat = definition_warning_gates.due(key, kis_repeat_gate_kind::definition_warning, msg);
+    }
+
+    if (repeat)
+        kis_log_limited_inject({}, censor::format("GPS '{}': {}", config_definition_message_name(def), msg),
+                *repeat, MSGFLAG_ERROR);
+}
+
 std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
+    auto result = create_result::ok;
+    return create_gps(in_definition, result);
+}
+
+std::shared_ptr<kis_gps> gps_tracker::create_gps(const std::string& in_definition, create_result& out_result) {
+    std::string error;
+    auto gps = create_gps_locked(in_definition, out_result, error);
+
+    if (!error.empty())
+        _MSG(error, MSGFLAG_ERROR);
+
+    return gps;
+}
+
+std::shared_ptr<kis_gps> gps_tracker::find_or_create_gps(const std::string& in_name, const std::string& in_definition,
+        std::string& out_error) {
+    kis_lock_guard<kis_mutex> lk(gpsmanager_mutex, "find_or_create_gps");
+
+    auto gps = find_gps_by_name(in_name);
+    if (gps != nullptr)
+        return gps;
+
+    auto result = create_result::ok;
+    return create_gps_locked(in_definition, result, out_error);
+}
+
+std::shared_ptr<kis_gps> gps_tracker::create_gps_locked(const std::string& in_definition, create_result& out_result,
+        std::string& out_error) {
     kis_lock_guard<kis_mutex> lk(gpsmanager_mutex, "create_gps");
 
     shared_gps gps;
     shared_gps_builder builder;
 
-    size_t cpos = in_definition.find(":");
-    std::string types;
+    out_result = create_result::failed;
 
-    // Extract the type string
-    if (cpos == std::string::npos) {
-        types = in_definition;
-    } else {
-        types = in_definition.substr(0, cpos);
-    }
+    // The type is the header, matched exactly
+    const auto def = config_definition::from_line(in_definition);
+    const auto& types = def.header();
 
     // Find a driver
     for (auto p : *gps_prototypes_vec) {
@@ -379,8 +434,7 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
 
     // Didn't find a builder... 
     if (builder == NULL) {
-        _MSG("GPSTRACKER - Failed to find driver for gps type '" + types + "'",
-                MSGFLAG_ERROR);
+        out_error = "GPSTRACKER - Failed to find driver for gps type '" + config_definition_display(types) + "'";
         return NULL;
     }
 
@@ -390,10 +444,31 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
             shared_gps igps = std::static_pointer_cast<kis_gps>(d);
 
             if (igps->get_gps_prototype()->get_gps_class() == types) {
-                _MSG("GPSTRACKER - Already defined a GPS of type '" + types + "', this "
-                        "GPS driver cannot be defined multiple times.", MSGFLAG_ERROR);
+                out_error = "GPSTRACKER - Already defined a GPS of type '" + config_definition_display(types) +
+                    "', this GPS driver cannot be defined multiple times.";
                 return NULL;
             }
+        }
+    }
+
+    // One GPS per UUID, checked before the driver opens anything.  Definitions differing only
+    // in a secret get the same UUID.  open_gps reports a definition that doesn't split or has
+    // an invalid uuid=.
+    if (!def.has_options() || def.options_split()) {
+        const auto u = kis_gps::definition_uuid(in_definition, def.last_wins("uuid"));
+        const auto existing = u.has_value() ? find_gps(*u) : nullptr;
+
+        if (existing != nullptr) {
+            auto name = config_definition_display(def.last_wins("name"));
+
+            if (name.empty())
+                name = builder->get_default_name();
+
+            out_error = fmt::format("GPSTRACKER - Not adding GPS '{}': GPS '{}' already uses its UUID {}.  "
+                    "Definitions that differ only in a password or user:password@ get the same UUID; "
+                    "give one of them its own uuid=...", name, existing->get_gps_name(), u->uuid_to_string());
+            out_result = create_result::duplicate_uuid;
+            return NULL;
         }
     }
 
@@ -403,7 +478,7 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
 
     // Open it
     if (!gps->open_gps(in_definition)) {
-        _MSG("GPSTRACKER - Failed to open GPS '" + gps->get_gps_name() + "'", MSGFLAG_ERROR);
+        out_error = "GPSTRACKER - Failed to open GPS '" + gps->get_gps_name() + "'";
         return NULL;
     }
 
@@ -419,6 +494,7 @@ std::shared_ptr<kis_gps> gps_tracker::create_gps(std::string in_definition) {
                 return ga->get_gps_priority() < gb->get_gps_priority();
             });
 
+    out_result = create_result::ok;
     return gps;
 }
 
@@ -531,6 +607,10 @@ std::shared_ptr<kis_gps> gps_tracker::find_gps(uuid in_uuid) {
 }
 
 std::shared_ptr<kis_gps> gps_tracker::find_gps_by_name(const std::string& in_name) {
+    // Names are stored as displayed (open_gps); callers pass the name as written in a
+    // definition.  Escaping an already displayed name leaves it unchanged.
+    const auto name = config_definition_display(in_name);
+
     kis_lock_guard<kis_mutex> lk(gpsmanager_mutex, "find_gps_by_name");
 
     if (gps_instances_vec == nullptr)
@@ -539,7 +619,7 @@ std::shared_ptr<kis_gps> gps_tracker::find_gps_by_name(const std::string& in_nam
     for (const auto& g : *gps_instances_vec) {
         auto gps = std::static_pointer_cast<kis_gps>(g);
 
-        if (gps->get_gps_name() == in_name)
+        if (gps->get_gps_name() == name)
             return gps;
     }
 
@@ -588,26 +668,5 @@ void gps_tracker::get_best_location(kis_gps_packinfo& location) {
     }
 
 	location.reset();
-}
-
-int gps_tracker::kis_gpspack_hook(CHAINCALL_PARMS) {
-    // We're an 'external user' of gps_tracker despite being inside it,
-    // so don't do thread locking - that's up to gps_tracker internals
-    
-    gps_tracker *gpstracker = (gps_tracker *) auxdata;
-
-    // Don't override if this packet already has a location, which could
-    // come from a drone or from a PPI file
-	if (in_pack->gps_info.gps_info_ok) {
-		return 1;
-	}
-
-	if (in_pack->suppress_gps) {
-		return 1;
-	}
-
-	gpstracker->get_best_location(in_pack->gps_info);
-
-    return 1;
 }
 

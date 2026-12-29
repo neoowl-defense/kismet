@@ -58,17 +58,20 @@
 
 #include <unistd.h>
 #include <errno.h>
+#include <ctype.h>
 
 #include <time.h>
 
 #include <fcntl.h>
 #include <sys/stat.h>
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <rtl-sdr.h>
 
 #include "../capture_framework.h"
+#include "../capture_hwid_rtlsdr.h"
 
 #define ADSB_RATE			        2000000
 #define ADSB_FREQ			        1090000000
@@ -82,6 +85,11 @@
 #define MESSAGEGO    253
 #define OVERWRITE    254
 #define BADSAMPLE    255
+
+/* Bits averaged for the signal level; every frame has at least this many */
+#define LEVEL_BITS   short_frame
+/* Magnitude of a full scale sample, (128^2) */
+#define FULL_SCALE   16384.0f
 
 typedef struct {
     pthread_t demod_thread;
@@ -101,7 +109,16 @@ typedef struct {
 
     int do_exit;
 
+    /* filled by the usb callback; the demod thread works on its own copy so the
+     * callback never waits on demodulation */
     uint8_t buffer[DEFAULT_BUF_LENGTH];
+    uint32_t buffer_len;
+    int data_ready;
+
+    uint8_t work[DEFAULT_BUF_LENGTH];
+
+    /* Mean pulse magnitude of each run of bits, at the index the run starts */
+    uint32_t *power;
 
     int gain;
     int ppm;
@@ -248,9 +265,6 @@ uint16_t single_manchester(kis_capture_handler_t *caph, uint16_t a,
     return BADSAMPLE;
 }
 
-inline uint16_t min16(uint16_t a, uint16_t b) { return a < b ? a : b; }
-inline uint16_t max16(uint16_t a, uint16_t b) { return a > b ? a : b; }
-
 uint32_t modes_checksum(const uint8_t *buf, size_t len) {
     uint32_t crc = 0;
     size_t offset = 0;
@@ -322,6 +336,7 @@ void manchester(kis_capture_handler_t *caph, uint16_t *buf, int len) {
     uint16_t a = 0, b = 0;
     uint16_t bit;
     int i, i2, start, errors;
+    uint32_t sum, nbits;
     int maximum_i = len - 1; // len-1 since we look at i and i+1
     i = 0;
 
@@ -343,9 +358,16 @@ void manchester(kis_capture_handler_t *caph, uint16_t *buf, int len) {
 
         i2 = start = i;
         errors = 0;
+        sum = nbits = 0;
 
         /* mark bits until encoding breaks */
         for (; i < maximum_i; i += 2, i2++) {
+            /* The pulse is in whichever half of the bit is high */
+            if (nbits < LEVEL_BITS) {
+                sum += buf[i] > buf[i + 1] ? buf[i] : buf[i + 1];
+                nbits++;
+            }
+
             bit = single_manchester(caph, a, b, buf[i], buf[i + 1]);
             a = buf[i];
             b = buf[i + 1];
@@ -364,6 +386,9 @@ void manchester(kis_capture_handler_t *caph, uint16_t *buf, int len) {
             buf[i] = buf[i + 1] = OVERWRITE;
             buf[i2] = bit;
         }
+
+        if (start < len)
+            adsb->power[start] = nbits ? sum / nbits : 0;
     }
 }
 
@@ -374,11 +399,18 @@ void messages(kis_capture_handler_t *caph, uint16_t *buf, int len) {
     char adsb_char[(14*2) + 1];
     char json[256];
     uint32_t crc1, crc2;
+    uint32_t run_power = 0;
+    struct cf_params_signal signal;
+    float level;
 
     for (i = 0; i < len; i++) {
         if (buf[i] > 1) {
             continue;
         }
+
+        /* A frame starting partway through a run has the run's level */
+        if (i == 0 || buf[i - 1] > 1)
+            run_power = adsb->power[i];
 
         frame_len = long_frame;
         data_i = 0;
@@ -427,17 +459,23 @@ void messages(kis_capture_handler_t *caph, uint16_t *buf, int len) {
             sprintf(adsb_char + (r * 2), "%02x", adsb->adsb_frame[r]);
         }
 
-        snprintf(json, 256, "{\"adsb\": \"*%s;\"}", adsb_char);
+        level = 10.0f * log10f(((float) run_power + 1e-3f) / FULL_SCALE);
+
+        snprintf(json, 256, "{\"adsb\": \"*%s;\", \"level\": %.1f}", adsb_char, level);
+
+        memset(&signal, 0, sizeof(struct cf_params_signal));
+        signal.signal_dbm = (int32_t) (level < 0 ? level - 0.5f : level + 0.5f);
+        signal.freq_khz = ADSB_FREQ / 1000;
 
         /* Transmit the adsb frame as a JSON */
 
         gettimeofday(&tv, NULL);
 
         while (1) { 
-            if ((r = cf_send_json(caph, NULL, 0, NULL, NULL, tv, "adsb", json)) < 0) {
+            if ((r = cf_send_json(caph, NULL, 0, &signal, NULL, tv, "adsb", json)) < 0) {
                 cf_send_error(caph, 0, "unable to send JSON frame");
                 cf_handler_spindown(caph);
-                continue;
+                return;
             } else if (r == 0) {
                 cf_handler_wait_ringbuffer(caph);
             } else {
@@ -455,8 +493,13 @@ static void rtlsdr_callback(unsigned char *buf, uint32_t len, void *ctx) {
 
     if (caph->spindown || adsb->do_exit) return;
 
+    if (len > DEFAULT_BUF_LENGTH)
+        len = DEFAULT_BUF_LENGTH;
+
     pthread_mutex_lock(&adsb->ready_mutex);
     memcpy(adsb->buffer, buf, len);
+    adsb->buffer_len = len & ~1U;
+    adsb->data_ready = 1;
     pthread_cond_signal(&adsb->ready);
     pthread_mutex_unlock(&adsb->ready_mutex);
 }
@@ -466,15 +509,33 @@ static void *rtlsdr_demod_thread(void *arg) {
     local_adsb_t *adsb = (local_adsb_t *) caph->userdata;
 
     int len;
+    uint32_t work_len;
+    struct timespec ts;
+
     while (!caph->spindown && !adsb->do_exit) {
         pthread_mutex_lock(&adsb->ready_mutex);
-        pthread_cond_wait(&adsb->ready, &adsb->ready_mutex);
 
-        len = magnitude(caph, adsb->buffer, DEFAULT_BUF_LENGTH);
-        manchester(caph, (uint16_t *) adsb->buffer, len);
-        messages(caph, (uint16_t *) adsb->buffer, len);
+        /* wake up periodically to notice spindown */
+        while (!adsb->data_ready && !caph->spindown && !adsb->do_exit) {
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 1;
+            pthread_cond_timedwait(&adsb->ready, &adsb->ready_mutex, &ts);
+        }
+
+        if (!adsb->data_ready) {
+            pthread_mutex_unlock(&adsb->ready_mutex);
+            continue;
+        }
+
+        work_len = adsb->buffer_len;
+        memcpy(adsb->work, adsb->buffer, work_len);
+        adsb->data_ready = 0;
 
         pthread_mutex_unlock(&adsb->ready_mutex);
+
+        len = magnitude(caph, adsb->work, work_len);
+        manchester(caph, (uint16_t *) adsb->work, len);
+        messages(caph, (uint16_t *) adsb->work, len);
     }
     rtlsdr_cancel_async(adsb->dev);
     return NULL;
@@ -482,23 +543,23 @@ static void *rtlsdr_demod_thread(void *arg) {
 
 int list_callback(kis_capture_handler_t *caph, uint32_t seqno, char *msg, 
         cf_params_list_interface_t ***interfaces) {
-    unsigned int num_radios = rtlsdr_get_device_count();
-    int i;
-    char buf[256];
+    return cf_hwid_rtlsdr_list("rtladsb", interfaces);
+}
 
-    *interfaces =
-            (cf_params_list_interface_t **) malloc(sizeof(cf_params_list_interface_t *) *
-                                                           num_radios);
+/* A device index: digits only, below the number of radios */
+static int parse_device_index(const char *str, unsigned int num_devices) {
+    char *end;
+    unsigned long n;
 
-    for (i = 0; i < num_radios; i++) {
-        (*interfaces)[i] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
-        memset((*interfaces)[i], 0, sizeof(cf_params_list_interface_t));
-        snprintf(buf, 256, "rtladsb-%u", i);
-        (*interfaces)[i]->interface = strdup(buf);
-        (*interfaces)[i]->hardware = strdup("rtlsdr");
-    }
+    if (!isdigit((unsigned char) *str))
+        return -1;
 
-    return num_radios;
+    errno = 0;
+    n = strtoul(str, &end, 10);
+    if (errno != 0 || *end != '\0' || n >= num_devices)
+        return -1;
+
+    return (int) n;
 }
 
 int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition, 
@@ -560,15 +621,11 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition
         /* Is this a serial #? */
         num_device = rtlsdr_get_index_by_serial(subinterface + 1);
 
-        if (num_device >= 0) {
+        if (num_device < 0)
+            num_device = parse_device_index(subinterface + 1, num_devices);
+
+        if (num_device >= 0)
             matched_device = 1;
-        } else {
-            if (sscanf(subinterface, "%u", &num_device) == 1) {
-                if (num_device >= 0 && num_device < num_devices) {
-                    matched_device = 1;
-                }
-            }
-        }
     }
 
     if (matched_device == 0) {
@@ -670,15 +727,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         /* Is this a serial #? */
         num_device = rtlsdr_get_index_by_serial(subinterface + 1);
 
-        if (num_device >= 0) {
+        if (num_device < 0)
+            num_device = parse_device_index(subinterface + 1, num_devices);
+
+        if (num_device >= 0)
             matched_device = 1;
-        } else {
-            if (sscanf(subinterface + 1, "%u", &num_device) == 1) {
-                if (num_device >= 0 && num_device < num_devices) {
-                    matched_device = 1;
-                }
-            }
-        }
     }
 
     if (matched_device == 0) {
@@ -698,6 +751,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         snprintf(msg, STATUS_MAX, "Unable to find rtladsb device");
         return 0;
     }
+
+    (*ret_interface)->hw_id = cf_hwid_rtlsdr_dup((unsigned int) num_device);
 
     if ((placeholder_len = cf_find_flag(&placeholder, "uuid", definition)) > 0) {
         *uuid = strndup(placeholder, placeholder_len);
@@ -866,12 +921,14 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return -1;
     }
 
-    (*ret_interface)->hardware = strdup("rtlsdr");
     (*ret_interface)->channels = (char **) malloc(sizeof(char *));
     (*ret_interface)->channels[0] = strdup("1090MHz");
     (*ret_interface)->channels_len = 1;
 
-    pthread_create(&adsb->demod_thread, NULL, rtlsdr_demod_thread, (void *) caph);
+    if (pthread_create(&adsb->demod_thread, NULL, rtlsdr_demod_thread, (void *) caph) != 0) {
+        snprintf(msg, STATUS_MAX, "%s: could not start demodulation thread", interface);
+        return -1;
+    }
 
     /* Defer launching async to the service thread */
 
@@ -889,6 +946,14 @@ void capture_thread(kis_capture_handler_t *caph) {
     /* do nothing until we're done */
 
     rtlsdr_cancel_async(adsb->dev); 
+
+    /* the demod thread uses the device, lock and cond until it exits */
+    pthread_mutex_lock(&adsb->ready_mutex);
+    adsb->do_exit = 1;
+    pthread_cond_broadcast(&adsb->ready);
+    pthread_mutex_unlock(&adsb->ready_mutex);
+
+    pthread_join(adsb->demod_thread, NULL);
 
     pthread_cond_destroy(&adsb->ready);
     pthread_mutex_destroy(&adsb->ready_mutex);
@@ -910,6 +975,12 @@ int main(int argc, char *argv[]) {
         .bias_tee_gpio = 0,
     };
 
+
+    local_adsb.power = (uint32_t *) calloc((DEFAULT_BUF_LENGTH / 2) + 1, sizeof(uint32_t));
+    if (local_adsb.power == NULL) {
+        fprintf(stderr, "FATAL: Could not allocate signal level buffer\n");
+        return -1;
+    }
 
     pthread_cond_init(&local_adsb.ready, NULL);
     pthread_mutex_init(&local_adsb.ready_mutex, NULL);

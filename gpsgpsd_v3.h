@@ -64,7 +64,7 @@ protected:
     // Internal closure that performs the closing; must be executed on the gps strand
     void close_impl();
 
-    std::atomic<bool> stopped;
+    std::atomic<bool> stopped{true};
 
     tcp::resolver resolver;
     tcp::socket socket;
@@ -72,22 +72,27 @@ protected:
     boost::asio::strand<boost::asio::io_context::executor_type> strand_;
     boost::asio::streambuf in_buf{8192};
 
+    // A line didn't fit in in_buf; its start was dropped, drop the rest of it too
+    bool skip_line_tail = false;
+
     std::string host, port;
+    // host:port for messages, userinfo redacted and printable
+    std::string where;
 
     // Last time we got data, to allow us to reset the connection if we 
     // seem to stall
     std::atomic<time_t> last_data_time;
     int data_timeout_timer;
 
-    std::atomic<int> error_reconnect_timer;
+    std::atomic<int> error_reconnect_timer{-1};
 
-    // Last time we calculated the heading, don't do it more than once every 
+    // Last time we calculated the heading, don't do it more than once every
     // few seconds or we get nasty noise
     time_t last_heading_time;
 
     // Last time we saw an ATT heading, and heading data
-    time_t last_att_heading_time;
-    double last_att_heading;
+    time_t last_att_heading_time = 0;
+    double last_att_heading = 0;
 
 
     // Decaying reconnection algorithm

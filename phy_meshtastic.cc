@@ -159,7 +159,7 @@ kis_meshtastic_phy::kis_meshtastic_phy(int in_phyid) :
     model_heltec_wireless_tracker_v1_0 = Globalreg::globalreg->manufdb->make_manuf("Heltec Wireless Tracker v1.0");
     model_private_hw = Globalreg::globalreg->manufdb->make_manuf("Lora (Private Hardware)");
 
-    max_live_messages = Globalreg::globalreg->kismet_config->fetch_opt_ulong("meshtastic_num_messages", 128);
+    max_live_messages = Globalreg::globalreg->kismet_config->fetch_opt_ulong("meshtastic.messages.max", 128);
 
     const meshtastic_crypto::psk default_psk{meshtastic_crypto::psk_type::aes128,
         std::string(reinterpret_cast<const char *>(meshtastic_crypto::default_psk.data()),
@@ -169,36 +169,42 @@ kis_meshtastic_phy::kis_meshtastic_phy(int in_phyid) :
         channels.emplace(std::string{name}, meshtastic_channel{name, default_psk, max_live_messages});
     }
 
-    for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshtastic_key")) {
+    for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshtastic.key")) {
         auto toks = base_sv_tokenize(k, ",", "");
         if (toks.size() != 2) {
-            _MSG_ERROR("Invalid meshtastic_key '{}', expected channelname,base64key", k);
+            _MSG_ERROR("Invalid meshtastic.key '{}', expected channelname,base64key", k);
             continue;
         }
 
         auto name = sv_trim(toks[0]);
         if (name.length() == 0 || name.length() > meshtastic_crypto::max_channel_name_len) {
-            _MSG_ERROR("Invalid meshtastic_key channel name '{}', expected 1 to {} characters",
+            _MSG_ERROR("Invalid meshtastic.key channel name '{}', expected 1 to {} characters",
                     name, meshtastic_crypto::max_channel_name_len);
+            continue;
+        }
+
+        // An empty PSK means no encryption; require AA== for that, not a missing key
+        if (sv_trim(toks[1]).length() == 0) {
+            _MSG_ERROR("Invalid meshtastic.key for channel '{}', missing key", name);
             continue;
         }
 
         auto b64 = normalize_b64(sv_trim(toks[1]));
         if (!b64) {
-            _MSG_ERROR("Invalid meshtastic_key for channel '{}', key is not valid base64", name);
+            _MSG_ERROR("Invalid meshtastic.key for channel '{}', key is not valid base64", name);
             continue;
         }
 
         auto psk = meshtastic_crypto::expand_psk(base64::decode(*b64));
         if (!psk) {
-            _MSG_ERROR("Invalid meshtastic_key for channel '{}', keys may be at most 32 bytes", name);
+            _MSG_ERROR("Invalid meshtastic.key for channel '{}', keys may be at most 32 bytes", name);
             continue;
         }
 
         std::string name_s{name};
 
         if (channels.erase(name_s) > 0) {
-            _MSG_INFO("Meshtastic channel '{}' redefined by meshtastic_key", name);
+            _MSG_INFO("Meshtastic channel '{}' redefined by meshtastic.key", name);
         }
 
         auto ci = channels.emplace(name_s, meshtastic_channel{name, *psk, max_live_messages}).first;
@@ -250,8 +256,15 @@ int kis_meshtastic_phy::packet_handler(CHAINCALL_PARMS) {
 
     auto mesh_frame = reinterpret_cast<const meshtastic_frame_t *>(packdata->data());
 
-    auto src_mac = mesh_to_mac(mesh_frame->source_id);
-    auto dst_mac = mesh_to_mac(mesh_frame->dest_id);
+    // Node ids are little-endian on the air
+    const auto mesh_bytes = reinterpret_cast<const uint8_t *>(packdata->data());
+    const auto source_id =
+        kismet::load_le<uint32_t>(mesh_bytes + offsetof(meshtastic_frame_t, source_id));
+    const auto dest_id =
+        kismet::load_le<uint32_t>(mesh_bytes + offsetof(meshtastic_frame_t, dest_id));
+
+    auto src_mac = mesh_to_mac(source_id);
+    auto dst_mac = mesh_to_mac(dest_id);
 
     if (in_pack->signal_info.data_ok) {
         in_pack->common_info.common_info_ok = true;
@@ -287,8 +300,8 @@ int kis_meshtastic_phy::packet_handler(CHAINCALL_PARMS) {
 
     if (new_device) {
         basedev->set_manuf(mphy->generic_manuf);
-        basedev->set_tracker_type_string(mphy->devicetracker->get_cached_devicetype("Meshtastic"));
-        basedev->set_devicename(fmt::format("Meshtastic !{:08X}", mesh_frame->source_id));
+        basedev->set_display_type({});
+        basedev->set_devicename(fmt::format("Meshtastic !{:08X}", source_id));
     }
 
     auto meshdev = basedev->get_sub_as<tracked_meshtastic_node>(mphy->mesh_node_id);
@@ -300,7 +313,7 @@ int kis_meshtastic_phy::packet_handler(CHAINCALL_PARMS) {
     }
 
     if (new_mesh) {
-        meshdev->set_nodeid(fmt::format("!{:08X}", mesh_frame->source_id));
+        meshdev->set_nodeid(fmt::format("!{:08X}", source_id));
     }
 
     const auto payload =
@@ -380,7 +393,7 @@ int kis_meshtastic_phy::packet_handler(CHAINCALL_PARMS) {
             switch (*port) {
                 case meshtastic_portnum::text_message:
                     _MSG_INFO("Meshtastic \"{}\" ({}) on channel \"{}\": {}",
-                            basedev->get_most_apt_name(), meshdev->get_nodeid(),
+                            censor::name(basedev->get_most_apt_name()), censor::ident(meshdev->get_nodeid()),
                             chan_name, std::string(subcontent.data(), subcontent.length()));
                     chan.add_message(meshdev->get_nodeid(), subcontent);
                     break;
@@ -395,7 +408,7 @@ int kis_meshtastic_phy::packet_handler(CHAINCALL_PARMS) {
                     break;
                 default:
                     _MSG_DEBUG("Meshtastic \"{}\" ({}) not handling message on port {} ({})",
-                            basedev->get_most_apt_name(), meshdev->get_nodeid(),
+                            censor::name(basedev->get_most_apt_name()), censor::ident(meshdev->get_nodeid()),
                             portnum_to_string(*port), static_cast<int>(*port));
                     break;
             }
@@ -412,7 +425,8 @@ int kis_meshtastic_phy::packet_handler(CHAINCALL_PARMS) {
     }
 
     if (new_device) {
-        _MSG_INFO("Detected new Meshtastic Lora device {} ({})", basedev->get_most_apt_name(), meshdev->get_nodeid());
+        _MSG_INFO("Detected new Meshtastic Lora device {} ({})", censor::name(basedev->get_most_apt_name()),
+                censor::ident(meshdev->get_nodeid()));
     }
 
     return 1;
@@ -422,7 +436,22 @@ void kis_meshtastic_phy::handle_telemetry_pb(const std::string_view& pbuf,
         const std::shared_ptr<kis_packet>& packet,
         std::shared_ptr<kis_tracked_device_base> base,
         std::shared_ptr<tracked_meshtastic_node> node) {
+    protobuf_decoder::decoder dec(pbuf);
 
+    int64_t fn;
+    while ((fn = dec.next_field()) >= 0) {
+        switch (static_cast<meshtastic_telemetry_pb>(fn)) {
+            case meshtastic_telemetry_pb::fn_time:
+                node->set_telem_ts(dec.get_int());
+                break;
+            case meshtastic_telemetry_pb::fn_device_metrics:
+                handle_devicemetrics_pb(dec.get_bytearray(), packet, base, node);
+                break;
+            default:
+                dec.ignore_field();
+                break;
+        }
+    }
 }
 
 void kis_meshtastic_phy::handle_devicemetrics_pb(const std::string_view& pbuf,
@@ -441,7 +470,8 @@ void kis_meshtastic_phy::handle_devicemetrics_pb(const std::string_view& pbuf,
 
         switch (static_cast<meshtastic_devicemetrics_pb>(fn)) {
             case meshtastic_devicemetrics_pb::fn_battery_level:
-                node->set_telem_battery_perc(dec.get_int());
+                // 101 means external power
+                node->set_telem_battery_perc(std::min<uint64_t>(dec.get_int(), 255));
                 break;
             case meshtastic_devicemetrics_pb::fn_voltage:
                 node->set_telem_battery_voltage(dec.get_float<float>());
@@ -459,7 +489,6 @@ void kis_meshtastic_phy::handle_devicemetrics_pb(const std::string_view& pbuf,
                 dec.ignore_field();
         }
     }
-
 }
 
 void kis_meshtastic_phy::handle_user_pb(const std::string_view& pbuf,
@@ -483,16 +512,15 @@ void kis_meshtastic_phy::handle_user_pb(const std::string_view& pbuf,
 
         switch (static_cast<meshtastic_user_pb>(fn)) {
             case meshtastic_user_pb::fn_id:
-                dec.next_field();
-                /* do nodes send out details for OTHER nodes?  if so we have to
-                 * convert & look up the proper device
-                data = dec.get_bytearray();
-                printf("  id: %s\n", std::string(data.data(), data.length()).c_str());
-                */
+                dec.ignore_field();
                 break;
             case meshtastic_user_pb::fn_long_name:
                 data = dec.get_bytearray();
                 node->set_longname(std::string(data.data(), data.length()));
+                // Name the device after the node, as phy_meshcore does with the advert name;
+                // a name the user set still wins (set_devicename leaves the common name alone)
+                if (data.length() > 0)
+                    base->set_devicename(std::string(data.data(), data.length()));
                 break;
             case meshtastic_user_pb::fn_short_name:
                 data = dec.get_bytearray();
@@ -561,53 +589,9 @@ void kis_meshtastic_phy::handle_position_pb(const std::string_view& pbuf,
     // every gps record).  Packets can be relayed over several hops, so the
     // node gets no location from where kismet heard it.
     if (lat != 0 && lon != 0) {
-        packet->reported_gps.set_reported(lat, lon, alt, speed * 3.6, 0, 0, packet->ts);
+        packet->reported_gps.set_reported(lat, lon, alt, speed * 3.6, std::nullopt, 0, packet->ts);
         devicetracker->update_common_device(base->get_macaddr(), this, packet,
                 UCD_UPDATE_REPORTED_LOCATION, "Meshtastic");
-    }
-}
-
-void kis_meshtastic_phy::handle_nodeinfo_pb(const std::string_view& pbuf,
-        const std::shared_ptr<kis_packet>& packet,
-        std::shared_ptr<kis_tracked_device_base> base,
-        std::shared_ptr<tracked_meshtastic_node> node) {
-    protobuf_decoder:: decoder dec(pbuf);
-
-    int64_t fn;
-    while (1) {
-        fn = dec.next_field();
-
-        if (fn < 0) {
-            break;
-        }
-
-        switch (static_cast<meshtastic_nodeinfo_pb>(fn)) {
-            case meshtastic_nodeinfo_pb::fn_num:
-                dec.ignore_field();
-                break;
-            case meshtastic_nodeinfo_pb::fn_user:
-                dec.ignore_field();
-                break;
-            case meshtastic_nodeinfo_pb::fn_position:
-                dec.ignore_field();
-                break;
-            case meshtastic_nodeinfo_pb::fn_snr:
-                break;
-            case meshtastic_nodeinfo_pb::fn_last_heard:
-                break;
-            case meshtastic_nodeinfo_pb::fn_device_metrics:
-                dec.ignore_field();
-                break;
-            case meshtastic_nodeinfo_pb::fn_channels:
-                break;
-            case meshtastic_nodeinfo_pb::fn_via_mqtt:
-                break;
-            case meshtastic_nodeinfo_pb::fn_via_hops_away:
-                break;
-            default:
-                dec.ignore_field();
-                break;
-        }
     }
 }
 

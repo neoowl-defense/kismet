@@ -18,10 +18,12 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <sstream>
 
+#include "alert_api.h"
 #include "alertracker.h"
 #include "base64.h"
 #include "configfile.h"
@@ -29,6 +31,13 @@
 #include "json_adapter.h"
 #include "kis_databaselogfile.h"
 #include "trackedelement_workers.h"
+
+static_assert(alert_api_severities[0] == static_cast<unsigned int>(kis_alert_severity::info) &&
+        alert_api_severities[1] == static_cast<unsigned int>(kis_alert_severity::low) &&
+        alert_api_severities[2] == static_cast<unsigned int>(kis_alert_severity::medium) &&
+        alert_api_severities[3] == static_cast<unsigned int>(kis_alert_severity::high) &&
+        alert_api_severities[4] == static_cast<unsigned int>(kis_alert_severity::critical),
+        "alert_api_severities must list every kis_alert_severity");
 
 alert_tracker::alert_tracker() : lifetime_global() {
     alert_mutex.set_name("alertracker");
@@ -72,6 +81,8 @@ alert_tracker::alert_tracker() : lifetime_global() {
     // Register the alert component
     pack_comp_alert =
         packetchain->register_packet_component("alert");
+    pack_comp_alert_suppress =
+        packetchain->register_packet_component("alert_suppress");
 
     // Register a KISMET alert type with no rate restrictions
     alert_ref_kismet =
@@ -97,46 +108,59 @@ alert_tracker::alert_tracker() : lifetime_global() {
     httpd->register_route("/alerts/definitions", {"GET", "POST"}, httpd->RO_ROLE, {},
             std::make_shared<kis_net_web_tracked_endpoint>(alert_defs_vec, alert_mutex));
 
-    httpd->register_route("/alerts/all_alerts", {"GET", "POST"}, httpd->RO_ROLE, {},
-            std::make_shared<kis_net_web_tracked_endpoint>(alert_backlog_vec, alert_mutex));
+    // The alerts endpoints, and marked versions under /alerts/marked/ whose records add
+    // kismet.alert.text_marked for the web UI's censoring
+    for (const auto marked : {false, true}) {
+        const std::string pfx = marked ? "/alerts/marked" : "/alerts";
 
-    httpd->register_route("/alerts/alerts_view", {"GET", "POST"}, httpd->RO_ROLE, {},
-            std::make_shared<kis_net_web_function_endpoint>(
-                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
-                    return alert_dt_endpoint(con);
+        if (marked)
+            httpd->register_route(pfx + "/all_alerts", {"GET", "POST"}, httpd->RO_ROLE, {},
+                    std::make_shared<kis_net_web_tracked_endpoint>(
+                        [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
+                            auto ret = std::make_shared<tracker_element_vector>();
+                            for (const auto& ai : *alert_backlog_vec)
+                                ret->push_back(std::static_pointer_cast<tracked_alert>(ai)->marked_view());
+                            return ret;
+                        }, alert_mutex));
+        else
+            httpd->register_route(pfx + "/all_alerts", {"GET", "POST"}, httpd->RO_ROLE, {},
+                    std::make_shared<kis_net_web_tracked_endpoint>(alert_backlog_vec, alert_mutex));
+
+        httpd->register_route(pfx + "/alerts_view", {"GET", "POST"}, httpd->RO_ROLE, {},
+                std::make_shared<kis_net_web_function_endpoint>(
+                    [this, marked](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                        return alert_dt_endpoint(con, marked);
+                    }));
+
+        httpd->register_route(pfx + "/by-id/:alertid/alert", {"GET", "POST"}, httpd->RO_ROLE, {},
+                std::make_shared<kis_net_web_tracked_endpoint>(
+                    [this, marked](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
+                        auto hash_k = con->uri_params().find(":alertid");
+                        auto hash = string_to_n<uint32_t>(hash_k->second);
+
+                        auto a = find_backlog_alert(hash);
+                        if (a != nullptr)
+                            return marked ? a->marked_view() : a;
+
+                        con->set_status(404);
+                        return std::make_shared<tracker_element_map>();
+                    }, alert_mutex));
+
+        httpd->register_route(pfx + "/last-time/:timestamp/alerts", {"GET", "POST"}, httpd->RO_ROLE, {},
+                std::make_shared<kis_net_web_tracked_endpoint>(
+                    [this, marked](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
+                    return last_alerts_endpoint(con, false, marked);
                 }));
 
-    httpd->register_route("/alerts/by-id/:alertid/alert", {"GET", "POST"}, httpd->RO_ROLE, {},
-            std::make_shared<kis_net_web_tracked_endpoint>(
-                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
-                    auto hash_k = con->uri_params().find(":alertid");
-                    auto hash = string_to_n<uint32_t>(hash_k->second);
-
-                    for (const auto& ai : *alert_backlog_vec) {
-                        auto a = std::static_pointer_cast<tracked_alert>(ai);
-
-                        if (a->get_hash() == hash)
-                            return a;
-                    }
-
-                    con->set_status(404);
-                    return std::make_shared<tracker_element_map>();
-                }, alert_mutex));
-
-    httpd->register_route("/alerts/last-time/:timestamp/alerts", {"GET", "POST"}, httpd->RO_ROLE, {},
-            std::make_shared<kis_net_web_tracked_endpoint>(
-                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
-                return last_alerts_endpoint(con, false);
-            }));
-
-    httpd->register_route("/alerts/wrapped/last-time/:timestamp/alerts", {"GET", "POST"}, httpd->RO_ROLE,
-            {}, std::make_shared<kis_net_web_tracked_endpoint>(
-                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
-                return last_alerts_endpoint(con, true);
-            }));
+        httpd->register_route(pfx + "/wrapped/last-time/:timestamp/alerts", {"GET", "POST"}, httpd->RO_ROLE,
+                {}, std::make_shared<kis_net_web_tracked_endpoint>(
+                    [this, marked](std::shared_ptr<kis_net_beast_httpd_connection> con) -> std::shared_ptr<tracker_element> {
+                    return last_alerts_endpoint(con, true, marked);
+                }));
+    }
 
 #ifdef PRELUDE
-    prelude_alerts = Globalreg::globalreg->kismet_config->fetch_opt_bool("prelude_alerts", true);
+    prelude_alerts = Globalreg::globalreg->kismet_config->fetch_opt_bool("alerts.prelude", true);
 
     // Start client Prelude
     if (prelude_alerts) {
@@ -156,11 +180,11 @@ alert_tracker::alert_tracker() : lifetime_global() {
     }
 #endif
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt("alertbacklog") != "") {
+    if (Globalreg::globalreg->kismet_config->fetch_opt("alerts.backlog") != "") {
         int scantmp;
-        if (sscanf(Globalreg::globalreg->kismet_config->fetch_opt("alertbacklog").c_str(),
+        if (sscanf(Globalreg::globalreg->kismet_config->fetch_opt("alerts.backlog").c_str(),
                     "%d", &scantmp) != 1 || scantmp < 0) {
-            _MSG("Illegal value for 'alertbacklog' in kismet.conf, expected number greater than zero.",
+            _MSG("Illegal value for 'alerts.backlog' in kismet.conf, expected number greater than zero.",
                     MSGFLAG_FATAL);
             Globalreg::globalreg->fatal_condition = 1;
             return;
@@ -174,8 +198,6 @@ alert_tracker::alert_tracker() : lifetime_global() {
         Globalreg::globalreg->fatal_condition = 1;
         return;
     }
-
-    log_alerts = Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_alerts", true);
 }
 
 alert_tracker::~alert_tracker() {
@@ -326,13 +348,29 @@ int alert_tracker::potential_alert(int in_ref) {
 
 int alert_tracker::raise_alert(int in_ref, std::shared_ptr<kis_packet> in_pack,
         mac_addr bssid, mac_addr source, mac_addr dest,
-        mac_addr other, const std::string& in_channel, const std::string& in_text) {
+        mac_addr other, const std::string& in_channel, const censor::marked_string& in_text) {
     return raise_alert(in_ref, in_pack.get(), bssid, source, dest, other, in_channel, in_text);
 }
 
 int alert_tracker::raise_alert(int in_ref, kis_packet* in_pack,
         mac_addr bssid, mac_addr source, mac_addr dest,
-        mac_addr other, const std::string& in_channel, const std::string& in_text) {
+        mac_addr other, const std::string& in_channel, const censor::marked_string& in_text) {
+    return raise_alert_at(in_ref, in_pack, bssid, source, dest, other, in_channel, in_text,
+            std::nullopt);
+}
+
+int alert_tracker::raise_alert(int in_ref, kis_packet* in_pack,
+        mac_addr bssid, mac_addr source, mac_addr dest,
+        mac_addr other, const std::string& in_channel, const censor::marked_string& in_text,
+        kis_alert_severity in_severity) {
+    return raise_alert_at(in_ref, in_pack, bssid, source, dest, other, in_channel, in_text,
+            in_severity);
+}
+
+int alert_tracker::raise_alert_at(int in_ref, kis_packet* in_pack,
+        mac_addr bssid, mac_addr source, mac_addr dest,
+        mac_addr other, const std::string& in_channel, const censor::marked_string& in_text,
+        std::optional<kis_alert_severity> in_severity) {
 
     kis_unique_lock<kis_mutex> lock(alert_mutex, std::defer_lock, "alert_tracker raise_alert");
 
@@ -346,6 +384,13 @@ int alert_tracker::raise_alert(int in_ref, kis_packet* in_pack,
     shared_alert_def arec = aritr->second;
 
     if (in_pack != nullptr) {
+        auto suppress = in_pack->fetch<kis_alert_suppress_component>(pack_comp_alert_suppress);
+
+        if (suppress != nullptr &&
+                std::find(suppress->headers.begin(), suppress->headers.end(),
+                    arec->get_header()) != suppress->headers.end())
+            return 0;
+
         in_pack->tag_map["ALERT"] = true;
         in_pack->tag_map[fmt::format("ALERT_{}", arec->get_header())] = true;
     }
@@ -354,16 +399,30 @@ int alert_tracker::raise_alert(int in_ref, kis_packet* in_pack,
     if (check_times(arec) != 1)
         return 0;
 
+    // Count it while still locked, so concurrent packets can't all pass the rate check
+    // before any of them is counted
+    struct timeval alert_tm;
+    gettimeofday(&alert_tm, NULL);
+
+    arec->inc_burst_sent(1);
+    arec->inc_total_sent(1);
+    arec->set_time_last(ts_to_double(alert_tm));
+
     lock.unlock();
 
     auto info = std::make_shared<kis_alert_info>();
 
     info->header = arec->get_header();
     info->alertclass = arec->get_alertclass();
-    info->severity = arec->get_severity();
+    info->severity = in_severity.has_value() ? static_cast<unsigned int>(*in_severity) :
+        arec->get_severity();
     info->phy = arec->get_phy();
 
-    gettimeofday(&(info->tm), NULL);
+    info->tm = alert_tm;
+
+    // The packet's own clock, which kismetdb logs it under; a replay's capture time
+    if (in_pack != nullptr)
+        info->packet_tm = in_pack->ts;
 
     info->bssid = bssid;
     info->source = source;
@@ -372,16 +431,13 @@ int alert_tracker::raise_alert(int in_ref, kis_packet* in_pack,
 
     info->channel = in_channel;
 
-    info->text = in_text;
+    info->text = in_text.plain();
+    if (in_text.has_spans())
+        info->text_marked = in_text.marked();
 
     if (gpstracker != nullptr) {
 		gpstracker->get_best_location(info->gps);
 	}
-
-    // Increment and set the timers
-    arec->inc_burst_sent(1);
-    arec->inc_total_sent(1);
-    arec->set_time_last(ts_to_double(info->tm));
 
     lock.lock();
 
@@ -423,14 +479,14 @@ int alert_tracker::raise_alert(int in_ref, kis_packet* in_pack,
 #endif
 
     // Send the text info
-    _MSG(info->header + " " + info->text, MSGFLAG_ALERT);
+    _MSG(censor::format("{} {}", info->header, in_text), MSGFLAG_ALERT);
 
     return 1;
 }
 
 int alert_tracker::raise_one_shot(const std::string& in_header,
         const std::string& in_class, kis_alert_severity in_severity,
-        const std::string& in_text, int in_phy) {
+        const censor::marked_string& in_text, int in_phy) {
     kis_unique_lock<kis_mutex> lock(alert_mutex, std::defer_lock, "alert_tracker raise_one_shot");
 
     kis_alert_info info;
@@ -448,7 +504,9 @@ int alert_tracker::raise_one_shot(const std::string& in_header,
 
     info.channel = "";
 
-    info.text = in_text;
+    info.text = in_text.plain();
+    if (in_text.has_spans())
+        info.text_marked = in_text.marked();
 
     lock.lock();
 
@@ -468,11 +526,11 @@ int alert_tracker::raise_one_shot(const std::string& in_header,
 #ifdef PRELUDE
     // Send alert to Prelude
     if (prelude_alerts)
-        raise_prelude_one_shot(in_header, in_text);
+        raise_prelude_one_shot(in_header, info.text);
 #endif
 
     // Send the text info
-    _MSG(info.header + " " + info.text, MSGFLAG_ALERT);
+    _MSG(censor::format("{} {}", info.header, in_text), MSGFLAG_ALERT);
 
     return 1;
 }
@@ -564,80 +622,60 @@ int alert_tracker::parse_alert_str(std::string alert_str, std::string *ret_name,
         alert_time_unit *ret_limit_unit, int *ret_limit_rate,
         alert_time_unit *ret_limit_burst,
         int *ret_burst_rate) {
+    alert_rate_line r;
 
-    std::vector<std::string> tokens = str_tokenize(alert_str, ",");
-
-    if (tokens.size() != 3) {
-        _MSG_ERROR("Malformed limits for alert '{}'", alert_str);
+    if (parse_alert_rate_line(alert_str, r) != alert_rate_line_error::none)
         return -1;
-    }
 
-    (*ret_name) = str_upper(tokens[0]);
-
-    if (parse_rate_unit(str_lower(tokens[1]), ret_limit_unit, ret_limit_rate) != 1 ||
-        parse_rate_unit(str_lower(tokens[2]), ret_limit_burst, ret_burst_rate) != 1) {
-        _MSG_ERROR("Malformed limits for alert '{}'", alert_str);
-        return -1;
-    }
-
-    return 1;
-}
-
-// Split up a rate/unit string into real values
-int alert_tracker::parse_rate_unit(std::string in_ru, alert_time_unit *ret_unit,
-        int *ret_rate) {
-    std::vector<std::string> units = str_tokenize(in_ru, "/");
-
-    if (units.empty() || units.size() > 2) {
-        _MSG_ERROR("Invalid alert rate '{}'", in_ru);
-        return -1;
-    }
-
-    if (units.size() == 1) {
-        // Unit is per minute if not specified
-        (*ret_unit) = sat_minute;
-    } else {
-        // Parse the string unit
-        if (units[1] == "sec" || units[1] == "second") {
-            (*ret_unit) = sat_second;
-        } else if (units[1] == "min" || units[1] == "minute") {
-            (*ret_unit) = sat_minute;
-        } else if (units[1] == "hr" || units[1] == "hour") {
-            (*ret_unit) = sat_hour;
-        } else if (units[1] == "day") {
-            (*ret_unit) = sat_day;
-        } else {
-            _MSG("Invalid time unit for alert rate '" + units[1] + "'",
-                    MSGFLAG_ERROR);
-            return -1;
-        }
-    }
-
-    // Get the number
-    if (sscanf(units[0].c_str(), "%d", ret_rate) != 1 || *ret_rate < 0) {
-        _MSG("Invalid rate '" + units[0] + "' for alert", MSGFLAG_ERROR);
-        return -1;
-    }
+    *ret_name = r.name;
+    *ret_limit_unit = r.limit.unit;
+    *ret_limit_rate = r.limit.count;
+    *ret_limit_burst = r.burst.unit;
+    *ret_burst_rate = r.burst.count;
 
     return 1;
 }
 
 int alert_tracker::parse_alert_config(config_file *in_conf) {
-    std::vector<std::string> clines = in_conf->fetch_opt_vec("alert");
+    // One-line rates and alerts.rate.<alert> groups; the latest definition of each alert wins
+    std::vector<std::string> def_errors;
+    std::vector<std::string> def_fatal;
+    const auto defs = in_conf->fetch_opt_definitions("alerts.rate", def_errors, def_fatal);
 
-    for (unsigned int x = 0; x < clines.size(); x++) {
-        alert_conf_rec *rec = new alert_conf_rec;
+    for (const auto& e : def_errors)
+        _MSG_ERROR("{}", e);
 
-        if (parse_alert_str(clines[x], &(rec->header), &(rec->limit_unit),
-                    &(rec->limit_rate), &(rec->burst_unit),
-                    &(rec->limit_burst)) < 0) {
-            _MSG_FATAL("Invalid 'alert' config option {}; expected HEADER,rate,burstrate", clines[x]);
-            Globalreg::globalreg->fatal_condition = 1;
-            delete rec;
-            return -1;
-        }
+    // A group line that can't be read stops Kismet, as a bad one-line rate does
+    if (!def_fatal.empty()) {
+        for (const auto& e : def_fatal)
+            _MSG_FATAL("{}", e);
+        Globalreg::globalreg->fatal_condition = 1;
+        return -1;
+    }
 
-        alert_conf_map.insert(std::make_pair(rec->header, rec));
+    auto rates = resolve_alert_rates(defs);
+
+    for (const auto& e : rates.errors)
+        _MSG_ERROR("{}", e);
+
+    if (!rates.fatal.empty()) {
+        _MSG_FATAL("{}", rates.fatal);
+        Globalreg::globalreg->fatal_condition = 1;
+        return -1;
+    }
+
+    kis_lock_guard<kis_mutex> lk(alert_mutex, "alert_tracker parse_alert_config");
+
+    // One rate per name, so nothing here is replaced
+    for (const auto& r : rates.rates) {
+        auto rec = std::make_unique<alert_conf_rec>();
+        rec->header = r.rate.name;
+        rec->limit_unit = r.rate.limit.unit;
+        rec->limit_rate = r.rate.limit.count;
+        rec->burst_unit = r.rate.burst.unit;
+        rec->limit_burst = r.rate.burst.count;
+
+        alert_conf_map.insert_or_assign(rec->header, std::move(rec));
     }
 
     return 1;
@@ -653,14 +691,15 @@ int alert_tracker::define_alert(std::string name, alert_time_unit limit_unit, in
         return -1;
     }
 
-    alert_conf_rec *rec = new alert_conf_rec;
+    auto rec = std::make_unique<alert_conf_rec>();
     rec->header = str_upper(name);
     rec->limit_unit = limit_unit;
     rec->limit_rate = limit_rate;
     rec->burst_unit = burst_unit;
     rec->limit_burst = burst_rate;
 
-    alert_conf_map.insert(std::make_pair(rec->header, rec));
+    auto header = rec->header;
+    alert_conf_map.emplace(header, std::move(rec));
 
     return 1;
 }
@@ -682,8 +721,10 @@ int alert_tracker::activate_configured_alert(std::string in_header, std::string 
         auto hi = alert_conf_map.find(hdr);
 
         if (hi == alert_conf_map.end()) {
-            _MSG_INFO("Using default rates of 10/min, 1/sec for alert '{}'", in_header);
-            define_alert(in_header, sat_minute, 10, sat_second, 1);
+            _MSG_INFO("Using default rates of {}, {} for alert '{}'", alert_default_limit_text,
+                    alert_default_burst_text, in_header);
+            define_alert(in_header, alert_default_limit.unit, alert_default_limit.count,
+                    alert_default_burst.unit, alert_default_burst.count);
 
             auto hi_full = alert_conf_map.find(hdr);
             if (hi_full == alert_conf_map.end()) {
@@ -691,9 +732,9 @@ int alert_tracker::activate_configured_alert(std::string in_header, std::string 
                 return -1;
             }
 
-            rec = hi_full->second;
+            rec = hi_full->second.get();
         } else {
-            rec = hi->second;
+            rec = hi->second.get();
         }
     }
 
@@ -715,8 +756,35 @@ int alert_tracker::find_activated_alert(std::string in_header) {
     return -1;
 }
 
+std::shared_ptr<tracked_alert> alert_tracker::find_backlog_alert(uint32_t in_hash) {
+    for (const auto& ai : *alert_backlog_vec) {
+        auto a = std::static_pointer_cast<tracked_alert>(ai);
+
+        if (a->get_hash() == in_hash)
+            return a;
+    }
+
+    return nullptr;
+}
+
+std::optional<alert_tracker::alert_packet_ref> alert_tracker::find_alert_packet_ref(uint32_t in_hash) {
+    kis_lock_guard<kis_mutex> lk(alert_mutex, "alert_tracker find_alert_packet_ref");
+
+    auto a = find_backlog_alert(in_hash);
+    if (a == nullptr)
+        return std::nullopt;
+
+    alert_packet_ref r;
+    r.timestamp = a->get_timestamp();
+    r.packet_timestamp = a->get_packet_timestamp();
+    r.macs = {a->get_transmitter_mac(), a->get_source_mac(), a->get_dest_mac(), a->get_other_mac()};
+
+    return r;
+}
+
 std::shared_ptr<tracker_element>
-alert_tracker::last_alerts_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con, bool wrap) {
+alert_tracker::last_alerts_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con, bool wrap,
+        bool marked) {
 
     std::shared_ptr<tracker_element> transmit;
     std::shared_ptr<tracker_element_map> wrapper;
@@ -754,10 +822,13 @@ alert_tracker::last_alerts_endpoint(std::shared_ptr<kis_net_beast_httpd_connecti
     {
         kis_lock_guard<kis_mutex> lk(alert_mutex, "alert_tracker last_alerts_endpoint");
 
-        for (auto i : *alert_backlog_vec) {
+        for (const auto& i : *alert_backlog_vec) {
             auto ai = std::static_pointer_cast<tracked_alert>(i);
             if (since_time < ai->get_timestamp()) {
-                msgvec->push_back(ai);
+                if (marked)
+                    msgvec->push_back(ai->marked_view());
+                else
+                    msgvec->push_back(ai);
             }
         }
     }
@@ -767,49 +838,33 @@ alert_tracker::last_alerts_endpoint(std::shared_ptr<kis_net_beast_httpd_connecti
 
 void alert_tracker::define_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     try {
-        std::string name = con->json()["name"];
-        std::string description = con->json()["description"];
-        std::string alertclass = con->json()["class"];
-        auto severity = int_to_alert_severity(con->json()["severity"]);
+        alert_api_definition def;
 
-        alert_time_unit limit_unit;
-        int limit_rate;
+        const auto error = read_alert_api_definition(con->json(), def);
+        if (!error.empty())
+            throw std::runtime_error(error);
 
-        alert_time_unit burst_unit;
-        int burst_rate;
-
-        if (parse_rate_unit(str_lower(con->json().value("throttle", "")),
-                    &limit_unit, &limit_rate) < 0) {
-            throw std::runtime_error("could not parse throttle limits");
-        }
-
-        if (parse_rate_unit(str_lower(con->json().value("burst", "")),
-                    &burst_unit, &burst_rate) < 0) {
-            throw std::runtime_error("could not parse burst limits");
-        }
-
-        if (name.empty())
-            throw std::runtime_error("missing alert name");
-
-        if (burst_unit > limit_unit)
-            throw std::runtime_error("burst time unit must not be longer than the throttle time unit");
+        auto severity = int_to_alert_severity(def.severity);
 
         int phyid = KIS_PHY_ANY;
 
-        auto phyname = con->json().value("phyname", "");
-
-        if (phyname != "any" && phyname != "") {
+        if (def.phyname != "any" && def.phyname != "") {
             auto devicetracker =
                 Globalreg::fetch_mandatory_global_as<device_tracker>();
-            kis_phy_handler *phyh = devicetracker->fetch_phy_handler_by_name(phyname);
+            kis_phy_handler *phyh = devicetracker->fetch_phy_handler_by_name(def.phyname);
 
-            if (phyh == NULL)
-                throw std::runtime_error("could not find phy");
+            if (phyh == NULL) {
+                con->set_status(404);
+
+                std::ostream os(&con->response_stream());
+                os << "Invalid request: no phy matches 'phyname'\n";
+                return;
+            }
 
             phyid = phyh->fetch_phy_id();
         }
 
-        if (define_alert(name, limit_unit, limit_rate, burst_unit, burst_rate) < 0) {
+        if (define_alert(def.name, def.limit.unit, def.limit.count, def.burst.unit, def.burst.count) < 0) {
             con->set_status(503);
 
             std::ostream os(&con->response_stream());
@@ -817,7 +872,7 @@ void alert_tracker::define_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_co
             return;
         }
 
-        if (activate_configured_alert(name, alertclass, severity, description, phyid) < 0) {
+        if (activate_configured_alert(def.name, def.alertclass, severity, def.description, phyid) < 0) {
             con->set_status(504);
 
             std::ostream os(&con->response_stream());
@@ -838,46 +893,24 @@ void alert_tracker::raise_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_con
     std::ostream os(&con->response_stream());
 
     try {
-        std::string name = con->json()["name"];
-        std::string text = con->json()["text"];
+        alert_api_raise req;
 
-        auto aref = fetch_alert_ref(name);
+        const auto error = read_alert_api_raise(con->json(), req);
+        if (!error.empty())
+            throw std::runtime_error(error);
+
+        auto aref = fetch_alert_ref(req.name);
 
         if (aref < 0) {
-            con->set_status(400);
-            os << "Invalid request:  Unknown alert type '" << con->escape_html(name) << "'\n";
+            con->set_status(404);
+            os << "Invalid request: no alert matches 'name'\n";
             return;
         }
-
-        std::string bssid = con->json().value("bssid", "");
-        std::string source = con->json().value("source", "");
-        std::string dest = con->json().value("dest", "");
-        std::string other = con->json().value("other", "");
-        std::string channel = con->json().value("channel", "");
-
-        mac_addr bssid_mac, source_mac, dest_mac, other_mac;
-
-        if (bssid.length() != 0)
-            bssid_mac = mac_addr(bssid);
-
-        if (source.length() != 0)
-            source_mac = mac_addr(source);
-
-        if (dest.length() != 0)
-            dest_mac = mac_addr(dest);
-
-        if (other.length() != 0)
-            other_mac = mac_addr(other);
-
-        if (bssid_mac.state.error || source_mac.state.error ||
-                dest_mac.state.error || other_mac.state.error)
-            throw std::runtime_error("invalid MAC address");
 
         if (!potential_alert(aref))
             throw std::runtime_error("alert throttle reached, alert not raised.");
 
-        raise_alert(aref, nullptr, bssid_mac, source_mac, dest_mac, other_mac,
-                channel, text);
+        raise_alert(aref, nullptr, req.bssid, req.source, req.dest, req.other, req.channel, req.text);
 
     } catch (const std::exception& e) {
         con->set_status(400);
@@ -888,7 +921,7 @@ void alert_tracker::raise_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_con
     os << "Alert raised\n";
 }
 
-void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con) {
+void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con, bool marked) {
     std::ostream os(&con->response_stream());
 
     auto summary_vec = std::vector<SharedElementSummary>{};
@@ -915,19 +948,14 @@ void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connec
     auto dt_draw_elem = std::make_shared<tracker_element_uint64>();
 
     try {
-        auto fields = con->json().value("fields", nlohmann::json::array_t{});
+        alert_api_fields fields;
 
-        for (const auto& i : fields) {
-            if (i.is_string()) {
-                summary_vec.push_back(std::make_shared<tracker_element_summary>(i.get<std::string>()));
-            } else if (i.is_array()) {
-                if (i.size() != 2)
-                    throw std::runtime_error("Invalid field map, expected [field, rename]");
+        const auto error = read_alert_api_fields(con->json(), fields);
+        if (!error.empty())
+            throw std::runtime_error(error);
 
-                summary_vec.push_back(std::make_shared<tracker_element_summary>(i[0].get<std::string>(),
-                            i[1].get<std::string>()));
-            }
-        }
+        for (const auto& [path, rename] : fields)
+            summary_vec.push_back(std::make_shared<tracker_element_summary>(path, rename));
     } catch (const std::exception& e) {
         con->set_status(400);
         fmt::print(os, "Invalid request: {}\n", e.what());
@@ -942,8 +970,6 @@ void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connec
 
     // Parse DT data
     try {
-        auto column_number_map = con->json()["colmap"];
-
         // Generic pagination
         auto start_k = con->http_variables().find("page");
         if (start_k != con->http_variables().end()) {
@@ -953,13 +979,13 @@ void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connec
             if (length_k != con->http_variables().end()) {
                 in_window_len = string_to_n<unsigned int>(length_k->second);
 
-                in_window_start *= in_window_len;
+                in_window_start = page_window_start(in_window_start, in_window_len);
             } else {
                 length_k = con->http_variables().find("size");
                 if (length_k != con->http_variables().end())
                     in_window_len = string_to_n<unsigned int>(length_k->second);
 
-                in_window_start *= in_window_len;
+                in_window_start = page_window_start(in_window_start, in_window_len);
             }
 
             // Set the window elements for datatables
@@ -997,6 +1023,7 @@ void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connec
         }
     } catch (const std::exception& e) {
         con->set_status(400);
+        con->set_mime_type("text/plain");
         fmt::print(os, "Invalid request (pagination): {}\n", e.what());
         return;
     }
@@ -1031,7 +1058,7 @@ void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connec
     tracker_element_vector::iterator si = std::next(next_work_vec->begin(), in_window_start);
     tracker_element_vector::iterator ei;
 
-    if (in_window_len + in_window_start >= next_work_vec->size() || in_window_len == 0)
+    if (in_window_len == 0 || in_window_len >= next_work_vec->size() - in_window_start)
         ei = next_work_vec->end();
     else
         ei = std::next(next_work_vec->begin(), in_window_start + in_window_len);
@@ -1049,11 +1076,11 @@ void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connec
                 fa = get_tracker_element_path(order_field, a);
                 fb = get_tracker_element_path(order_field, b);
 
-                if (fa == nullptr)
-                    return in_order_direction == 0;
-
-                if (fb == nullptr)
-                    return in_order_direction != 0;
+                if (fa == nullptr || fb == nullptr) {
+                    if (fa == fb)
+                        return false;
+                    return (fa == nullptr) == (in_order_direction == 0);
+                }
 
                 if (in_order_direction == 0)
                     return fast_sort_tracker_element_less(fa, fb);
@@ -1062,9 +1089,13 @@ void alert_tracker::alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connec
             });
     }
 
-    // Summarize into the output element
+    // Summarize into the output element; search and sort use the plain text
     for (auto i = si; i != ei; ++i) {
-        output_alerts_elem->push_back(summarize_tracker_element(*i, summary_vec, rename_map));
+        if (marked)
+            output_alerts_elem->push_back(summarize_tracker_element(
+                        std::static_pointer_cast<tracked_alert>(*i)->marked_view(), summary_vec, rename_map));
+        else
+            output_alerts_elem->push_back(summarize_tracker_element(*i, summary_vec, rename_map));
     }
 
     // If the transmit wasn't assigned to a wrapper...

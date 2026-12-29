@@ -21,8 +21,15 @@
 
 #include "config.h"
 
+#include <array>
+#include <compare>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <sstream>
+#include <thread>
+#include <tuple>
 #include <sys/time.h>
 #ifdef HAVE_STDINT_H
 #include <stdint.h>
@@ -34,9 +41,15 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/random.h>
+#endif
 
 #include "util.h"
 #include "fmt.h"
+#include "wire_order.h"
 
 // UUID Generation
 // From e2fstools, Theodore Ts'o
@@ -84,29 +97,29 @@ public:
         generate_time_uuid(in_node);
     }
 
+    // Exactly 8-4-4-4-12 hex digits; anything else, trailing bytes included, is an error with
+    // every field zero
     void from_string(const std::string& in) {
-        error = 0;
         time_low = 0;
         time_mid = 0;
         time_hi = 0;
         clock_seq = 0;
         node = 0;
-        hash = 0;
+        error = 1;
 
-        uint8_t node_f[6];
+        if (const auto f = parse_fields(in)) {
+            time_low = static_cast<uint32_t>((*f)[0]);
+            time_mid = static_cast<uint16_t>((*f)[1]);
+            time_hi = static_cast<uint16_t>((*f)[2]);
+            clock_seq = static_cast<uint16_t>((*f)[3]);
 
-        if (sscanf(in.c_str(), "%08x-%04hx-%04hx-%04hx-%02hhx%02hhx%02hhx%02hhx%02hhx%02hhx",
-                    &time_low, &time_mid, &time_hi, &clock_seq,
-                    &node_f[0], &node_f[1], &node_f[2], &node_f[3], &node_f[4], &node_f[5]) != 10)
-            error = 1;
+            // The first node byte is the low byte of node
+            for (unsigned int i = 0; i < 6; i++)
+                node |= (((*f)[4] >> (8 * (5 - i))) & 0xFF) << (8 * i);
 
-        node =
-            ((uint64_t) node_f[5] << 40) |
-            ((uint64_t) node_f[4] << 32) |
-            ((uint64_t) node_f[3] << 24) |
-            ((uint64_t) node_f[2] << 16) |
-            ((uint64_t) node_f[1] << 8) |
-            ((uint64_t) node_f[0]);
+            error = 0;
+        }
+
         hash = gen_hash();
     }
 
@@ -124,11 +137,29 @@ public:
         clock_seq |= 0x8000;
         time_mid = (uint16_t) clock_mid;
         time_hi = ((clock_mid >> 16) & 0x0FFF) | 0x1000;
-#ifdef LITTLE_ENDIAN
-        get_random_bytes(reinterpret_cast<uint8_t *>(&node), 6);
-#else
-        get_random_bytes(reinterpret_cast<uint8_t *>(&node) + 2, 6);
-#endif
+        uint8_t node_b[8] = {0};
+        get_random_bytes(node_b, 6);
+        // RFC 4122 4.5: set the multicast bit (LSB of the first printed node octet, the low byte
+        // of node) so a random node never matches a real interface MAC
+        node_b[0] |= 0x01;
+        node = kismet::load_le<uint64_t>(node_b);
+        error = 0;
+        hash = gen_hash();
+    }
+
+    // RFC 4122 v4, fully random; carries no time or host information
+    void generate_random_uuid() {
+        uint8_t b[16] = {0};
+        get_random_bytes(b, sizeof(b));
+
+        time_low = kismet::load_be<uint32_t>(b);
+        time_mid = kismet::load_be<uint16_t>(b + 4);
+        time_hi = (kismet::load_be<uint16_t>(b + 6) & 0x0FFF) | 0x4000;
+        clock_seq = (kismet::load_be<uint16_t>(b + 8) & 0x3FFF) | 0x8000;
+
+        uint8_t node_b[8] = {0};
+        memcpy(node_b, b + 10, 6);
+        node = kismet::load_le<uint64_t>(node_b);
         error = 0;
         hash = gen_hash();
     }
@@ -147,11 +178,9 @@ public:
         clock_seq |= 0x8000;
         time_mid = (uint16_t) clock_mid;
         time_hi = ((clock_mid >> 16) & 0x0FFF) | 0x1000;
-#ifdef LITTLE_ENDIAN
-        memcpy(reinterpret_cast<uint8_t *>(&node), in_node, 6);
-#else
-        memcpy(reinterpret_cast<uint8_t *>(&node) + 2, in_node, 6);
-#endif
+        uint8_t node_b[8] = {0};
+        memcpy(node_b, in_node, 6);
+        node = kismet::load_le<uint64_t>(node_b);
         error = 0;
         hash = gen_hash();
     }
@@ -190,30 +219,14 @@ public:
         return false;
     }
 
-    inline bool operator== (const uuid& op) const {
-        return (hash == op.hash);
-        /*
-        return (time_low == op.time_low && time_mid == op.time_mid &&
-                time_hi == op.time_hi && clock_seq == op.clock_seq &&
-                node == op.node);
-                */
+    bool operator==(const uuid& op) const {
+        return time_low == op.time_low && time_mid == op.time_mid && time_hi == op.time_hi &&
+            clock_seq == op.clock_seq && node == op.node;
     }
 
-    inline bool operator!= (const uuid& op) const {
-        return (hash != op.hash);
-        /*
-        return (time_low != op.time_low || time_mid != op.time_mid ||
-                time_hi != op.time_hi || clock_seq != op.clock_seq ||
-                node != op.node);
-                */
-    }
-
-    inline bool operator<= (const uuid& op) const {
-        return hash <= op.hash;
-    }
-
-    inline bool operator< (const uuid& op) const {
-        return hash < op.hash;
+    std::strong_ordering operator<=>(const uuid& op) const {
+        return std::tie(time_low, time_mid, time_hi, clock_seq, node) <=>
+            std::tie(op.time_low, op.time_mid, op.time_hi, op.clock_seq, op.node);
     }
 
     uuid& operator= (const uuid& op) {
@@ -243,19 +256,82 @@ protected:
         return std::hash<std::string>{}(as_string());
     }
 
-    void get_random_bytes(void *buf, int nbytes) {
+    static constexpr int hex_value(char c) {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F')
+            return c - 'A' + 10;
+        return -1;
+    }
+
+    // The five hex fields of an 8-4-4-4-12 UUID, or nullopt
+    static constexpr std::optional<std::array<uint64_t, 5>> parse_fields(std::string_view in) {
+        constexpr size_t text_len = 36;
+
+        if (in.size() != text_len)
+            return std::nullopt;
+
+        std::array<uint64_t, 5> fields{};
+        size_t field = 0;
+
+        for (size_t i = 0; i < text_len; i++) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (in[i] != '-')
+                    return std::nullopt;
+                field++;
+                continue;
+            }
+
+            const auto v = hex_value(in[i]);
+
+            if (v < 0)
+                return std::nullopt;
+
+            fields[field] = (fields[field] << 4) | static_cast<uint64_t>(v);
+        }
+
+        return fields;
+    }
+
+    // Unbuffered: stdio would pull a whole buffer from the device for a few bytes
+    static bool read_urandom(void *buf, size_t nbytes) {
+        int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            return false;
+
+        unsigned char *cp = static_cast<unsigned char *>(buf);
+        size_t got = 0;
+
+        while (got < nbytes) {
+            auto r = ::read(fd, cp + got, nbytes - got);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                break;
+            got += static_cast<size_t>(r);
+        }
+
+        ::close(fd);
+        return got == nbytes;
+    }
+
+    static void get_random_bytes(void *buf, int nbytes) {
         int i, r;
         unsigned char *cp = (unsigned char *) buf;
 
         FILE *random;
 
-        if ((random = fopen("/dev/urandom", "rb")) != NULL) {
-            r = fread(buf, nbytes, 1, random);
-            fclose(random);
+        if (nbytes <= 0)
+            return;
 
-            if (r >= 1)
-                return;
-        }
+        // getentropy takes at most 256 bytes a call
+        if (nbytes <= 256 && getentropy(buf, nbytes) == 0)
+            return;
+
+        if (read_urandom(buf, nbytes))
+            return;
 
         if ((random = fopen("/dev/random", "rb")) != NULL) {
             r = fread(buf, nbytes, 1, random);
@@ -274,32 +350,44 @@ protected:
         return;
     }
 
+    // Clock state is shared by every thread; the random clock sequence is read once, outside the lock
     int get_clock(uint32_t *in_clock_high, uint32_t *in_clock_low,
             uint16_t *in_clock_seq) {
+        static std::mutex clock_mutex;
+        static uint16_t last_clock_seq = []() {
+            uint16_t seq = 0;
+            get_random_bytes(&seq, sizeof(seq));
+            return static_cast<uint16_t>(seq & 0x3FFF);
+        }();
         static int adjustment = 0;
         static struct timeval last = {0, 0};
-        static uint16_t	clock_seq;
         struct timeval tv;
         unsigned long long clock_reg;
+
+        std::unique_lock<std::mutex> lock(clock_mutex);
 
 try_again:
         gettimeofday(&tv, 0);
         if ((last.tv_sec == 0) && (last.tv_usec == 0)) {
-            get_random_bytes(&clock_seq, sizeof(clock_seq));
-            clock_seq &= 0x3FFF;
             last = tv;
             last.tv_sec--;
         }
         if ((tv.tv_sec < last.tv_sec) ||
                 ((tv.tv_sec == last.tv_sec) &&
                  (tv.tv_usec < last.tv_usec))) {
-            clock_seq = (clock_seq+1) & 0x3FFF;
+            last_clock_seq = (last_clock_seq+1) & 0x3FFF;
             adjustment = 0;
             last = tv;
         } else if ((tv.tv_sec == last.tv_sec) &&
                 (tv.tv_usec == last.tv_usec)) {
-            if (adjustment >= MAX_ADJUSTMENT)
+            // Ticks 0-9 of this microsecond are used up (tick 10 is the next microsecond's 0);
+            // let other threads in while it passes
+            if (adjustment >= MAX_ADJUSTMENT - 1) {
+                lock.unlock();
+                std::this_thread::yield();
+                lock.lock();
                 goto try_again;
+            }
             adjustment++;
         } else {
             adjustment = 0;
@@ -312,7 +400,7 @@ try_again:
 
         *in_clock_high = clock_reg >> 32;
         *in_clock_low = (uint32_t) clock_reg;
-        *in_clock_seq = clock_seq;
+        *in_clock_seq = last_clock_seq;
         return 0;
     }
 
@@ -326,9 +414,12 @@ std::istream& operator>>(std::istream &is, uuid& u);
 template <>struct fmt::formatter<uuid> : fmt::ostream_formatter {};
 
 namespace std {
+    // From the fields, so uuids which compare equal always hash equal
     template<> struct hash<uuid> {
         std::size_t operator()(uuid const& u) const noexcept {
-            return u.hash;
+            const uint64_t a = ((uint64_t) u.time_low << 32) | ((uint64_t) u.time_mid << 16) | u.time_hi;
+            const uint64_t b = ((uint64_t) u.clock_seq << 48) | u.node;
+            return std::hash<uint64_t>{}(a) ^ (std::hash<uint64_t>{}(b) << 1);
         }
     };
 }

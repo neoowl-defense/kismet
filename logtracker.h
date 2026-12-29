@@ -21,10 +21,12 @@
 
 #include "config.h"
 
+#include <atomic>
 #include <memory>
 
 #include "globalregistry.h"
 #include "kis_mutex.h"
+#include "log_disk_util.h"
 #include "trackedelement.h"
 #include "devicetracker_component.h"
 #include "streamtracker.h"
@@ -34,6 +36,8 @@ typedef std::shared_ptr<kis_logfile_builder> shared_log_builder;
 
 class kis_logfile;
 typedef std::shared_ptr<kis_logfile> shared_logfile;
+
+class log_disk_monitor;
 
 // Logfile builders are responsible for telling the logging tracker what sort of 
 // log we are, the type and default name, if we're a singleton log that can't have multiple
@@ -186,14 +190,75 @@ public:
         set_int_log_open(false);
     }
 
+    // Start a new file soon, as a size or time limit would.  Returns false with the reason
+    // in err when this log can't: it isn't open, its type doesn't start new files, or its
+    // template has no %i to number them.
+    virtual bool request_rotate(std::string& err) {
+        err = "this log type can't start a new file";
+        return false;
+    }
+
+    // Published once a log file is complete and closed: when a size or time limit or a
+    // rotate request starts the next file, and when the log is closed.  A kismetdb file a
+    // pcapng download is still reading is finished when that download ends.
+    // kismet.logfile.wal_left is 1 when a kismetdb file was still open in another program
+    // and its -wal file (path + "-wal") holds part of it; keep the two together.
+    static std::string event_log_finished() {
+        return "LOG_FINISHED";
+    }
+
+    // A template that can name another file
+    static bool template_numbers_files(const std::string& in_template) {
+        return in_template.find("%i") != std::string::npos ||
+            in_template.find("%I") != std::string::npos;
+    }
+
     __ProxyPrivSplit(log_uuid, uuid, uuid, uuid, log_uuid);
     __ProxyTrackable(builder, kis_logfile_builder, builder);
-    __ProxyPrivSplit(log_path, std::string, std::string, std::string, log_path);
+    // The path and open state change on a log's own writer path (rotation) while the disk
+    // monitor reads them; path_mutex is a leaf, nothing else is taken under it
+    __ProxyPrivSplitM(log_path, std::string, std::string, std::string, log_path, path_mutex);
     __ProxyPrivSplit(log_template, std::string, std::string, std::string, log_template);
-    __ProxyPrivSplit(log_open, uint8_t, bool, bool, log_open);
+    __ProxyPrivSplitM(log_open, uint8_t, bool, bool, log_open, path_mutex);
     __ProxyPrivSplit(log_desc, std::string, std::string, std::string, log_description);
 
+    // The files this log writes and the directories whose free space it uses, for the disk
+    // space monitor; called with no lock held
+    virtual log_disk_footprint get_disk_footprint() {
+        return log_disk_default_footprint(get_log_path());
+    }
+
+    virtual void pre_serialize() override {
+        tracker_component::pre_serialize();
+        log_rotate_overdue->set(rotate_overdue_since.load());
+
+        const auto moved = path_moved_since();
+        log_moved_since->set(moved);
+        log_error->set(moved != 0 ? moved_error : "");
+    }
+
 protected:
+    static constexpr const char *moved_error =
+        "the file at this path was moved, replaced or removed while Kismet was writing it, "
+        "and isn't this log; Kismet keeps logging to its own file under its new name";
+
+    // When the file at log_path was found to no longer be this log's (unix time), 0 while it
+    // is; serialized as kismet.logfile.moved_since, with the reason in kismet.logfile.error.
+    // Called while serializing, so it takes no lock that serializing a log record could hold.
+    virtual uint64_t path_moved_since() const {
+        return 0;
+    }
+
+    // When the next file was due but held up (unix time), 0 when it isn't; serialized as
+    // kismet.logfile.rotate_overdue_since
+    std::atomic<uint64_t> rotate_overdue_since{0};
+
+    // Publish event_log_finished for a file, with the log's uuid while it was written (a
+    // kismetdb log takes the uuid of each new file), its path and why it ended: "size",
+    // "duration", "api" or "close"
+    void publish_log_finished(const uuid& in_log_uuid, const std::string& in_path,
+            const std::string& in_reason, bool in_wal_left = false);
+
     virtual void register_fields() override {
         tracker_component::register_fields();
 
@@ -202,6 +267,14 @@ protected:
         register_field("kismet.logfile.path", "filesystem path to log", &log_path);
         register_field("kismet.logfile.template", "log name template", &log_template);
         register_field("kismet.logfile.open", "log is currently open", &log_open);
+        register_field("kismet.logfile.rotate_overdue_since",
+                "when the next file was due but held up (unix time), 0 when it isn't",
+                &log_rotate_overdue);
+        register_field("kismet.logfile.moved_since",
+                "when the file at the log path was found moved or replaced and no longer this "
+                "log (unix time), 0 when it isn't", &log_moved_since);
+        register_field("kismet.logfile.error", "why the log isn't working as it should, empty "
+                "when it is", &log_error);
 
     }
 
@@ -209,12 +282,16 @@ protected:
     shared_log_builder builder;
 
     kis_mutex log_mutex;
+    kis_mutex path_mutex{"kis_logfile path"};
 
     std::shared_ptr<tracker_element_uuid> log_uuid;
     std::shared_ptr<tracker_element_string> log_description;
     std::shared_ptr<tracker_element_string> log_path;
     std::shared_ptr<tracker_element_uint8> log_open;
     std::shared_ptr<tracker_element_string> log_template;
+    std::shared_ptr<tracker_element_uint64> log_rotate_overdue;
+    std::shared_ptr<tracker_element_uint64> log_moved_since;
+    std::shared_ptr<tracker_element_string> log_error;
 };
 
 class log_tracker : public tracker_component, public lifetime_global, public deferred_startup, 
@@ -260,11 +337,19 @@ public:
     __ProxyPrivSplit(log_prefix, std::string, std::string, std::string, log_prefix);
     __ProxyPrivSplit(log_template, std::string, std::string, std::string, log_template);
 
+    // Held while the log list and log records are read or changed
+    kis_mutex& get_tracker_mutex() { return tracker_mutex; }
+
 protected:
     virtual void register_fields() override;
     virtual void reserve_fields(std::shared_ptr<tracker_element_map> e) override;
 
+    // Files and directories of the open logs, and the log prefix while logging is on
+    log_disk_footprint open_logs_footprint();
+
     kis_mutex tracker_mutex;
+
+    std::shared_ptr<log_disk_monitor> disk_monitor;
 
     std::shared_ptr<stream_tracker> streamtracker;
 

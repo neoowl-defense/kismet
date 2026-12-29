@@ -8,20 +8,20 @@
 #include <string.h>
 #include <termios.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 
 #include "../config.h"
 
 #include "nrf_52840.h"
+#include "nrf_52840_ids.h"
 
 #include "../capture_framework.h"
+#include "../device_open.h"
 
-volatile int STOP=FALSE;
-
-#define MODEMDEVICE "/dev/ttyACM0"
+#ifndef CRTSCTS
 #define CRTSCTS  020000000000 /*should be defined but isn't with the C99*/
-
-#define CHECK_BIT(var,pos) ((var) & (1<<(pos)))
+#endif
 
 /* A full size frame is 254 hex characters plus the labels and values */
 #define NRF_LINE_MAX 512
@@ -114,9 +114,36 @@ int nrf_receive_payload(kis_capture_handler_t *caph, uint8_t *rx_buf, size_t rx_
 
     while (1) {
         if (localnrf->rbuf_pos >= localnrf->rbuf_len) {
+            struct pollfd pfd = { .fd = localnrf->fd, .events = POLLIN };
+            int pr = poll(&pfd, 1, 100);
+
+            if (pr < 0) {
+                if (errno == EINTR)
+                    continue;
+                return -1;
+            }
+
+            if (pr == 0) {
+                if (++loop_ctr > 1)
+                    return 0;
+                continue;
+            }
+
+            /* hangup or error without data; the device is gone */
+            if (!(pfd.revents & POLLIN)) {
+                errno = EIO;
+                return -1;
+            }
+
             pthread_mutex_lock(&(localnrf->serial_mutex));
             res = read(localnrf->fd, localnrf->rbuf, sizeof(localnrf->rbuf));
             pthread_mutex_unlock(&(localnrf->serial_mutex));
+
+            /* readable but nothing read is a hung up tty */
+            if (res == 0) {
+                errno = EIO;
+                return -1;
+            }
 
             if (res < 0) {
                 if (errno == EINTR)
@@ -244,16 +271,16 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition
         return 0;
     }
 
-    snprintf(cap_if, 32, "nrf52840-%12X",adler32_csum((unsigned char *) device, strlen(device)));
+    nrf52840_format_capif(cap_if, sizeof(cap_if), adler32_csum((unsigned char *) device, strlen(device)));
 
     /* Make a spoofed, but consistent, UUID based on the adler32 of the interface name 
      * and the serial device */
     if ((placeholder_len = cf_find_flag(&placeholder, "uuid", definition)) > 0) {
         *uuid = strndup(placeholder, placeholder_len);
     } else {
-        snprintf(errstr, STATUS_MAX, "%08X-0000-0000-0000-%12X",
-                adler32_csum((unsigned char *) "kismet_cap_nrf_52840", 
-                    strlen("kismet_cap_nrf_52840")) & 0xFFFFFFFF,
+        nrf52840_format_uuid(errstr, STATUS_MAX,
+                adler32_csum((unsigned char *) "kismet_cap_nrf_52840",
+                    strlen("kismet_cap_nrf_52840")),
                 adler32_csum((unsigned char *) device,
                     strlen(device)));
         *uuid = strdup(errstr);
@@ -318,16 +345,16 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return -1;
     }
 
-    snprintf(cap_if, 32, "nrf52840-%12X",adler32_csum((unsigned char *) device, strlen(device)));
+    nrf52840_format_capif(cap_if, sizeof(cap_if), adler32_csum((unsigned char *) device, strlen(device)));
 
     /* Make a spoofed, but consistent, UUID based on the adler32 of the interface name 
      * and the serial device */
     if ((placeholder_len = cf_find_flag(&placeholder, "uuid", definition)) > 0) {
         *uuid = strndup(placeholder, placeholder_len);
     } else {
-        snprintf(errstr, STATUS_MAX, "%08X-0000-0000-0000-%12X",
-                adler32_csum((unsigned char *) "kismet_cap_nrf_52840", 
-                    strlen("kismet_cap_nrf_52840")) & 0xFFFFFFFF,
+        nrf52840_format_uuid(errstr, STATUS_MAX,
+                adler32_csum((unsigned char *) "kismet_cap_nrf_52840",
+                    strlen("kismet_cap_nrf_52840")),
                 adler32_csum((unsigned char *) device,
                     strlen(device)));
         *uuid = strdup(errstr);
@@ -347,13 +374,22 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     (*ret_interface)->channels_len = 16;
 
     pthread_mutex_lock(&(localnrf->serial_mutex));
-    /* open for r/w but no tty */
-    localnrf->fd = open(device, O_RDWR | O_NOCTTY);
+    localnrf->fd = cf_open_device(device, O_RDWR, CF_DEVICE_TTY, errstr, STATUS_MAX);
 
     if (localnrf->fd < 0) {
         snprintf(msg, STATUS_MAX, "%s failed to open serial device - %s",
-                localnrf->name, strerror(errno));
+                localnrf->name, errstr);
 		pthread_mutex_unlock(&localnrf->serial_mutex);
+        free(device);
+        return -1;
+    }
+
+    /* Root was needed only for the open */
+    if (cf_drop_to_real_ids() < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not drop root privileges", localnrf->name);
+        close(localnrf->fd);
+        localnrf->fd = -1;
+        pthread_mutex_unlock(&localnrf->serial_mutex);
         free(device);
         return -1;
     }
@@ -560,6 +596,12 @@ int main(int argc, char *argv[]) {
 
     /* Strip our privs */
     cf_drop_most_caps(caph);
+
+    /* So the capture threads lose their capabilities too when the open drops root */
+    if (cf_clear_keepcaps() < 0) {
+        fprintf(stderr, "FATAL: could not clear keep-caps: %s\n", strerror(errno));
+        return -1;
+    }
 
     cf_handler_loop(caph);
 

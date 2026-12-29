@@ -31,9 +31,6 @@
 #include <net80211/ieee80211.h>
 #include <net80211/ieee80211_ioctl.h>
 #include <net80211/ieee80211_radiotap.h>
-#if defined(SYS_OPENBSD)
-#define ieee80211_radiotap_presence ieee80211_radiotap_type
-#endif
 #endif // Open/Net
 
 #ifdef SYS_FREEBSD
@@ -52,8 +49,11 @@
 #endif
 
 #include "kis_dlt_radiotap.h"
+#include "crc32.h"
 
+#include "dot11_phy_rate.h"
 #include "kis_datasource.h"
+#include "radiotap_walk.h"
 
 #include "tcpdump-extract.h"
 
@@ -69,18 +69,13 @@
 #endif
 
 kis_dlt_radiotap::kis_dlt_radiotap() :
-    kis_dlt_handler() {
+    kis_dlt_handler(packet_chain::postcap_bytes::preserves_radiotap) {
 
     dlt_name = "Radiotap";
     dlt = DLT_IEEE802_11_RADIO;
 
     _MSG("Registering support for DLT_RADIOTAP packet header decoding", MSGFLAG_INFO);
-
-    crc32_init_table_80211(crc32_table);
 }
-
-#define ALIGN_OFFSET(offset, width) \
-        ( (((offset) + ((width) - 1)) & (~((width) - 1))) - offset )
 
 #define IEEE80211_CHAN_700 0x0001
 #define IEEE80211_CHAN_800 0x0002
@@ -135,10 +130,9 @@ kis_dlt_radiotap::kis_dlt_radiotap() :
 #define    IEEE80211_IS_CHAN_T(_flags) \
     ((_flags & IEEE80211_CHAN_T) == IEEE80211_CHAN_T)
 
-// Radiotap TLVs (radiotap.org/fields/TLV), not in every system header.  The TLV bit in the
-// first presence word means a TLV list follows all the other fields and fills the rest of
-// the header.
-constexpr unsigned int radiotap_tlv_bit = 28;
+// Radiotap TLVs (radiotap.org/fields/TLV), not in every system header.  The TLV bit means a
+// TLV list follows all the other fields and fills the rest of the header
+// (kis_radiotap::walk finds where it starts).
 constexpr uint16_t radiotap_tlv_vendor_namespace = 30;
 constexpr uint16_t radiotap_tlv_s1g = 32;
 
@@ -148,7 +142,7 @@ constexpr uint8_t morse_oui[3] = { 0x0c, 0xbf, 0x74 };
 constexpr uint16_t morse_vendor_freq_khz = 35;
 
 static void radiotap_parse_tlvs(const u_char *p, const u_char *end,
-        const std::shared_ptr<kis_packet>& in_pack) {
+        const std::shared_ptr<kis_packet>& in_pack, dot11_radiotap_rate& rate) {
     while (end - p >= 4) {
         const uint16_t type = EXTRACT_LE_16BITS(p);
         const uint16_t len = EXTRACT_LE_16BITS(p + 2);
@@ -156,6 +150,8 @@ static void radiotap_parse_tlvs(const u_char *p, const u_char *end,
 
         if (len > end - p)
             return;
+
+        rate.tlv(type, std::span<const uint8_t>(p, len));
 
         switch (type) {
             case radiotap_tlv_s1g:
@@ -190,12 +186,6 @@ static void radiotap_parse_tlvs(const u_char *p, const u_char *end,
     }
 }
 
-#define BITNO_32(x) (((x) >> 16) ? 16 + BITNO_16((x) >> 16) : BITNO_16((x)))
-#define BITNO_16(x) (((x) >> 8) ? 8 + BITNO_8((x) >> 8) : BITNO_8((x)))
-#define BITNO_8(x) (((x) >> 4) ? 4 + BITNO_4((x) >> 4) : BITNO_4((x)))
-#define BITNO_4(x) (((x) >> 2) ? 2 + BITNO_2((x) >> 2) : BITNO_2((x)))
-#define BITNO_2(x) (((x) & 2) ? 1 : 0)
-#define BIT(n)    (1 << n)
 int kis_dlt_radiotap::handle_packet(const std::shared_ptr<kis_packet>& in_pack) {
     if (in_pack->has(pack_comp_decap))
         return 1;
@@ -221,284 +211,31 @@ int kis_dlt_radiotap::handle_packet(const std::shared_ptr<kis_packet>& in_pack) 
         return 1;
     }
 
-    union {
-        int8_t    i8;
-        int16_t    i16;
-        u_int8_t    u8;
-        u_int16_t    u16;
-        u_int32_t    u32;
-        u_int64_t    u64;
-    } u;
-    union {
-        int8_t        i8;
-        int16_t        i16;
-        u_int8_t    u8;
-        u_int16_t    u16;
-        u_int32_t    u32;
-        u_int64_t    u64;
-    } u2;
-
-    u2.u64 = 0;
-
-    const struct ieee80211_radiotap_header *hdr;
-    u_int32_t present, next_present;
-    const u_int32_t *presentp, *last_presentp;
-    enum ieee80211_radiotap_presence bit;
-    int bit0;
-    const u_char *iter;
-    const u_char *iter_start;
-
     int fcs_cut = 0; // fcs at end of frame
     bool fcs_flag_invalid = false; // fcs known invalid
 
-    if (linkchunk->length() < sizeof(*hdr)) {
+    if (linkchunk->length() < kis_radiotap::header_min_len) {
         return 0;
     }
 
-    // Assign it to the callback data
-    hdr = reinterpret_cast<const struct ieee80211_radiotap_header *>(linkchunk->data());
-    if (linkchunk->length() < EXTRACT_LE_16BITS(&hdr->it_len)) {
+    const auto rt = reinterpret_cast<const uint8_t *>(linkchunk->data());
+    const auto radiotap_len = EXTRACT_LE_16BITS(rt + 2);
+    if (radiotap_len < kis_radiotap::header_min_len || linkchunk->length() < radiotap_len) {
         return 0;
     }
-
-    // null-statement for-loop
-    for (last_presentp = &hdr->it_present;
-         (EXTRACT_LE_32BITS(last_presentp) & BIT(IEEE80211_RADIOTAP_EXT)) != 0 &&
-         (const u_char *) (last_presentp + 1) <= (const u_char *) linkchunk->data() +
-         EXTRACT_LE_16BITS(&(hdr->it_len)); last_presentp++);
-
-    /* are there more bitmap extensions than bytes in header? */
-    if ((EXTRACT_LE_32BITS(last_presentp) & BIT(IEEE80211_RADIOTAP_EXT)) != 0) {
-        // snprintf(errstr, STATUS_MAX, "pcap radiotap converter got corrupted " "Radiotap bitmap length");
-        // globalreg->messagebus->inject_message(errstr, MSGFLAG_ERROR);
-        return 0;
-    }
-
-    auto decapchunk = packetchain->new_packet_component<kis_datachunk>();
-
-    decapchunk->dlt = KDLT_IEEE802_11;
-
-    iter = (const u_char*) (last_presentp + 1);
-    // Alignment in Radiotap must be done from the beginning of the header,
-    // not from the byte following the last bitmap.
-    iter_start = (const u_char*) (linkchunk->data());
-
-    const u_char *rt_end = iter_start + EXTRACT_LE_16BITS(&hdr->it_len);
-
-    // Aligns to a field and checks it fits in the header; a header claiming more
-    // fields than it holds stops parsing there
-    bool truncated = false;
-    auto field_fits = [&](unsigned int align, size_t size) {
-        iter += ALIGN_OFFSET((unsigned int) (iter - iter_start), align);
-
-        if (iter > rt_end || size > (size_t) (rt_end - iter)) {
-            truncated = true;
-            return false;
-        }
-
-        return true;
-    };
 
     bool assigned_signal = false;
-    bool tlv_present = false;
 
-    for (bit0 = 0, presentp = &hdr->it_present; presentp <= last_presentp && !truncated; presentp++, bit0 += 32) {
-        // printf("record num %d\n", record_num);
-        // printf("present %x\n", *presentp);
+    dot11_radiotap_rate phy_rate(kis_radiotap::openbsd_bits);
 
-        int record_antenna = -1;
-        int record_signal = 0;
-        bool signal_present = false;
+    // Signal and antenna of one radiotap namespace (one per antenna on mac80211), applied
+    // once all its fields are seen
+    size_t record = 0;
+    int record_antenna = -1;
+    int record_signal = 0;
+    bool signal_present = false;
 
-        for (present = EXTRACT_LE_32BITS(presentp); present; present = next_present) {
-            /* clear the least significant bit that is set */
-            next_present = present & (present - 1);
-
-            /* extract the least significant bit that is set */
-            bit = (enum ieee80211_radiotap_presence) ((bit0 + BITNO_32(present ^ next_present)) % 32);
-
-            // printf("record %d bit %d\n", record_num, bit);
-
-            if (bit0 == 0 && (unsigned int) bit == radiotap_tlv_bit) {
-                tlv_present = true;
-                continue;
-            }
-
-            switch (bit) {
-                case IEEE80211_RADIOTAP_FLAGS:
-                case IEEE80211_RADIOTAP_RATE:
-                case IEEE80211_RADIOTAP_ANTENNA:
-                case IEEE80211_RADIOTAP_DBM_ANTSIGNAL:
-                case IEEE80211_RADIOTAP_DBM_ANTNOISE:
-                    if (!field_fits(1, 1))
-                        break;
-                    u.u8 = *iter++;
-                    break;
-                case IEEE80211_RADIOTAP_DBM_TX_POWER:
-                    if (!field_fits(1, 1))
-                        break;
-                    u.i8 = *iter++;
-                    break;
-                case IEEE80211_RADIOTAP_CHANNEL:
-                    if (!field_fits(2, 4))
-                        break;
-
-                    u.u16 = EXTRACT_LE_16BITS(iter);
-                    iter += sizeof(u.u16);
-                    u2.u16 = EXTRACT_LE_16BITS(iter);
-                    iter += sizeof(u2.u16);
-                    break;
-                case IEEE80211_RADIOTAP_FHSS:
-                case IEEE80211_RADIOTAP_LOCK_QUALITY:
-                case IEEE80211_RADIOTAP_TX_ATTENUATION:
-                case IEEE80211_RADIOTAP_DB_TX_ATTENUATION:
-                    if (!field_fits(2, 2))
-                        break;
-
-                    u.u16 = EXTRACT_LE_16BITS(iter);
-                    iter += sizeof(u.u16);
-                    break;
-                case IEEE80211_RADIOTAP_TSFT:
-                    if (!field_fits(8, 8))
-                        break;
-
-                    u.u64 = EXTRACT_LE_64BITS(iter);
-                    iter += sizeof(u.u64);
-                    break;
-#if defined(SYS_OPENBSD)
-                case IEEE80211_RADIOTAP_RSSI:
-                    if (!field_fits(1, 2))
-                        break;
-                    u.u8 = EXTRACT_LE_8BITS(iter);
-                    iter += sizeof(u.u8);
-                    u2.u8 = EXTRACT_LE_8BITS(iter);
-                    iter += sizeof(u2.u8);
-                    break;
-#else
-                case IEEE80211_RADIOTAP_RX_FLAGS:
-                    if (!field_fits(2, 2))
-                        break;
-
-                    u.u16 = EXTRACT_LE_16BITS(iter);
-                    iter += sizeof(u.u16);
-                    break;
-                case IEEE80211_RADIOTAP_VHT:
-                    /* TODO actually handle this data */
-                    if (!field_fits(2, 12))
-                        break;
-
-                    iter += 12;
-                    break;
-                case IEEE80211_RADIOTAP_MCS:
-                    /* TODO actually handle this data! */
-                    if (!field_fits(1, 3))
-                        break;
-                    iter += 3;
-                    break;
-
-                case IEEE80211_RADIOTAP_RADIOTAP_NAMESPACE:
-                    /* Do nothing but acknowledge it */
-                    break;
-#endif
-                case IEEE80211_RADIOTAP_EXT:
-                    /* Do nothing but acknowledge it */
-                    break;
-
-                default:
-                    /* this bit indicates a field whose
-                     * size we do not know, so we cannot
-                     * proceed.
-                     */
-                    // printf("Unknown bit %d\n", bit);
-                    next_present = 0;
-                    continue;
-            }
-
-            if (truncated) {
-                next_present = 0;
-                continue;
-            }
-
-            // static int pnum = 0;
-            switch (bit) {
-                case IEEE80211_RADIOTAP_CHANNEL:
-                    in_pack->signal_info.data_ok = true;
-                    in_pack->signal_info.freq_khz = (double) u.u16 * 1000;
-
-                    // handle broken drivers reporting s1g wrong
-                    if (IEEE80211_IS_CHAN_S1G(u2.u16) && in_pack->signal_info.freq_khz > 1e6) {
-                        in_pack->signal_info.freq_khz /= 10;
-                    }
-
-                    if (IEEE80211_IS_CHAN_S1G(u2.u16))
-                        in_pack->signal_info.carrier = carrier_80211ah;
-                    else if (IEEE80211_IS_CHAN_FHSS(u2.u16))
-                        in_pack->signal_info.carrier = carrier_80211fhss;
-                    else if (IEEE80211_IS_CHAN_A(u2.u16))
-                        in_pack->signal_info.carrier = carrier_80211a;
-                    else if (IEEE80211_IS_CHAN_BPLUS(u2.u16))
-                        in_pack->signal_info.carrier = carrier_80211bplus;
-                    else if (IEEE80211_IS_CHAN_B(u2.u16))
-                        in_pack->signal_info.carrier = carrier_80211b;
-                    else if (IEEE80211_IS_CHAN_PUREG(u2.u16))
-                        in_pack->signal_info.carrier = carrier_80211g;
-                    else if (IEEE80211_IS_CHAN_G(u2.u16))
-                        in_pack->signal_info.carrier = carrier_80211g;
-                    else if (IEEE80211_IS_CHAN_T(u2.u16))
-                        in_pack->signal_info.carrier = carrier_80211a;/*XXX*/
-                    else
-                        in_pack->signal_info.carrier = carrier_unknown;
-                    if ((u2.u16 & IEEE80211_CHAN_CCK) == IEEE80211_CHAN_CCK)
-                        in_pack->signal_info.encoding = encoding_cck;
-                    else if ((u2.u16 & IEEE80211_CHAN_OFDM) == IEEE80211_CHAN_OFDM)
-                        in_pack->signal_info.encoding = encoding_ofdm;
-                    else if ((u2.u16 & IEEE80211_CHAN_DYN) == IEEE80211_CHAN_DYN)
-                        in_pack->signal_info.encoding = encoding_dynamiccck;
-                    else if ((u2.u16 & IEEE80211_CHAN_GFSK) == IEEE80211_CHAN_GFSK)
-                        in_pack->signal_info.encoding = encoding_gfsk;
-                    else
-                        in_pack->signal_info.encoding = encoding_unknown;
-                    break;
-                case IEEE80211_RADIOTAP_RATE:
-                    /* strip basic rate bit & convert to kismet units */
-                    in_pack->signal_info.data_ok = true;
-                    in_pack->signal_info.datarate = ((float) (u.u8 &~ 0x80) / 2) * 10;
-                    break;
-                case IEEE80211_RADIOTAP_ANTENNA:
-                    record_antenna = u.u8;
-                    break;
-                case IEEE80211_RADIOTAP_DBM_ANTSIGNAL:
-                    record_signal = u.i8;
-                    signal_present = true;
-                    break;
-                case IEEE80211_RADIOTAP_DBM_ANTNOISE:
-                    in_pack->signal_info.data_ok = true;
-                    in_pack->signal_info.signal_type = kis_l1_signal_type_dbm;
-                    in_pack->signal_info.noise_dbm = u.i8;
-                    break;
-                case IEEE80211_RADIOTAP_FLAGS:
-                    if (u.u8 & IEEE80211_RADIOTAP_F_FCS) {
-                        fcs_cut = 4;
-                    }
-
-                    if (u.u8 & IEEE80211_RADIOTAP_F_BADFCS) {
-                        fcs_flag_invalid = true;
-                    }
-
-                    break;
-#if defined(SYS_OPENBSD)
-                case IEEE80211_RADIOTAP_RSSI:
-                    /* Convert to Kismet units...  No reason to use RSSI units
-                     * here since we know the conversion factor */
-                    radioheader->signal_type = kis_l1_signal_type_dbm;
-                    radioheader->signal_dbm = int((float(u.u8) / float(u2.u8) * 255));
-                    break;
-#endif
-                default:
-                    break;
-            }
-        }
-
+    auto finish_record = [&]() {
         if (signal_present) {
             // If we haven't assigned a signal, assign the first one we see as the
             // overall signal level
@@ -516,13 +253,147 @@ int kis_dlt_radiotap::handle_packet(const std::shared_ptr<kis_packet>& in_pack) 
             }
         }
 
+        record_antenna = -1;
+        record_signal = 0;
+        signal_present = false;
+    };
+
+    auto apply_field = [&](unsigned int bit, size_t field_record, std::span<const uint8_t> field) {
+        if (field_record != record) {
+            finish_record();
+            record = field_record;
+        }
+
+        phy_rate.field(bit, field);
+
+        switch (bit) {
+            case kis_radiotap::bit_channel: {
+                const uint16_t freq_mhz = EXTRACT_LE_16BITS(field.data());
+                const uint16_t chan_flags = EXTRACT_LE_16BITS(field.data() + 2);
+
+                in_pack->signal_info.data_ok = true;
+                in_pack->signal_info.freq_khz = (double) freq_mhz * 1000;
+
+                // handle broken drivers reporting s1g wrong
+                if (IEEE80211_IS_CHAN_S1G(chan_flags) && in_pack->signal_info.freq_khz > 1e6) {
+                    in_pack->signal_info.freq_khz /= 10;
+                }
+
+                // S1G widths come from the S1G TLV
+                in_pack->signal_info.chan_width_mhz = IEEE80211_IS_CHAN_S1G(chan_flags) ? 0 :
+                    kis_radiotap::half_quarter_width_mhz(chan_flags);
+
+                if (IEEE80211_IS_CHAN_S1G(chan_flags))
+                    in_pack->signal_info.carrier = carrier_80211ah;
+                else if (IEEE80211_IS_CHAN_FHSS(chan_flags))
+                    in_pack->signal_info.carrier = carrier_80211fhss;
+                else if (IEEE80211_IS_CHAN_A(chan_flags))
+                    in_pack->signal_info.carrier = carrier_80211a;
+                else if (IEEE80211_IS_CHAN_BPLUS(chan_flags))
+                    in_pack->signal_info.carrier = carrier_80211bplus;
+                else if (IEEE80211_IS_CHAN_B(chan_flags))
+                    in_pack->signal_info.carrier = carrier_80211b;
+                else if (IEEE80211_IS_CHAN_PUREG(chan_flags))
+                    in_pack->signal_info.carrier = carrier_80211g;
+                else if (IEEE80211_IS_CHAN_G(chan_flags))
+                    in_pack->signal_info.carrier = carrier_80211g;
+                else if (IEEE80211_IS_CHAN_T(chan_flags))
+                    in_pack->signal_info.carrier = carrier_80211a;/*XXX*/
+                else
+                    in_pack->signal_info.carrier = carrier_unknown;
+                if ((chan_flags & IEEE80211_CHAN_CCK) == IEEE80211_CHAN_CCK)
+                    in_pack->signal_info.encoding = encoding_cck;
+                else if ((chan_flags & IEEE80211_CHAN_OFDM) == IEEE80211_CHAN_OFDM)
+                    in_pack->signal_info.encoding = encoding_ofdm;
+                else if ((chan_flags & IEEE80211_CHAN_DYN) == IEEE80211_CHAN_DYN)
+                    in_pack->signal_info.encoding = encoding_dynamiccck;
+                else if ((chan_flags & IEEE80211_CHAN_GFSK) == IEEE80211_CHAN_GFSK)
+                    in_pack->signal_info.encoding = encoding_gfsk;
+                else
+                    in_pack->signal_info.encoding = encoding_unknown;
+                break;
+            }
+            case kis_radiotap::bit_rate:
+                /* strip basic rate bit & convert to kismet units */
+                in_pack->signal_info.data_ok = true;
+                in_pack->signal_info.datarate = ((float) (field[0] &~ 0x80) / 2) * 10;
+                break;
+            case kis_radiotap::bit_antenna:
+                record_antenna = field[0];
+                break;
+            case kis_radiotap::bit_dbm_antsignal:
+                record_signal = static_cast<int8_t>(field[0]);
+                signal_present = true;
+                break;
+            case kis_radiotap::bit_dbm_antnoise:
+                in_pack->signal_info.data_ok = true;
+                in_pack->signal_info.signal_type = kis_l1_signal_type_dbm;
+                in_pack->signal_info.noise_dbm = static_cast<int8_t>(field[0]);
+                break;
+            case kis_radiotap::bit_flags:
+                if (field[0] & IEEE80211_RADIOTAP_F_FCS) {
+                    fcs_cut = 4;
+                }
+
+                if (field[0] & IEEE80211_RADIOTAP_F_BADFCS) {
+                    fcs_flag_invalid = true;
+                }
+
+                break;
+#if defined(SYS_OPENBSD)
+            case kis_radiotap::bit_openbsd_rssi: {
+                // OpenBSD relative RSSI (rssi, max_rssi), unitless; scaled to 0-255 and
+                // reported as RSSI, not dBm.  A dBm antenna signal in the same header wins:
+                // it's applied after this record's fields, or already was.  A scaled 0 is
+                // dropped since the trackers read 0 as no signal.
+                const auto rssi = field[0];
+                const auto max_rssi = field[1];
+
+                if (assigned_signal || max_rssi == 0)
+                    break;
+
+                const int scaled_rssi = int(std::min(rssi, max_rssi)) * 255 / max_rssi;
+
+                if (scaled_rssi == 0)
+                    break;
+
+                in_pack->signal_info.data_ok = true;
+                in_pack->signal_info.signal_type = kis_l1_signal_type_rssi;
+                in_pack->signal_info.signal_rssi = scaled_rssi;
+                break;
+            }
+#endif
+            default:
+                break;
+        }
+    };
+
+    const auto walked = kis_radiotap::walk(std::span<const uint8_t>(rt, radiotap_len), apply_field);
+
+    // Presence words running past the header
+    if (walked.status == kis_radiotap::walk_status::malformed) {
+        return 0;
     }
 
-    if (tlv_present && !truncated && field_fits(4, 0)) {
-        radiotap_parse_tlvs(iter, rt_end, in_pack);
+    finish_record();
+
+    if (walked.tlv_offset) {
+        radiotap_parse_tlvs(rt + *walked.tlv_offset, rt + radiotap_len, in_pack, phy_rate);
     }
 
-    auto offset = EXTRACT_LE_16BITS(&(hdr->it_len));
+    in_pack->signal_info.phy_rate = phy_rate.finish();
+
+    // HT and later frames have no legacy rate field; their rate is bounded by max_phy_rate_kbps
+    if (!phy_rate.legacy_rate_seen() && in_pack->signal_info.phy_rate.rate_kbps > 0) {
+        in_pack->signal_info.data_ok = true;
+        in_pack->signal_info.datarate = dot11_datarate_of(in_pack->signal_info.phy_rate.rate_kbps);
+    }
+
+    auto decapchunk = packetchain->new_packet_component<kis_datachunk>();
+
+    decapchunk->dlt = KDLT_IEEE802_11;
+
+    const auto offset = radiotap_len;
 
     // A frame captured shorter than it was (snap length, truncate_data) doesn't have its FCS,
     // whatever the flags say
@@ -566,73 +437,19 @@ int kis_dlt_radiotap::handle_packet(const std::shared_ptr<kis_packet>& in_pack) 
     // Radiotap only encapsulates wireless so we can do our own fcs algo locally;
     // if we have an unknown FCS, and FCS bytes available, we should do a full
     // checksum
-    if (datasrc != nullptr &&
-            datasrc->ref_source != nullptr &&
-            !in_pack->crc_ok &&
-            fcs_data != 0) {
-        // Compare it and flag the packet
-        uint32_t calc_crc =
-            crc32_le_80211(crc32_table, decapchunk->data(), decapchunk->length());
-        uint32_t flipped_crc = kis_swap32(calc_crc);
-
-        in_pack->crc_ok = true;
-        if (fcs_data == calc_crc || fcs_data == flipped_crc) {
-            in_pack->checksum_valid = true;
-        } else {
-            in_pack->checksum_valid = false;
-        }
-    }
+    if (datasrc != nullptr && datasrc->ref_source != nullptr)
+        validate_fcs(*in_pack, *decapchunk, fcs_data);
 
     return 1;
 }
-#undef BITNO_32
-#undef BITNO_16
-#undef BITNO_8
-#undef BITNO_4
-#undef BITNO_2
-#undef BIT
 
-// Taken from the BBN USRP 802.11 encoding code
-unsigned int kis_dlt_radiotap::update_crc32_80211(unsigned int crc, const char *data,
-        int len, unsigned int poly) {
-    int i, j;
-    unsigned short ch;
+void kis_dlt_radiotap::validate_fcs(kis_packet& packet, std::string_view frame, uint32_t fcs) {
+    if (packet.crc_ok || fcs == 0)
+        return;
 
-    for ( i = 0; i < len; ++i) {
-        ch = data[i];
-        for (j = 0; j < 8; ++j) {
-            if ((crc ^ ch) & 0x0001) {
-                crc = (crc >> 1) ^ poly;
-            } else {
-                crc = (crc >> 1);
-            }
-            ch >>= 1;
-        }
-    }
-    return crc;
-}
-
-void kis_dlt_radiotap::crc32_init_table_80211(unsigned int *crc32_table) {
-    int i;
-    char c;
-
-    for (i = 0; i < 256; ++i) {
-        c = i;
-        crc32_table[i] = update_crc32_80211(0, &c, 1, IEEE_802_3_CRC32_POLY);
-    }
-}
-
-unsigned int kis_dlt_radiotap::crc32_le_80211(unsigned int *crc32_table,
-        const char *buf, int len) {
-    int i;
-    unsigned int crc = 0xFFFFFFFF;
-
-    for (i = 0; i < len; ++i) {
-        crc = (crc >> 8) ^ crc32_table[(crc ^ buf[i]) & 0xFF];
-    }
-
-    crc ^= 0xFFFFFFFF;
-
-    return crc;
+    const auto crc = crc32_fast(frame.data(), frame.size());
+    packet_chain::record_radiotap_crc(packet, frame, crc);
+    packet.crc_ok = true;
+    packet.checksum_valid = fcs == crc || fcs == kis_swap32(crc);
 }
 

@@ -91,20 +91,9 @@ uint32_t device_key_v2::gen_pkey(const std::string_view& phy) {
 }
 
 uint64_t device_key_v2::gen_spkey(uuid s_uuid, const std::string& phy) {
-    uint64_t uuid32 = adler32_checksum((const char *) s_uuid.hash, sizeof(std::size_t));
+    uint64_t uuid32 = adler32_checksum(reinterpret_cast<const char *>(&s_uuid.hash), sizeof(s_uuid.hash));
     uint64_t phy32 = gen_pkey(phy);
     return (uuid32 << 32) | phy32;
-}
-
-bool operator <(const device_key_v2& x, const device_key_v2& y) {
-    if (x.spkey_ == y.spkey_)
-        return x.dkey_ < y.dkey_;
-
-    return x.spkey_ < y.spkey_;
-}
-
-bool operator ==(const device_key_v2& x, const device_key_v2& y) {
-    return (x.spkey_ == y.spkey_ && x.dkey_ == y.dkey_);
 }
 
 auto fmt::formatter<device_key_v2>::format(const device_key_v2& k, format_context& ctx) const -> format_context::iterator {
@@ -378,9 +367,13 @@ void kis_tracked_signal_data_v2::filtered_as_json(std::ostream& os, json_adapter
 
 void kis_tracked_seenby_data_v2::inc_seenby(uint64_t frequency, uint64_t time,
         const kis_tracked_signal_data_v2& signal) {
-    last_time_ = time;
+    // Packets can be handled out of order; keep the earliest and latest
+    if (time != 0 && (first_time_ == 0 || time < first_time_))
+        first_time_ = time;
+    if (time > last_time_)
+        last_time_ = time;
     num_packets_++;
-    freq_khz_map_[frequency]++;
+    freq_bounds::count_freq(freq_khz_map_, frequency);
     signal_data_ = signal;
 }
 
@@ -475,7 +468,7 @@ kis_tracked_device_base_v2::~kis_tracked_device_base_v2() {
 void kis_tracked_device_base_v2::reset() {
     internal_id_ = 0;
     key_ = {};
-    mac_addr_ = {};
+    mac_addr_ = ::mac_addr{};
     phyname_ = {};
     phyid_ = 0;
 
@@ -564,7 +557,7 @@ bool kis_tracked_device_base_v2::match_regex(const kis_regex::regex& re, const j
                 break;
             case json_adapter_v2::consthash("kismet.device.base.seenby"):
                 json_adapter_v2::group_fields(f.second.subfields, subgroup);
-                for (auto i : seenby_map_) {
+                for (auto& i : seenby_map_) {
                     if (i.second.match_regex(re, subgroup)) {
                         return true;
                     }
@@ -614,7 +607,7 @@ bool kis_tracked_device_base_v2::match_string(const std::string& match, bool mat
                 break;
             case json_adapter_v2::consthash("kismet.device.base.seenby"):
                 json_adapter_v2::group_fields(f.second.subfields, subgroup);
-                for (auto i : seenby_map_) {
+                for (auto& i : seenby_map_) {
                     if (i.second.match_string(match, match_icase, match_full, subgroup)) {
                         return true;
                     }

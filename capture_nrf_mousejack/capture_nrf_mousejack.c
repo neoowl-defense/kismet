@@ -21,8 +21,6 @@
   along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
-#define __GNU_SOURCE
-
 #include <libusb-1.0/libusb.h>
 
 #include <stdio.h>
@@ -54,6 +52,11 @@ typedef struct {
      * remember the last channel used */
     unsigned int channel;
 
+    /* A channel change waiting for the capture thread, under chan_mutex */
+    pthread_mutex_t chan_mutex;
+    unsigned int pending_channel;
+    int channel_pending;
+
     kis_capture_handler_t *caph;
 } local_nrf_t;
 
@@ -69,6 +72,8 @@ int nrf_send_command_nb(kis_capture_handler_t *caph, uint8_t request, uint8_t *d
     int r;
 
     cmdbuf = (uint8_t *) malloc(len + 1);
+    if (cmdbuf == NULL)
+        return LIBUSB_ERROR_NO_MEM;
     cmdbuf[0] = request;
 
     if (len > 0) 
@@ -78,19 +83,6 @@ int nrf_send_command_nb(kis_capture_handler_t *caph, uint8_t request, uint8_t *d
             cmdbuf, len + 1, &actual_length, NRF_USB_TIMEOUT);
 
     free(cmdbuf);
-
-    return r;
-}
-
-int nrf_send_command(kis_capture_handler_t *caph, uint8_t request, uint8_t *data, size_t len) {
-    local_nrf_t *localnrf = (local_nrf_t *) caph->userdata;
-    int r;
-
-    pthread_mutex_lock(&(localnrf->usb_mutex));
-
-    r = nrf_send_command_nb(caph, request, data, len);
-
-    pthread_mutex_unlock(&(localnrf->usb_mutex));
 
     return r;
 }
@@ -132,6 +124,8 @@ int nrf_enter_promisc_mode(kis_capture_handler_t *caph, uint8_t *prefix, size_t 
         return -1;
 
     prefix_buf = (unsigned char *) malloc(prefix_len + 1);
+    if (prefix_buf == NULL)
+        return -1;
     prefix_buf[0] = prefix_len;
 
     if (prefix_len > 0) {
@@ -141,22 +135,6 @@ int nrf_enter_promisc_mode(kis_capture_handler_t *caph, uint8_t *prefix, size_t 
     r = nrf_send_command_with_resp(caph, MOUSEJACK_ENTER_PROMISCUOUS_MODE, prefix_buf, prefix_len + 1);
 
     free(prefix_buf);
-
-    return r;
-}
-
-int nrf_enter_sniffer_mode(kis_capture_handler_t *caph, uint8_t *address, size_t addr_len) {
-    unsigned char *addr_buf = (unsigned char *) malloc(addr_len + 1);
-    int r;
-
-    addr_buf[0] = (uint8_t) addr_len;
-
-    if (addr_len > 0)
-        memcpy(addr_buf + 1, address, addr_len);
-
-    r = nrf_send_command_with_resp(caph, MOUSEJACK_ENTER_SNIFFER_MODE, addr_buf, addr_len + 1);
-
-    free(addr_buf);
 
     return r;
 }
@@ -276,6 +254,10 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition
 
     libusb_free_device_list(libusb_devs, 1);
 
+    if (!matched_device) {
+        snprintf(msg, STATUS_MAX, "Unable to find mousejack USB device");
+        return 0;
+    }
 
     /* Make a spoofed, but consistent, UUID based on the adler32 of the interface name 
      * and the location in the bus */
@@ -469,14 +451,14 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 if (busno == libusb_get_bus_number(libusb_devs[i]) &&
                         devno == libusb_get_device_address(libusb_devs[i])) {
                     matched_device = 1;
-                    matched_dev = libusb_devs[i];
+                    matched_dev = libusb_ref_device(libusb_devs[i]);
                     break;
                 }
             } else {
                 matched_device = 1;
                 busno = libusb_get_bus_number(libusb_devs[i]);
                 devno = libusb_get_device_address(libusb_devs[i]);
-                matched_dev = libusb_devs[i];
+                matched_dev = libusb_ref_device(libusb_devs[i]);
                 break;
             }
         }
@@ -484,6 +466,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     if (!matched_device) {
         snprintf(msg, STATUS_MAX, "Unable to find mousejack USB device");
+        libusb_free_device_list(libusb_devs, 1);
         return -1;
     }
 
@@ -521,21 +504,12 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     /* Try to open it */
     r = libusb_open(matched_dev, &localnrf->nrf_handle);
+    libusb_unref_device(matched_dev);
     if (r < 0) {
-        snprintf(errstr, STATUS_MAX, "Unable to open mousejack USB interface: %s", 
+        snprintf(msg, STATUS_MAX, "Unable to open mousejack USB interface: %s", 
                 libusb_strerror((enum libusb_error) r));
         return -1;
     }
-
-#if 0
-    /* Try to reset it */
-    r = libusb_reset_device(localnrf->nrf_handle);
-
-    if (r < 0) {
-        printf("reset failed\n");
-        snprintf(errstr, STATUS_MAX, "Resetting USB device failed, continuing anyhow...");
-    }
-#endif
 
     /* Try to claim it */
     r = libusb_claim_interface(localnrf->nrf_handle, 0);
@@ -589,25 +563,47 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
     return ret_localchan;
 }
 
+/* The hop thread calls this holding the framework lock.  Waiting here for the USB
+ * lock, which the capture thread holds through each read, can keep the framework
+ * from answering Kismet's pings until the source times out, so the capture thread
+ * makes the change between reads instead. */
 int chancontrol_callback(kis_capture_handler_t *caph, uint32_t seqno, void *privchan,
         char *msg) {
     local_nrf_t *localnrf = (local_nrf_t *) caph->userdata;
     local_channel_t *channel = (local_channel_t *) privchan;
 
-    int r;
-
     if (privchan == NULL) {
         return 0;
     }
 
-    r = nrf_set_channel(caph, channel->channel);
+    pthread_mutex_lock(&(localnrf->chan_mutex));
+    localnrf->pending_channel = channel->channel;
+    localnrf->channel_pending = 1;
+    pthread_mutex_unlock(&(localnrf->chan_mutex));
 
-    if (r < 0)
+    return 1;
+}
+
+/* Apply a waiting channel change; returns < 0 if the device didn't take it */
+static int apply_pending_channel(kis_capture_handler_t *caph) {
+    local_nrf_t *localnrf = (local_nrf_t *) caph->userdata;
+    unsigned int channel;
+
+    pthread_mutex_lock(&(localnrf->chan_mutex));
+    if (!localnrf->channel_pending) {
+        pthread_mutex_unlock(&(localnrf->chan_mutex));
+        return 0;
+    }
+    channel = localnrf->pending_channel;
+    localnrf->channel_pending = 0;
+    pthread_mutex_unlock(&(localnrf->chan_mutex));
+
+    if (nrf_set_channel(caph, channel) < 0)
         return -1;
 
-    localnrf->channel = channel->channel;
-   
-    return 1;
+    localnrf->channel = channel;
+
+    return 0;
 }
 
 /* Run a standard glib mainloop inside the capture thread */
@@ -630,6 +626,14 @@ void capture_thread(kis_capture_handler_t *caph) {
                 localnrf->nrf_handle = NULL;
             }
 
+            break;
+        }
+
+        if (apply_pending_channel(caph) < 0) {
+            snprintf(errstr, STATUS_MAX, "mousejack NRF interface 'mousejack-%u-%u' channel "
+                    "unable to be set", localnrf->busno, localnrf->devno);
+            cf_send_error(caph, 0, errstr);
+            cf_handler_spindown(caph);
             break;
         }
 
@@ -668,6 +672,7 @@ void capture_thread(kis_capture_handler_t *caph) {
                             buf_rx_len, buf_rx_len, usb_buf)) < 0) {
                 cf_send_error(caph, 0, "unable to send DATA frame");
                 cf_handler_spindown(caph);
+                break;
             } else if (r == 0) {
                 cf_handler_wait_ringbuffer(caph);
                 continue;
@@ -688,6 +693,7 @@ int main(int argc, char *argv[]) {
     };
 
     pthread_mutex_init(&(localnrf.usb_mutex), NULL);
+    pthread_mutex_init(&(localnrf.chan_mutex), NULL);
 
     kis_capture_handler_t *caph = cf_handler_init("nrfmousejack");
     int r;

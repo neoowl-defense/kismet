@@ -21,8 +21,7 @@
 
 #include "config.h"
 
-#define HAVE_LINUX_WIFI_DATASOURCE
-
+#include "datasource_linux_wifi_its.h"
 #include "kis_datasource.h"
 
 class kis_datasource_linux_wifi;
@@ -36,13 +35,29 @@ public:
         // Set the capture binary
         set_int_source_ipc_binary("kismet_cap_linux_wifi");
 
-        auto opts_override = get_config_overrides("dot11_datasource_opt");
+        auto opts_override = get_config_overrides("dot11.sources.option");
         for (const auto& opt : opts_override) {
             append_source_definition(opt.first, opt.second);
         }
     }
 
     virtual ~kis_datasource_linux_wifi() { };
+
+    // An its= source stays on the control channel, or channel=; a channels= list is there to
+    // be hopped
+    virtual bool hops_by_default() override {
+        return !has_definition_opt("its") || !get_definition_opt("channels").empty();
+    }
+
+    // With its=, 180, 180W10, 5900 and 5900W10 are one channel
+    virtual std::string channel_key(const std::string& in_channel) const override {
+        const auto its = source_definition_opts.find("its");
+
+        if (its == source_definition_opts.end())
+            return kis_datasource::channel_key(in_channel);
+
+        return linux_wifi_its::channel_key(its->second, in_channel);
+    }
 
     // Almost all of the logic is implemented in the capture binary and derived
     // from our prototype; all the list, probe, etc functions proxy to our binary
@@ -90,6 +105,7 @@ public:
         set_source_type("linuxwifi");
         set_source_description("Capture from Linux Wi-Fi devices using (old) wireless "
                 "extensions or (new) mac80211 controls");
+        set_hw_share_group("wifi");
 
 #ifdef SYS_LINUX
         // We can probe an interface

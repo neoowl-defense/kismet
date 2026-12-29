@@ -22,6 +22,7 @@
 
 #include <errno.h>
 
+#include "dot11_phy_rate.h"
 #include "endian_magic.h"
 #include "kis_ppilogfile.h"
 #include "kis_ppi.h"
@@ -51,9 +52,9 @@ kis_ppi_logfile::kis_ppi_logfile(shared_log_builder in_builder) :
     pack_comp_linkframe = packetchain->register_packet_component("LINKFRAME");
 
     log_duplicate_packets =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("ppi_log_duplicate_packets", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.ppi.duplicate_packets", true);
     log_data_packets =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("ppi_log_data_packets", true);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.ppi.data_packets", true);
 
 }
 
@@ -333,7 +334,7 @@ int kis_ppi_logfile::packet_handler(CHAINCALL_PARMS) {
 
             // Convert endian state
             ppigps->fields_present = kis_htole32(ppigps->fields_present);
-            ppigps->pfh_datalen = kis_htole32(ppigps->pfh_datalen);
+            ppigps->pfh_datalen = kis_htole16(ppigps->pfh_datalen);
             ppigps->gps_len = kis_htole16(ppigps->gps_len);
             //Advance ppi cursor for other PPI tags.
             ppi_pos += gps_tagsize;
@@ -371,8 +372,16 @@ int kis_ppi_logfile::packet_handler(CHAINCALL_PARMS) {
 
         ppi_common->flags = kis_htole16(ppi_common->flags);
 
-        ppi_common->rate = kis_htole16(in_pack->signal_info.datarate / 5);
-        ppi_common->freq_mhz = kis_htole16((uint16_t) (in_pack->signal_info.freq_khz / 1000));
+        // Legacy rates only, and left unset past the 16 bit field (remote sources can report any
+        // datarate)
+        ppi_common->rate = kis_htole16(dot11_ppi_common_rate(in_pack->signal_info.datarate,
+                    in_pack->signal_info.phy_rate));
+        // A frequency past the 16 bit MHz field is left unset rather than wrapped
+        const double ppi_mhz = in_pack->signal_info.freq_khz / 1000;
+        if (freq_bounds::khz_valid(in_pack->signal_info.freq_khz) && ppi_mhz <= UINT16_MAX)
+            ppi_common->freq_mhz = kis_htole16((uint16_t) ppi_mhz);
+        else
+            ppi_common->freq_mhz = 0;
 
         // Assemble the channel flags then endian swap them
         ppi_common->chan_flags = 0;
@@ -416,6 +425,10 @@ int kis_ppi_logfile::packet_handler(CHAINCALL_PARMS) {
             case carrier_80211n20:
             case carrier_80211n40:
                 // FIXME Dunno how to restore spectrum
+                ppi_common->chan_flags |= PPI_80211_CHFLAG_OFDM;
+                break;
+            case carrier_80211ah:
+                // Sub-GHz; PPI has no band flag for it
                 ppi_common->chan_flags |= PPI_80211_CHFLAG_OFDM;
                 break;
             case carrier_unknown:
@@ -464,6 +477,19 @@ int kis_ppi_logfile::packet_handler(CHAINCALL_PARMS) {
     wh.ts.tv_sec = in_pack->ts.tv_sec;
     wh.ts.tv_usec = in_pack->ts.tv_usec;
     wh.caplen = wh.len = dump_len;
+
+    // A frame captured short (snap length, truncate_data) or cut by hidedata keeps its size on
+    // the air in original_len; record what's missing in the original length, like pcapng does.
+    // The missing part includes the FCS, which is already appended above if we have it
+    auto linkframe = in_pack->fetch<kis_datachunk>(ppilog->pack_comp_linkframe);
+    if (linkframe != nullptr && in_pack->original_len > linkframe->length()) {
+        size_t missing = in_pack->original_len - linkframe->length();
+
+        if (fcsdata != nullptr && in_pack->signal_info.data_ok)
+            missing = missing > 4 ? missing - 4 : 0;
+
+        wh.len = dump_len + missing;
+    }
 
     // Dump it
     {

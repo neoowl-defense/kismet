@@ -22,6 +22,8 @@
 #include "config.h"
 
 #include <atomic>
+#include <compare>
+#include <concepts>
 #include <stdio.h>
 #include <stdint.h>
 
@@ -37,6 +39,7 @@
 #include <vector>
 #include <map>
 #include <memory>
+#include <span>
 #include <unordered_map>
 
 #include "fmt.h"
@@ -44,6 +47,7 @@
 #include "nlohmann/json.hpp"
 #include "kis_mutex.h"
 #include "macaddr.h"
+#include "flat_id_map.h"
 #include "unordered_dense.h"
 #include "uuid.h"
 
@@ -85,14 +89,23 @@ struct opts {
 // Values are exported as big endian, hex, [SPKEY]_[DKEY]
 class device_key {
 public:
-    friend bool operator <(const device_key& x, const device_key& y);
-    friend bool operator ==(const device_key& x, const device_key& y);
+    friend bool operator==(const device_key& x, const device_key& y) {
+        return x.spkey == y.spkey && x.dkey == y.dkey;
+    }
+
+    friend std::strong_ordering operator<=>(const device_key& x, const device_key& y) {
+        if (auto c = x.spkey <=> y.spkey; c != 0)
+            return c;
+        return x.dkey <=> y.dkey;
+    }
+
     friend std::ostream& operator<<(std::ostream& os, const device_key& k);
     friend std::istream& operator>>(std::istream& is, device_key& k);
 
     device_key();
 
-    device_key(const device_key& k);
+    device_key(const device_key& k) = default;
+    device_key& operator=(const device_key& k) = default;
 
     // Create a key from a computed phy hash and a mac address
     device_key(uint32_t in_pkey, mac_addr in_device);
@@ -127,8 +140,6 @@ protected:
     bool error;
 };
 
-bool operator <(const device_key& x, const device_key& y);
-bool operator ==(const device_key& x, const device_key& y);
 std::ostream& operator<<(std::ostream& os, const device_key& k);
 std::istream& operator>>(std::istream& is, device_key& k);
 
@@ -340,7 +351,6 @@ public:
     virtual void coercive_set(const shared_tracker_element& in_elem) = 0;
 
     static std::string type_to_string(tracker_type t);
-    static tracker_type typestring_to_type(const std::string& s);
     static std::string type_to_typestring(tracker_type t);
 
     tracker_type enforce_type(tracker_type t) {
@@ -700,6 +710,26 @@ public:
     virtual void coercive_set(const shared_tracker_element& e) override {
         throw std::runtime_error(fmt::format("Can not coerce {} to {}",
                     e->get_type_as_string(), get_type_as_string()));
+    }
+
+    // Interned strings sort by their text, as tracker_element_string does, not by pointer; a
+    // null string sorts first
+    bool less_than(const tracker_element_string_ptr& rhs) const;
+
+    bool less_than(const std::shared_ptr<tracker_element>& rhs) const {
+        if (get_type() != rhs->get_type())
+            throw std::runtime_error(fmt::format("Attempted to compare two non-equal field types, "
+                        "{} < {}", get_type_as_string(), rhs->get_type_as_string()));
+
+        return less_than(*static_cast<const tracker_element_string_ptr *>(rhs.get()));
+    }
+
+    bool operator<(const tracker_element_string_ptr& rhs) const {
+        return less_than(rhs);
+    }
+
+    bool operator<(const std::shared_ptr<tracker_element>& rhs) const {
+        return less_than(rhs);
     }
 
     size_t length() {
@@ -1189,52 +1219,20 @@ public:
         value = in;
     }
 
-    inline bool operator==(const tracker_element_core_numeric<N, T, S>& rhs) const {
+    bool operator==(const tracker_element_core_numeric& rhs) const {
         return value == rhs.value;
     }
 
-    inline bool operator==(const N& rhs) const {
-        return value != rhs;
+    bool operator==(const N& rhs) const {
+        return value == rhs;
     }
 
-    inline bool operator!=(const tracker_element_core_numeric<N, T, S>& rhs) const {
-        return !(value == rhs.value);
+    auto operator<=>(const tracker_element_core_numeric& rhs) const {
+        return value <=> rhs.value;
     }
 
-    inline bool operator!=(const N& rhs) const {
-        return value != rhs;
-    }
-
-    inline bool operator<=(const tracker_element_core_numeric<N, T, S>& rhs) const {
-        return value <= rhs.value;
-    }
-
-    inline bool operator<=(const N& rhs) const {
-        return value <= rhs;
-    }
-
-    inline bool operator<(const tracker_element_core_numeric<N, T, S>& rhs) const {
-        return value < rhs.value;
-    }
-
-    inline bool operator<(const N& rhs) {
-        return value < rhs;
-    }
-
-    inline bool operator>=(const tracker_element_core_numeric<N, T, S>& rhs) const {
-        return value >= rhs.value;
-    }
-
-    inline bool operator>=(const N& rhs) {
-        return value >= rhs;
-    }
-
-    inline bool operator>(const tracker_element_core_numeric<N, T, S>& rhs) const {
-        return value > rhs.value;
-    }
-
-    inline bool operator>(const N& rhs) const {
-        return value  > rhs;
+    auto operator<=>(const N& rhs) const {
+        return value <=> rhs;
     }
 
     tracker_element_core_numeric<N, T, S>& operator+=(const N& rhs) {
@@ -1299,7 +1297,7 @@ public:
                         "{} < {}", get_type_as_string(), rhs->get_type_as_string()));
 
         // return value < safe_cast_as<tracker_element_core_numeric<N, T, S>>(rhs)->value;
-        return value < static_cast<tracker_element_core_numeric<N, T, S> *>(rhs.get)->value;
+        return value < static_cast<tracker_element_core_numeric<N, T, S> *>(rhs.get())->value;
     }
 
     virtual void as_json(std::ostream& os, struct json_adapter::opts *opts = nullptr) override {
@@ -1411,15 +1409,15 @@ public:
         return value.load(order);
     }
 
-    void set(const N in, std::memory_order order = std::memory_order_seq_cst) volatile noexcept {
+    void set(const N in, std::memory_order order = std::memory_order_seq_cst) noexcept {
         value.store(in, order);
     }
 
-    const N fetch_add(N val, std::memory_order order = std::memory_order_seq_cst) volatile noexcept {
+    const N fetch_add(N val, std::memory_order order = std::memory_order_seq_cst) noexcept {
         return value.fetch_add(val, order);
     }
 
-    const N fetch_sub(N val, std::memory_order order = std::memory_order_seq_cst) volatile noexcept {
+    const N fetch_sub(N val, std::memory_order order = std::memory_order_seq_cst) noexcept {
         return value.fetch_sub(val, order);
     }
 
@@ -1436,7 +1434,7 @@ public:
                         "{} < {}", get_type_as_string(), rhs->get_type_as_string()));
 
         auto v1 = get();
-        auto v2 = static_cast<tracker_element_atomic_numeric<N, T, S> *>(rhs.get)->get();
+        auto v2 = static_cast<tracker_element_atomic_numeric<N, T, S> *>(rhs.get())->get();
         return v1 < v2;
     }
 
@@ -1754,7 +1752,7 @@ protected:
 
 // Dictionary / map-by-id
 class tracker_element_map :
-    public tracker_element_core_map<ankerl::unordered_dense::map<uint16_t, std::shared_ptr<tracker_element>>,
+    public tracker_element_core_map<flat_id_map<uint16_t, std::shared_ptr<tracker_element>>,
     uint16_t,
     std::shared_ptr<tracker_element>,
     tracker_element_key_adapter_direct<uint16_t>,
@@ -1762,7 +1760,7 @@ class tracker_element_map :
     tracker_type::tracker_map> {
 public:
     tracker_element_map() :
-        tracker_element_core_map<ankerl::unordered_dense::map<uint16_t, std::shared_ptr<tracker_element>>,
+        tracker_element_core_map<flat_id_map<uint16_t, std::shared_ptr<tracker_element>>,
         uint16_t,
         std::shared_ptr<tracker_element>,
         tracker_element_key_adapter_direct<uint16_t>,
@@ -1770,7 +1768,7 @@ public:
         tracker_type::tracker_map>() { }
 
     tracker_element_map(int id) :
-        tracker_element_core_map<ankerl::unordered_dense::map<uint16_t, std::shared_ptr<tracker_element>>,
+        tracker_element_core_map<flat_id_map<uint16_t, std::shared_ptr<tracker_element>>,
         uint16_t,
         std::shared_ptr<tracker_element>,
         tracker_element_key_adapter_direct<uint16_t>,
@@ -1778,7 +1776,7 @@ public:
         tracker_type::tracker_map>(id) { }
 
     tracker_element_map(const tracker_element_map *p) :
-        tracker_element_core_map<ankerl::unordered_dense::map<uint16_t, std::shared_ptr<tracker_element>>,
+        tracker_element_core_map<flat_id_map<uint16_t, std::shared_ptr<tracker_element>>,
         uint16_t,
         std::shared_ptr<tracker_element>,
         tracker_element_key_adapter_direct<uint16_t>,
@@ -1786,6 +1784,9 @@ public:
         tracker_type::tracker_map>(p) { }
 
     shared_tracker_element get_sub(int id) {
+        if (present_set & 0x04)
+            return get_lazy_sub(id);
+
         auto v = map.find(id);
 
         if (v == map.end())
@@ -1794,8 +1795,49 @@ public:
         return v->second;
     }
 
+    // Child lookup without a reference count, for read-only walks under the owner's lock;
+    // lazily built children are kept alive in hold
+    tracker_element *peek_sub(int id, shared_tracker_element& hold) {
+        if (present_set & 0x04) {
+            hold = get_lazy_sub(id);
+            return hold.get();
+        }
+
+        auto v = map.find(id);
+
+        if (v == map.end())
+            return nullptr;
+
+        return v->second.get();
+    }
+
+    // peek_sub for repeated walks of maps with the same layout: pos is where the id
+    // was found last time and is tried first, then updated
+    tracker_element *peek_sub(int id, shared_tracker_element& hold, uint16_t& pos) {
+        if (present_set & 0x04) {
+            hold = get_lazy_sub(id);
+            return hold.get();
+        }
+
+        const auto b = map.begin();
+
+        if (pos < map.size() && b[pos].first == id)
+            return b[pos].second.get();
+
+        auto v = map.find(id);
+
+        if (v == map.end())
+            return nullptr;
+
+        pos = (uint16_t) (v - b);
+        return v->second.get();
+    }
+
     template<typename T>
     std::shared_ptr<T> get_sub_as(int id) {
+        if (present_set & 0x04)
+            return std::static_pointer_cast<T>(get_lazy_sub(id));
+
         auto v = map.find(id);
 
         if (v == map.end())
@@ -1862,6 +1904,17 @@ public:
     }
 
     virtual void as_json(std::ostream& os, struct json_adapter::opts *opts = nullptr) override;
+
+protected:
+    // Maps which only build their children while serializing resolve get_sub through
+    // get_lazy_sub, so paths into them still work
+    void set_lazy_sub() {
+        present_set |= 0x04;
+    }
+
+    virtual shared_tracker_element get_lazy_sub(int) {
+        return nullptr;
+    }
 };
 
 // int::element
@@ -1907,7 +1960,7 @@ using tracker_element_macfilter_map =
     std::shared_ptr<tracker_element>,
     tracker_element_key_adapter_as_string<mac_addr>,
     tracker_element_value_adapter_self_json,
-    tracker_type::tracker_mac_map>;
+    tracker_type::tracker_macfilter_map>;
 
 // string::element
 using tracker_element_string_map =
@@ -2354,6 +2407,30 @@ template<> void set_tracker_value(const shared_tracker_element& e, const mac_add
 template<> void set_tracker_value(const shared_tracker_element& e, const uuid& v);
 template<> void set_tracker_value(const shared_tracker_element& e, const device_key& v);
 
+// Typed access, picked over the generic versions when the element type is known (proxy
+// macros on a typed member).  A proxy type that doesn't match the element's value type
+// is a build error instead of a cast to the wrong element class.
+template<typename E>
+concept typed_tracker_value = std::derived_from<E, tracker_element> &&
+    !std::same_as<E, tracker_element> && requires(const E& e) { e.get(); };
+
+template<typename E>
+using tracker_value_t = std::remove_cvref_t<decltype(std::declval<const E&>().get())>;
+
+template<typename T, typed_tracker_value E>
+inline T get_tracker_value(const std::shared_ptr<E>& e) {
+    static_assert(std::is_same_v<T, tracker_value_t<E>>,
+            "proxy type does not match the tracked element's value type");
+    return e->get();
+}
+
+template<typename T, typed_tracker_value E>
+inline void set_tracker_value(const std::shared_ptr<E>& e, const T& v) {
+    static_assert(std::is_same_v<T, tracker_value_t<E>>,
+            "proxy type does not match the tracked element's value type");
+    e->set(v);
+}
+
 
 // Element simplification record for summarizing and simplifying records
 class tracker_element_summary {
@@ -2442,6 +2519,132 @@ std::vector<shared_tracker_element> get_tracker_element_multi_path(const std::ve
 std::vector<shared_tracker_element> get_tracker_element_multi_path(const std::vector<int>& in_path,
         shared_tracker_element elem);
 
+// Resolve a '/' separated field path to ids once, for paths applied to many elements; empty
+// when any field is unknown
+std::vector<int> resolve_tracker_element_path(const std::string& in_path);
+
+namespace tracker_path_walk {
+    // The element an alias points to, or the element
+    inline const shared_tracker_element& deref(const shared_tracker_element& e, shared_tracker_element& hold) {
+        if (e == nullptr || e->get_type() != tracker_type::tracker_alias)
+            return e;
+        hold = static_cast<tracker_element_alias *>(e.get())->get();
+        return hold;
+    }
+
+    template<typename C, typename F>
+    bool each_value(tracker_element *c, F& fn) {
+        for (const auto& i : *static_cast<C *>(c))
+            if (fn(i.second))
+                return true;
+        return false;
+    }
+
+    // Call fn for each element of a container, in place, until it returns true
+    template<typename F>
+    bool each(tracker_element *c, F& fn) {
+        switch (c->get_type()) {
+            case tracker_type::tracker_vector:
+                for (const auto& i : *static_cast<tracker_element_vector *>(c))
+                    if (fn(i))
+                        return true;
+                return false;
+            case tracker_type::tracker_int_map:
+                return each_value<tracker_element_int_map>(c, fn);
+            case tracker_type::tracker_hashkey_map:
+                return each_value<tracker_element_hashkey_map>(c, fn);
+            case tracker_type::tracker_double_map:
+                return each_value<tracker_element_double_map>(c, fn);
+            case tracker_type::tracker_string_map:
+                return each_value<tracker_element_string_map>(c, fn);
+            case tracker_type::tracker_key_map:
+                return each_value<tracker_element_device_key_map>(c, fn);
+            case tracker_type::tracker_uuid_map:
+                return each_value<tracker_element_uuid_map>(c, fn);
+            case tracker_type::tracker_mac_map:
+                return each_value<tracker_element_mac_map>(c, fn);
+            case tracker_type::tracker_macfilter_map:
+                return each_value<tracker_element_macfilter_map>(c, fn);
+            default:
+                return false;
+        }
+    }
+
+    inline bool is_container(const tracker_element *c) {
+        switch (c->get_type()) {
+            case tracker_type::tracker_vector:
+            case tracker_type::tracker_int_map:
+            case tracker_type::tracker_hashkey_map:
+            case tracker_type::tracker_double_map:
+            case tracker_type::tracker_string_map:
+            case tracker_type::tracker_key_map:
+            case tracker_type::tracker_uuid_map:
+            case tracker_type::tracker_mac_map:
+            case tracker_type::tracker_macfilter_map:
+                return true;
+            default:
+                return false;
+        }
+    }
+}
+
+// Call fn with each element at the end of a resolved path until it returns true, looking
+// through the containers along it as get_tracker_element_multi_path does, without making
+// a list.  Containers held in containers are looked through too; every container crossed
+// counts toward max_nesting.  The caller holds whatever lock covers elem.
+template<typename F>
+bool any_tracker_element_path(std::span<const int> path, const shared_tracker_element& elem, F& fn,
+        unsigned int max_nesting, unsigned int nesting = 0) {
+    if (path.empty() || elem == nullptr)
+        return false;
+
+    // Map steps hold their element, since lazily built children only live while held
+    shared_tracker_element hold, alias_hold;
+    const shared_tracker_element *cur = &tracker_path_walk::deref(elem, alias_hold);
+
+    for (size_t i = 0; i < path.size(); i++) {
+        if (*cur == nullptr || path[i] < 0 || (*cur)->get_type() != tracker_type::tracker_map)
+            return false;
+
+        auto next = static_cast<tracker_element_map *>(cur->get())->get_sub(path[i]);
+        if (next != nullptr && next->get_type() == tracker_type::tracker_alias)
+            next = static_cast<tracker_element_alias *>(next.get())->get();
+        if (next == nullptr)
+            return false;
+
+        hold = std::move(next);
+        cur = &hold;
+
+        if (i + 1 == path.size() || !tracker_path_walk::is_container(hold.get()))
+            continue;
+
+        if (nesting >= max_nesting)
+            return false;
+
+        const auto rest = path.subspan(i + 1);
+
+        // An element of a container crossed after n others
+        auto record = [&](const shared_tracker_element& r, unsigned int n, auto& self) -> bool {
+            shared_tracker_element rh;
+            const auto& e = tracker_path_walk::deref(r, rh);
+            if (e == nullptr)
+                return false;
+            if (tracker_path_walk::is_container(e.get())) {
+                if (n + 1 >= max_nesting)
+                    return false;
+                auto inner = [&](const shared_tracker_element& c) { return self(c, n + 1, self); };
+                return tracker_path_walk::each(e.get(), inner);
+            }
+            return any_tracker_element_path(rest, e, fn, max_nesting, n + 1);
+        };
+
+        auto outer = [&](const shared_tracker_element& r) { return record(r, nesting, record); };
+        return tracker_path_walk::each(hold.get(), outer);
+    }
+
+    return fn(*cur);
+}
+
 // Summarize a complex record using a collection of summary elements.  The summarized
 // element is returned, and the rename mapping for serialization is updated in rename.
 // The element type returned is the same as the type provided.  Can only be used to
@@ -2493,10 +2696,6 @@ std::shared_ptr<tracker_element> summarize_tracker_element(std::shared_ptr<track
 std::shared_ptr<tracker_element> summarize_tracker_element(std::shared_ptr<tracker_element>,
         const std::vector<std::shared_ptr<tracker_element_summary>>&,
         std::shared_ptr<tracker_element_serializer::rename_map>);
-
-// Handle comparing fields
-bool sort_tracker_element_less(const std::shared_ptr<tracker_element> lhs,
-        const std::shared_ptr<tracker_element> rhs);
 
 // Copy the value of a sortable scalar so it can be compared after the owning object is
 // unlocked; elements fast_sort_tracker_element_less doesn't compare are returned as-is

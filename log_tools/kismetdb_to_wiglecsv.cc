@@ -43,9 +43,15 @@
 #include "getopt.h"
 #include "nlohmann/json.hpp"
 #include "sqlite3_cpp11.h"
+#include "kis_database_journal.h"
 #include "fmt.h"
+#include "freq_bounds.h"
 #include "packet_ieee80211.h"
+#include "phy_80211_its.h"
+#include "phy_cell_decisions.h"
 #include "version.h"
+#include "wiglecsv_crypt.h"
+#include "wiglecsv_field.h"
 
 #ifdef HAVE_LIBPCRE1
 #include <pcre.h>
@@ -56,29 +62,9 @@
 #include <pcre2.h>
 #endif
 
-// Aggressive additional mangle of text to handle converting ',' and '"' to
-// hexcode for CSV
-std::string MungeForCSV(const std::string& in_data) {
-	std::string ret;
-
-	for (size_t i = 0; i < in_data.length(); i++) {
-		if ((unsigned char) in_data[i] >= 32 && (unsigned char) in_data[i] <= 126 &&
-				in_data[i] != ',' && in_data[i] != '\"' ) {
-			ret += in_data[i];
-		} else {
-			ret += '\\';
-			ret += ((in_data[i] >> 6) & 0x03) + '0';
-			ret += ((in_data[i] >> 3) & 0x07) + '0';
-			ret += ((in_data[i] >> 0) & 0x07) + '0';
-		}
-	}
-
-	return ret;
-}
-
 // Some conversion functions from Kismet for Wi-Fi channels
 int FrequencyToWifiChannel(double in_freq) {
-    if (in_freq == 0)
+    if (!freq_bounds::khz_valid(in_freq))
         return 0;
 
     in_freq = in_freq / 1000;
@@ -110,64 +96,63 @@ double distance_meters(double lat0, double lon0, double lat1, double lon1) {
 
     double ret =
         (2 * asin(sqrt(pow(sin(diff_lat / 2), 2) +
-                       cos(lat0) * cos(lat1) * pow(sin(diff_lon / 2), 2)))) * 6731000.0f;
+                       cos(lat0) * cos(lat1) * pow(sin(diff_lon / 2), 2)))) * 6371000.0;
 
     return ret;
 }
 
-std::string WifiCryptToString(unsigned long cryptset) {
-    std::stringstream ss;
-
-    if (cryptset & dot11_crypt_akm_wps)
-        ss << "[WPS] ";
-
-    if (cryptset & dot11_crypt_general_wep)
-        ss << "[WEP] ";
-
-    if (cryptset & dot11_crypt_general_wpa) {
-
-        std::string cryptver = "";
-
-        if ((cryptset & dot11_crypt_pairwise_tkip) || (cryptset & dot11_crypt_group_tkip)) {
-            if ((cryptset & dot11_crypt_pairwise_ccmp128) || (cryptset & dot11_crypt_group_ccmp128)) {
-                cryptver = "CCMP+TKIP";
-            } else {
-                cryptver = "TKIP";
-            }
-        } else if (cryptset & dot11_crypt_pairwise_ccmp128) {
-            cryptver = "CCMP";
-        }
-
-        std::string authver = "";
-
-        if (cryptset & dot11_crypt_akm_psk) {
-            authver = "PSK";
-        } else if (cryptset & dot11_crypt_akm_1x) {
-            authver = "EAP";
-        } else if (cryptset & dot11_crypt_akm_owe) {
-            authver = "OWE";
-        } else {
-            authver = "UNKNOWN";
-        }
-
-        if ((cryptset & dot11_crypt_general_wpa2) && (cryptset & dot11_crypt_general_wpa1)) {
-            ss << "[WPA-" << authver << "-" << cryptver << "] ";
-            ss << "[WPA2-" << authver << "-" << cryptver << "] ";
-        } else if (cryptset & dot11_crypt_general_wpa2) {
-            ss << "[WPA2-" << authver << "-" << cryptver << "] ";
-        } else if ((cryptset & dot11_crypt_general_wpa3) || (cryptset & dot11_crypt_akm_owe)) {
-            ss << "[WPA3-" << authver << "-" << cryptver << "] ";
-        } else {
-            ss << "[WPA-" << authver << "-" << cryptver << "] ";
-        }
+bool in_exclusion_zone(const std::vector<std::tuple<double, double, double>>& zones,
+        double lat, double lon) {
+    for (const auto& ez : zones) {
+        if (distance_meters(lat, lon, std::get<0>(ez), std::get<1>(ez)) <= std::get<2>(ez))
+            return true;
     }
 
-    auto retstr = ss.str();
+    return false;
+}
 
-    if (retstr.length() > 0)
-        return retstr.substr(0, retstr.length() - 1);
+// A string field of a device record, or "" when it's missing
+std::string device_string(const nlohmann::json& dev, const char *field) {
+    const auto t = dev.find(field);
+    if (t != dev.end() && t->is_string())
+        return t->get<std::string>();
 
     return "";
+}
+
+// The dlt and packet columns of a packets row hold an OCB (802.11p) frame; a row with its
+// packet stripped or of another link type counts as not OCB
+static bool stored_frame_is_ocb(const std::shared_ptr<sqlite3_stmt>& row, unsigned int dlt_column) {
+    const auto dlt = kissqlite3::sqlite3_column_as<unsigned int>(row, dlt_column);
+    const auto blob = static_cast<const uint8_t *>(sqlite3_column_blob(row.get(), dlt_column + 1));
+    const int len = sqlite3_column_bytes(row.get(), dlt_column + 1);
+
+    if (blob == nullptr || len <= 0)
+        return false;
+
+    const auto frame = dot11_its::dot11_in_link(dlt,
+            std::span<const uint8_t>(blob, static_cast<size_t>(len)));
+
+    return dot11_its::frame_is_ocb(frame);
+}
+
+// A Bluetooth phy device record which holds an LE location tracker or Apple Continuity
+// messages, both only sent in LE advertisements
+bool bt_le_record(const nlohmann::json& dev) {
+    const auto bt = dev.find("bluetooth.device");
+    if (bt == dev.end() || !bt->is_object())
+        return false;
+
+    const auto tr = bt->find("bluetooth.device.tracker");
+    if (tr != bt->end() && tr->is_object())
+        return true;
+
+    const auto adv = bt->find("bluetooth.device.adv");
+    if (adv == bt->end() || !adv->is_object())
+        return false;
+
+    const auto c = adv->find("bluetooth.adv.continuity");
+    return c != adv->end() && c->is_object();
 }
 
 void print_help(char *argv) {
@@ -227,7 +212,7 @@ int main(int argc, char *argv[]) {
             if (re != NULL)
                 pcre_free(re);
             if (study != NULL)
-                pcre_free(study);
+                pcre_free_study(study);
         }
 
         bool match(const std::string& target) {
@@ -307,7 +292,6 @@ int main(int argc, char *argv[]) {
     std::vector<std::tuple<double, double, double>> exclusion_zones;
 
     int sql_r = 0;
-    char *sql_errmsg = NULL;
     sqlite3 *db = NULL;
 
     FILE *ofile = NULL;
@@ -416,11 +400,14 @@ int main(int argc, char *argv[]) {
         if (verbose)
             fmt::print(stderr, "* Preparing input database '{}'...\n", in_fname);
 
+        std::string skipped, vacuum_err;
+        sql_r = kismetdb_journal::vacuum_if_finished(db, skipped, vacuum_err);
 
-        sql_r = sqlite3_exec(db, "VACUUM;", NULL, NULL, &sql_errmsg);
+        if (!skipped.empty())
+            fmt::print(stderr, "* Not cleaning '{}': {}\n", in_fname, skipped);
 
         if (sql_r != SQLITE_OK) {
-            fmt::print(stderr, "ERROR:  Unable to clean up (vacuum) database before copying: {}\n", sql_errmsg);
+            fmt::print(stderr, "ERROR:  Unable to clean up (vacuum) database before copying: {}\n", vacuum_err);
             sqlite3_close(db);
             exit(1);
         }
@@ -436,6 +423,7 @@ int main(int argc, char *argv[]) {
     long int n_devices_db = 0L;
     long int n_total_data_db = 0L;
     long int n_data_db = 0L;
+    long int n_cell_devices_db = 0L;
 
     try {
         // Get the version
@@ -491,9 +479,23 @@ int main(int argc, char *argv[]) {
             fmt::print(stderr, "* Found {} devices, {} packets with GPS, {} total packets\n",
                     n_devices_db, n_packets_db + n_total_data_db, n_total_packets_db + n_total_data_db);
 
-        if (n_packets_db == 0 && n_devices_db == 0 && n_data_db == 0) {
+        // Count cell devices
+        try {
+            auto ncell_q = _SELECT(db, "devices", {"count(*)"},
+                    _WHERE("phyname", EQ, "Cellular"));
+            auto ncell_ret = ncell_q.begin();
+            if (ncell_ret != ncell_q.end())
+                n_cell_devices_db = sqlite3_column_as<unsigned long>(*ncell_ret, 0);
+        } catch (const std::exception& e) {
+            // Cell table may not exist in older databases — ignore
+        }
+
+        if (verbose && n_cell_devices_db > 0)
+            fmt::print(stderr, "* Found {} cell devices\n", n_cell_devices_db);
+
+        if (n_packets_db == 0 && n_devices_db == 0 && n_data_db == 0 && n_cell_devices_db == 0) {
             fmt::print(stderr, "ERROR:  No usable data in the provided log; Wigle export currently works\n"
-                            "        with WiFi and Bluetooth devices which were captured with GPS data.\n"
+                            "        with WiFi, Bluetooth, and Cell devices which were captured with GPS data.\n"
                             "        Make sure you have a GPS connected with a signal lock.\n");
             sqlite3_close(db);
             exit(1);
@@ -547,10 +549,72 @@ int main(int argc, char *argv[]) {
 
     std::map<std::string, std::shared_ptr<cache_obj>> device_cache_map;
 
+    // Name, encryption and first time of a Wi-Fi AP device record; nullptr for other devices
+    auto wifi_ap_entry = [](nlohmann::json& json) -> std::shared_ptr<cache_obj> {
+        if (json["kismet.device.base.first_time"].is_null())
+            throw std::runtime_error("No first_time in record");
+
+        auto timestamp = json["kismet.device.base.first_time"].get<uint64_t>();
+        auto name = std::string{""};
+        auto crypt = std::string{""};
+        if (device_string(json, "kismet.device.base.simple_type") != "Wi-Fi" ||
+                device_string(json, "kismet.device.base.type") != "Wi-Fi AP")
+            return nullptr;
+
+        if (json["dot11.device"]["dot11.device.last_beaconed_ssid"].is_string()) {
+            name = wiglecsv_munge(json["dot11.device"]["dot11.device.last_beaconed_ssid"]);
+        } else if (!json["dot11.device"]["dot11.device.last_beaconed_ssid_record"].is_null()) {
+            name = wiglecsv_munge(json["dot11.device"]["dot11.device.last_beaconed_ssid_record"]["dot11.advertisedssid.ssid"]);
+        } else {
+            name = "";
+        }
+
+        if (json["dot11.device"]["dot11.device.last_beaconed_ssid"].is_string()) {
+            name = wiglecsv_munge(json["dot11.device"]["dot11.device.last_beaconed_ssid"]);
+        } else if (json["dot11.device"]["dot11.device.last_beaconed_ssid_record"]["dot11.advertisedssid.ssid"].is_string()) {
+            name = wiglecsv_munge(json["dot11.device"]["dot11.device.last_beaconed_ssid_record"]["dot11.advertisedssid.ssid"]);
+        } else {
+            name = "";
+        }
+
+        // Handle the aliased ssid_record for modern info
+        if (!json["dot11.device"]["dot11.device.last_beaconed_ssid_record"].is_null()) {
+            crypt = wiglecsv_crypt_string(json["dot11.device"]["dot11.device.last_beaconed_ssid_record"].value("dot11.advertisedssid.crypt_bitfield", uint64_t{0}));
+        } else {
+            if (json["dot11.device"]["dot11.device.last_beaconed_ssid_checksum"].is_null())
+                throw std::runtime_error("No last beaconed checksum");
+
+            auto last_ssid_key =
+                json["dot11.device"]["dot11.device.last_beaconed_ssid_checksum"].get<uint64_t>();
+            std::stringstream ss;
+
+            ss << last_ssid_key;
+
+            crypt = wiglecsv_crypt_string(json["dot11.device"]["dot11.device.advertised_ssid_map"][ss.str()].value("dot11.advertisedssid.crypt_bitfield", uint64_t{0}));
+        }
+
+        crypt += "[ESS]";
+
+
+        std::time_t timet(timestamp);
+        std::tm tm;
+        std::stringstream ts;
+
+        gmtime_r(&timet, &tm);
+
+        char tmstr[256];
+        strftime(tmstr, 255, "%Y-%m-%d %H:%M:%S", &tm);
+        ts << tmstr;
+
+        // because apparently gcc4 is still a thing?
+        // ts << std::put_time(&tm, "%Y-%m-%d %H:%M:%S");
+
+        return std::make_shared<cache_obj>(ts.str(), name, crypt);
+    };
+
     if (verbose)
         fmt::print(stderr, "* Starting to process file, max device cache {}\n", cache_limit);
 
-    // CSV headers
     fmt::print(ofile, "WigleWifi-1.6,appRelease=Kismet{0}{1}{2}-{3},model=Kismet,"
             "release={0}.{1}.{2}-{3},device=kismet,display=kismet,board=kismet,brand=Kismet,"
             "star=Sol,body=3,subBody=0\n",
@@ -563,11 +627,13 @@ int main(int argc, char *argv[]) {
 
     if (db_version < 5) {
         packet_fields = std::list<std::string>{"ts_sec", "sourcemac", "phyname", "lat", "lon",
-            "signal", "frequency"};
+            "signal", "frequency", "dlt", "packet"};
     } else {
         packet_fields = std::list<std::string>{"ts_sec", "sourcemac", "phyname", "lat", "lon",
-            "signal", "frequency", "alt", "speed"};
+            "signal", "frequency", "alt", "speed", "dlt", "packet"};
     }
+
+    const unsigned int dlt_column = db_version < 5 ? 7 : 9;
 
     std::list<std::string> bt_fields;
     switch (db_version) {
@@ -596,10 +662,80 @@ int main(int argc, char *argv[]) {
                 "lat", NEQ, 0,
                 AND,
                 "lon", NEQ, 0));
+    // Only Wi-Fi is exported from the packets table here; BTLE from sniffers is exported with
+    // the Bluetooth records below, and the other phys have no WiGLE record type
+    query.append_where(AND, _WHERE("phyname", EQ, "IEEE802.11"));
+    // Oldest first, so the rate limit sees each device's packets in time order; with several
+    // sources the table isn't, and a row older than the device's last one would be dropped
+    query.append_clause(ORDERBY, "ts_sec, ts_usec");
 
     auto bt_query = _SELECT(db, "data", bt_fields,
             _WHERE("lat", NEQ, 0, AND, "lon", NEQ, 0));
     bt_query.append_where(AND, _WHERE("phyname", EQ, "Bluetooth", OR, "phyname", EQ, "BTLE"));
+
+    // BSSs advertised in another AP's multiple BSSID element have no packets of their own,
+    // and are logged with the packets of the AP advertising them; one with beacons of its
+    // own is logged from those
+    std::map<std::string, std::vector<std::pair<std::string, std::shared_ptr<cache_obj>>>> mbssid_hosted;
+
+    {
+        // Device records are blobs, which LIKE doesn't reliably match, so look for the field
+        // before parsing the record
+        auto hosted_query = _SELECT(db, "devices", {"devmac", "device"},
+                _WHERE("phyname", EQ, "IEEE802.11"));
+
+        for (auto h : hosted_query) {
+            auto devmac = sqlite3_column_as<std::string>(h, 0);
+            auto record = sqlite3_column_as<std::string>(h, 1);
+
+            // MACs are written to the CSV as they are, so a damaged or crafted log
+            // can't be allowed to add fields or rows
+            if (!wiglecsv_valid_mac(devmac))
+                continue;
+
+            if (record.find("dot11.device.mbssid_transmitter") == std::string::npos)
+                continue;
+
+            try {
+                nlohmann::json json;
+                std::stringstream ss(record);
+                ss >> json;
+
+                const auto& d11 = json["dot11.device"];
+
+                // const lookups assert on a missing key; the log may hold anything
+                if (!d11.is_object() || !d11.contains("dot11.device.mbssid_transmitter") ||
+                        !d11["dot11.device.mbssid_transmitter"].is_string())
+                    continue;
+
+                if (d11.value("dot11.device.last_beacon_timestamp", uint64_t{0}) != 0)
+                    continue;
+
+                auto entry = wifi_ap_entry(json);
+
+                if (entry == nullptr)
+                    continue;
+
+#if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
+                for (const auto& i : pcre_list) {
+                    if (i->match(entry->name))
+                        entry->filter(true);
+                }
+#endif
+
+                mbssid_hosted[d11["dot11.device.mbssid_transmitter"].get<std::string>()].emplace_back(
+                        devmac, entry);
+            } catch (const std::exception& e) {
+                std::cerr <<
+                    fmt::format("WARNING:  Could not process device info for {}, skipping: {}",
+                            devmac, e.what()) << std::endl;
+            }
+        }
+
+        if (verbose && !mbssid_hosted.empty())
+            fmt::print(stderr, "* Found {} APs advertising other BSSs in multiple BSSID elements\n",
+                    mbssid_hosted.size());
+    }
 
     unsigned long n_logs = 0;
     unsigned long n_saved = 0;
@@ -632,10 +768,23 @@ int main(int argc, char *argv[]) {
         auto sourcemac = sqlite3_column_as<std::string>(p, 1);
         auto phy = sqlite3_column_as<std::string>(p, 2);
 
-        auto lat = 0.0f, lon = 0.0f, alt = 0.0f;
+        if (!wiglecsv_valid_mac(sourcemac))
+            continue;
+
+        // OCB frames (802.11p) are skipped, as by the live log: they aren't networks, and the
+        // sender's address may be any AP's
+        if (stored_frame_is_ocb(p, dlt_column))
+            continue;
+
+        double lat = 0, lon = 0, alt = 0;
 
         auto signal = sqlite3_column_as<int>(p, 5);
         auto channel = sqlite3_column_as<double>(p, 6);
+
+        // A damaged or crafted log can hold any value here
+        if (!freq_bounds::khz_valid(channel))
+            channel = 0;
+
         auto frequency = channel;
 
         auto crypt = std::string{""};
@@ -648,6 +797,46 @@ int main(int argc, char *argv[]) {
             lat = sqlite3_column_as<double>(p, 3);
             lon = sqlite3_column_as<double>(p, 4);
             alt = sqlite3_column_as<double>(p, 7);
+        }
+
+        // Every record is checked against the exclusion zones, not just the first
+        // one seen for a device
+        if (in_exclusion_zone(exclusion_zones, lat, lon)) {
+            auto hi = mbssid_hosted.find(sourcemac);
+            n_discarded_logs_zones += 1 + (hi != mbssid_hosted.end() ? hi->second.size() : 0);
+            continue;
+        }
+
+        auto hi = mbssid_hosted.find(sourcemac);
+
+        if (hi != mbssid_hosted.end()) {
+            for (const auto& h : hi->second) {
+                if (h.second->filtered)
+                    continue;
+
+                if (rate_limit != 0 && h.second->last_time_sec != 0 &&
+                        ts < h.second->last_time_sec + rate_limit) {
+                    n_discarded_logs_rate++;
+                    continue;
+                }
+                h.second->last_time_sec = ts;
+
+                fmt::print(ofile, "{},{},{},{},{},{},{},{:3.6f},{:3.6f},{:f},{},{},{},{}\n",
+                        h.first,
+                        h.second->name,
+                        h.second->crypto,
+                        h.second->first_time,
+                        (int) FrequencyToWifiChannel(frequency),
+                        frequency / 1000,
+                        signal,
+                        lat, lon, alt,
+                        0,
+                        "",
+                        "",
+                        "WIFI");
+
+                n_saved++;
+            }
         }
 
         auto ci = device_cache_map.find(sourcemac);
@@ -668,94 +857,22 @@ int main(int argc, char *argv[]) {
                 continue;
             }
 
-            // Check to see if we lie in any exclusion zones
-            bool violates_exclusion = false;
-            for (auto ez : exclusion_zones) {
-                if (distance_meters(lat, lon, std::get<0>(ez), std::get<1>(ez)) <= std::get<2>(ez)) {
-                    violates_exclusion = true;
-                    break;
-                }
-            }
-
-            if (violates_exclusion) {
-                n_discarded_logs_zones++;
-                continue;
-            }
-
             nlohmann::json json;
             std::stringstream ss(sqlite3_column_as<std::string>(*dev, 0));
 
             try {
                 ss >> json;
 
-                if (json["kismet.device.base.first_time"].is_null())
-                    throw std::runtime_error("No first_time in record");
+                cached = wifi_ap_entry(json);
 
-                auto timestamp = json["kismet.device.base.first_time"].get<uint64_t>();
-                auto name = std::string{""};
-                auto crypt = std::string{""};
-                auto type = json["kismet.device.base.type"].get<std::string>();
-
-                if (phy == "IEEE802.11") {
-                    if (type != "Wi-Fi AP")
-                        continue;
-
-                    if (json["dot11.device"]["dot11.device.last_beaconed_ssid"].is_string()) {
-                        name = MungeForCSV(json["dot11.device"]["dot11.device.last_beaconed_ssid"]);
-                    } else if (!json["dot11.device"]["dot11.device.last_beaconed_ssid_record"].is_null()) {
-                        name = MungeForCSV(json["dot11.device"]["dot11.device.last_beaconed_ssid_record"]["dot11.advertisedssid.ssid"]);
-                    } else {
-                        name = "";
-                    }
-
-                    if (json["dot11.device"]["dot11.device.last_beaconed_ssid"].is_string()) {
-                        name = MungeForCSV(json["dot11.device"]["dot11.device.last_beaconed_ssid"]);
-                    } else if (json["dot11.device"]["dot11.device.last_beaconed_ssid_record"]["dot11.advertisedssid.ssid"].is_string()) {
-                        name = MungeForCSV(json["dot11.device"]["dot11.device.last_beaconed_ssid_record"]["dot11.advertisedssid.ssid"]);
-                    } else {
-                        name = "";
-                    }
-
-                    // Handle the aliased ssid_record for modern info
-                    if (!json["dot11.device"]["dot11.device.last_beaconed_ssid_record"].is_null()) {
-                        crypt = WifiCryptToString(json["dot11.device"]["dot11.device.last_beaconed_ssid_record"].value("dot11.advertisedssid.crypt_bitfield", 0));
-                    } else {
-                        if (json["dot11.device"]["dot11.device.last_beaconed_ssid_checksum"].is_null())
-                            throw std::runtime_error("No last beaconed checksum");
-
-                        auto last_ssid_key =
-                            json["dot11.device"]["dot11.device.last_beaconed_ssid_checksum"].get<uint64_t>();
-                        std::stringstream ss;
-
-                        ss << last_ssid_key;
-
-                        crypt = WifiCryptToString(json["dot11.device"]["dot11.device.advertised_ssid_map"][ss.str()].value("dot11.advertisedssid.crypt_bitfield", 0));
-                    }
-
-                    crypt += "[ESS]";
-
-                }
-
-                std::time_t timet(timestamp);
-                std::tm tm;
-                std::stringstream ts;
-
-                gmtime_r(&timet, &tm);
-
-                char tmstr[256];
-                strftime(tmstr, 255, "%Y-%m-%d %H:%M:%S", &tm);
-                ts << tmstr;
-
-                // because apparently gcc4 is still a thing?
-                // ts << std::put_time(&tm, "%Y-%m-%d %H:%M:%S");
-
-                cached = std::make_shared<cache_obj>(ts.str(), name, crypt);
+                if (cached == nullptr)
+                    continue;
 
                 device_cache_map[sourcemac] = cached;
 
 #if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
                 for (const auto& i : pcre_list) {
-                    if (i->match(name))
+                    if (i->match(cached->name))
                         cached->filter(true);
                 }
 #endif
@@ -772,9 +889,9 @@ int main(int argc, char *argv[]) {
         if (cached->filtered)
             continue;
 
-        // Rate throttle
+        // Rate throttle: one record per device per rate_limit seconds
         if (rate_limit != 0 && cached->last_time_sec != 0) {
-            if (cached->last_time_sec + rate_limit < ts) {
+            if (ts < cached->last_time_sec + rate_limit) {
                 n_discarded_logs_rate++;
                 continue;
             }
@@ -786,7 +903,7 @@ int main(int argc, char *argv[]) {
 
         // [BSSID],[SSID],[Capabilities],[First timestamp seen],[Channel],[Frequency],[RSSI],
         //    [Latitude],[Longitude],[Altitude],[Accuracy],[RCOIs],[MfgrId],[Type]
-        fmt::print(ofile, "{},{},{},{},{},{},{},{:3.6f},{:3.6f},{:f},{},{}\n",
+        fmt::print(ofile, "{},{},{},{},{},{},{},{:3.6f},{:3.6f},{:f},{},{},{},{}\n",
                 sourcemac,
                 cached->name,
                 cached->crypto,
@@ -796,6 +913,8 @@ int main(int argc, char *argv[]) {
                 signal,
                 lat, lon, alt,
                 0, // TODO - derive a gps accuracy
+                "", // rcoi blank
+                "", // no mfgr id for wifi
                 "WIFI");
 
         n_saved++;
@@ -807,7 +926,45 @@ int main(int argc, char *argv[]) {
     if (db_version < 10) {
         fmt::print(stderr, "* Not processing BT/BTLE, newer Kismet required for database with signal levels.\n");
     } else {
-        for (auto p : bt_query) {
+        // BT and BTLE from scan reports (data), and BTLE frames from sniffers such as nRF,
+        // TI and Ubertooth (packets).  Both share the device cache, so a device seen both
+        // ways is rate limited as one.
+        auto btle_packet_query = _SELECT(db, "packets",
+                {"ts_sec", "sourcemac", "phyname", "lat", "lon", "alt", "signal"},
+                _WHERE("sourcemac", NEQ, "00:00:00:00:00:00",
+                    AND,
+                    "lat", NEQ, 0,
+                    AND,
+                    "lon", NEQ, 0));
+        btle_packet_query.append_where(AND, _WHERE("phyname", EQ, "BTLE"));
+
+        // Both oldest first and merged, so the rate limit sees each device's sightings in
+        // time order; one source read after the other would drop every sniffer row older
+        // than the device's last scan report
+        bt_query.append_clause(ORDERBY, "ts_sec, ts_usec");
+        btle_packet_query.append_clause(ORDERBY, "ts_sec, ts_usec");
+
+        auto data_i = bt_query.begin();
+        auto packet_i = btle_packet_query.begin();
+        decltype(data_i) *consumed = nullptr;
+
+        while (true) {
+            // Step past the row the last pass used here, since the pass can end early
+            if (consumed != nullptr)
+                ++(*consumed);
+
+            const bool have_data = data_i != bt_query.end();
+            const bool have_packet = packet_i != btle_packet_query.end();
+
+            if (!have_data && !have_packet)
+                break;
+
+            consumed = !have_packet || (have_data &&
+                    sqlite3_column_as<std::uint64_t>(*data_i, 0) <=
+                    sqlite3_column_as<std::uint64_t>(*packet_i, 0)) ? &data_i : &packet_i;
+
+            auto p = **consumed;
+
             // Brute-force cache maintenance; if we're full at the start of the
             // processing loop, nuke the ENTIRE cache and rebuild it; this is
             // cleaner than constantly re-sorting it.
@@ -829,7 +986,10 @@ int main(int argc, char *argv[]) {
             auto sourcemac = sqlite3_column_as<std::string>(p, 1);
             auto phy = sqlite3_column_as<std::string>(p, 2);
 
-            auto lat = 0.0f, lon = 0.0f, alt = 0.0f;
+            if (!wiglecsv_valid_mac(sourcemac))
+                continue;
+
+            double lat = 0, lon = 0, alt = 0;
             auto signal = 0;
 
             if (db_version < 5) {
@@ -843,6 +1003,11 @@ int main(int argc, char *argv[]) {
 
             if (db_version >= 10) {
                 signal = sqlite3_column_as<int>(p, 6);
+            }
+
+            if (in_exclusion_zone(exclusion_zones, lat, lon)) {
+                n_discarded_logs_zones++;
+                continue;
             }
 
             auto ci = device_cache_map.find(sourcemac);
@@ -863,20 +1028,6 @@ int main(int argc, char *argv[]) {
                     continue;
                 }
 
-                // Check to see if we lie in any exclusion zones
-                bool violates_exclusion = false;
-                for (auto ez : exclusion_zones) {
-                    if (distance_meters(lat, lon, std::get<0>(ez), std::get<1>(ez)) <= std::get<2>(ez)) {
-                        violates_exclusion = true;
-                        break;
-                    }
-                }
-
-                if (violates_exclusion) {
-                    n_discarded_logs_zones++;
-                    continue;
-                }
-
                 nlohmann::json json;
                 std::stringstream ss(sqlite3_column_as<std::string>(*dev, 0));
 
@@ -884,8 +1035,8 @@ int main(int argc, char *argv[]) {
                     ss >> json;
 
                     auto timestamp = json["kismet.device.base.first_time"].get<uint64_t>();
-                    auto type = json["kismet.device.base.type"].get<std::string>();
-                    auto name = MungeForCSV(json["kismet.device.base.commonname"]);
+                    const auto simple_type = device_string(json, "kismet.device.base.simple_type");
+                    auto name = wiglecsv_munge(json["kismet.device.base.commonname"]);
 
                     if (name == sourcemac)
                         name = "";
@@ -902,7 +1053,10 @@ int main(int argc, char *argv[]) {
                     strftime(tmstr, 255, "%Y-%m-%d %H:%M:%S", &tm);
                     ts << tmstr;
 
-                    if (type == "BTLE") {
+                    // Every device of the BTLE phy is LE; Bluetooth phy devices are LE when
+                    // their simple type is BTLE, or when they hold an LE tracker or Apple
+                    // Continuity record
+                    if (phy == "BTLE" || simple_type == "BTLE" || bt_le_record(json)) {
                         crypt = "Misc [LE]";
                         mod_type = "BLE";
                     } else {
@@ -923,9 +1077,9 @@ int main(int argc, char *argv[]) {
             if (cached == nullptr)
                 continue;
 
-            // Rate throttle
+            // Rate throttle: one record per device per rate_limit seconds
             if (rate_limit != 0 && cached->last_time_sec != 0) {
-                if (cached->last_time_sec + rate_limit < ts) {
+                if (ts < cached->last_time_sec + rate_limit) {
                     n_discarded_logs_rate++;
                     continue;
                 }
@@ -952,6 +1106,242 @@ int main(int argc, char *argv[]) {
                     cached->type);
 
             n_saved++;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Cell tower export — per-observation from the data table
+    //
+    // Two passes:
+    //   1. Build a PCI+EARFCN → cell identity lookup from full-identity
+    //      observations (serving cells that include PCI).
+    //   2. Export all observations: full-identity directly, PCI-only via
+    //      the lookup table when a match exists.
+    // -----------------------------------------------------------------------
+
+    if (n_cell_devices_db > 0) {
+        // Count cell data observations
+        long int n_cell_data = 0;
+        try {
+            auto ncell_data_q = _SELECT(db, "data", {"count(*)"},
+                    _WHERE("phyname", EQ, "Cellular",
+                        AND, "lat", NEQ, 0,
+                        AND, "lon", NEQ, 0));
+            auto ncell_data_ret = ncell_data_q.begin();
+            if (ncell_data_ret != ncell_data_q.end())
+                n_cell_data = sqlite3_column_as<unsigned long>(*ncell_data_ret, 0);
+        } catch (const std::exception& e) {
+            // ignore
+        }
+
+        if (verbose)
+            fmt::print(stderr, "* Processing {} cell observations...\n", n_cell_data);
+
+        // Resolved identity for PCI-only neighbors
+        struct cell_identity {
+            cell_decisions::plmn_t plmn;
+            uint64_t tac, cell_id;
+            std::string rat;
+            std::string cell_key;
+            std::string cell_operator;
+        };
+
+        // Pass 1: build PCI+EARFCN → identity map from full-identity observations
+        std::map<std::string, cell_identity> pci_identity_map;
+
+        // A string field, or "" -- a wrong type is absent, as in the live PHY,
+        // rather than a throw that drops the whole row
+        auto str_field = [](const nlohmann::json& j, const char *key) {
+            auto it = j.is_object() ? j.find(key) : j.end();
+            return (it != j.end() && it->is_string()) ?
+                it->get<std::string>() : std::string();
+        };
+
+        auto cell_data_fields = std::list<std::string>{
+            "ts_sec", "devmac", "phyname", "lat", "lon", "alt", "signal", "json"};
+
+        auto cell_pass1 = _SELECT(db, "data", cell_data_fields,
+                _WHERE("phyname", EQ, "Cellular",
+                    AND, "lat", NEQ, 0,
+                    AND, "lon", NEQ, 0));
+
+        for (auto row : cell_pass1) {
+            auto json_str = sqlite3_column_as<std::string>(row, 7);
+            if (json_str.empty())
+                continue;
+
+            try {
+                auto j = nlohmann::json::parse(json_str);
+                auto plmn = cell_decisions::plmn_from_json(j);
+                // The live PHY's validation (cell_decisions::cell_fields), so
+                // both writers drop the same malformed numbers
+                const auto f = cell_decisions::cell_fields(j);
+                const auto cell_id = f.cell_id.value_or(0);
+
+                const auto rat = str_field(j, "rat");
+
+                if (plmn.present && cell_id > 0 && f.pci && f.earfcn && !rat.empty()) {
+                    // Keyed by cell_decisions::promotion_map_key -- the SAME
+                    // "{rat}_{pci}_{carrier_token}" the live PHY registers a
+                    // promotion under.  A local "{pci}_{earfcn}" key (raw
+                    // ARFCN, no rat) would miss the cross-vendor band merges
+                    // the PHY makes, and an LTE PCI/EARFCN could false-merge an
+                    // NR PCI/NR-ARFCN over the overlapping ranges.
+                    auto key = cell_decisions::promotion_map_key(rat,
+                            *f.pci, (uint32_t) *f.earfcn);
+                    if (pci_identity_map.find(key) == pci_identity_map.end()) {
+                        const uint64_t tac = f.tac.value_or(0);
+
+                        // Built by cell_decisions::derive_key, the SAME
+                        // function the live PHY keys on, so the live and
+                        // offline writers cannot disagree on a cell's key (MNC
+                        // padding included).
+                        auto cell_key = cell_decisions::derive_key(rat, plmn,
+                                (int64_t) tac, (int64_t) cell_id, -1, false, 0).key;
+                        auto oper = str_field(j, "operator_name");
+
+                        pci_identity_map[key] = {plmn, tac, (uint64_t) cell_id, rat,
+                            cell_key, oper};
+                    }
+                }
+            } catch (const std::exception& e) {
+                // Skip unparseable JSON
+            }
+        }
+
+        if (verbose)
+            fmt::print(stderr, "* Built PCI+EARFCN identity map: {} unique entries\n",
+                    pci_identity_map.size());
+
+        // Pass 2: export observations
+        unsigned long n_cell_saved = 0;
+        unsigned long n_cell_resolved = 0;
+        unsigned long n_cell_skipped_identity = 0;
+        unsigned long n_cell_skipped_fields = 0;
+        unsigned long n_cell_skipped_zones = 0;
+
+        auto cell_pass2 = _SELECT(db, "data", cell_data_fields,
+                _WHERE("phyname", EQ, "Cellular",
+                    AND, "lat", NEQ, 0,
+                    AND, "lon", NEQ, 0));
+
+        for (auto row : cell_pass2) {
+            auto ts = sqlite3_column_as<std::uint64_t>(row, 0);
+            double lat = sqlite3_column_as<double>(row, 3);
+            double lon = sqlite3_column_as<double>(row, 4);
+            double alt = sqlite3_column_as<double>(row, 5);
+            int signal = sqlite3_column_as<int>(row, 6);
+            auto json_str = sqlite3_column_as<std::string>(row, 7);
+
+            if (json_str.empty())
+                continue;
+
+            if (in_exclusion_zone(exclusion_zones, lat, lon)) {
+                n_cell_skipped_zones++;
+                continue;
+            }
+
+            try {
+                auto j = nlohmann::json::parse(json_str);
+
+                auto plmn = cell_decisions::plmn_from_json(j);
+                const auto f = cell_decisions::cell_fields(j);
+                uint64_t cell_id = f.cell_id.value_or(0);
+                uint64_t tac = f.tac.value_or(0);
+                const uint32_t earfcn = (uint32_t) f.earfcn.value_or(0);
+                auto rat = str_field(j, "rat");
+                const int64_t rsrp = f.rsrp.value_or(0);
+                auto oper = str_field(j, "operator_name");
+
+                std::string cell_key;
+                bool resolved = false;
+
+                if (plmn.present && cell_id > 0 && !rat.empty()) {
+                    // Full-identity observation
+                    cell_key = cell_decisions::derive_key(rat, plmn,
+                            (int64_t) tac, (int64_t) cell_id, -1, false, 0).key;
+                } else if (f.pci && f.earfcn) {
+                    // PCI-only — try to resolve via identity map, on the SAME
+                    // "{rat}_{pci}_{carrier_token}" key pass 1 registered under.
+                    // rat is present on every real PCI-only observation
+                    // (AT neighbourcell and DIAG 0xB193/0xB97F all carry it).
+                    auto lookup_key = cell_decisions::promotion_map_key(rat,
+                            *f.pci, earfcn);
+                    auto it = pci_identity_map.find(lookup_key);
+                    if (it != pci_identity_map.end()) {
+                        plmn = it->second.plmn;
+                        tac = it->second.tac;
+                        cell_id = it->second.cell_id;
+                        cell_key = it->second.cell_key;
+                        if (rat.empty())
+                            rat = it->second.rat;
+                        if (oper.empty())
+                            oper = it->second.cell_operator;
+                        resolved = true;
+                    } else {
+                        n_cell_skipped_identity++;
+                        continue;
+                    }
+                } else {
+                    n_cell_skipped_fields++;
+                    continue;
+                }
+
+                // Validate required fields; only WiGLE's cell types
+                if (!plmn.present || cell_id == 0 || cell_key.empty() ||
+                        !cell_decisions::wigle_cell_type(rat)) {
+                    n_cell_skipped_fields++;
+                    continue;
+                }
+
+                // Use RSRP from JSON if signal column is 0
+                if (signal == 0 && rsrp != 0)
+                    signal = (int) rsrp;
+
+                // Timestamp
+                std::time_t timet(ts);
+                std::tm tm;
+                gmtime_r(&timet, &tm);
+                char tmstr[256];
+                strftime(tmstr, 255, "%Y-%m-%d %H:%M:%S", &tm);
+
+                // AuthMode: RAT;MCCMNC -- no brackets, matching the live writer
+                // (kis_wiglecsvlogfile.cc) and the WiGLE app's "<TYPE>;<MCCMNC>"
+                // form.  A bracketed spelling would match neither.
+                std::string authmode = fmt::format("{};{}",
+                        rat, plmn.joined());
+
+                // WiGLE v1.6 CSV row
+                fmt::print(ofile, "{},{},{},{},{},{},{},{:3.6f},{:3.6f},{:f},{},{},{},{}\n",
+                        cell_key,
+                        wiglecsv_munge(oper, true),
+                        authmode,
+                        tmstr,
+                        "",  // channel: blank for cells, the ARFCN is the frequency
+                        earfcn,
+                        signal,
+                        lat, lon, alt,
+                        0,  // accuracy
+                        "", // rcoi
+                        "", // mfgr id
+                        rat);
+
+                n_cell_saved++;
+                if (resolved)
+                    n_cell_resolved++;
+                n_saved++;
+
+            } catch (const std::exception& e) {
+                // Skip unparseable records
+            }
+        }
+
+        if (verbose) {
+            fmt::print(stderr, "* Cell: {} exported ({} from PCI resolution), "
+                    "{} skipped (unresolvable PCI-only), {} skipped (missing fields), "
+                    "{} excluded by zone\n",
+                    n_cell_saved, n_cell_resolved, n_cell_skipped_identity,
+                    n_cell_skipped_fields, n_cell_skipped_zones);
         }
     }
 

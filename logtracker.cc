@@ -21,11 +21,31 @@
 #include <getopt.h>
 
 #include "logtracker.h"
+#include "log_disk_monitor.h"
 #include "globalregistry.h"
 #include "messagebus.h"
 #include "configfile.h"
 #include "alertracker.h"
+#include "packetchain.h"
 #include "base64.h"
+#include "eventbus.h"
+
+// A log title from the API becomes part of the log file name, so only
+// accept plain filename characters, never a leading '.', and a bounded length
+static bool valid_api_log_title(const std::string& title) {
+    constexpr size_t max_title_len = 64;
+
+    if (title.empty() || title.length() > max_title_len || title[0] == '.')
+        return false;
+
+    for (auto c : title) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return false;
+    }
+
+    return true;
+}
 
 log_tracker::log_tracker() :
     tracker_component(),
@@ -120,7 +140,7 @@ void log_tracker::trigger_deferred_startup() {
         }
     }
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("log_config_present", false)) {
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.config_present", false)) {
         std::shared_ptr<alert_tracker> alertracker =
             Globalreg::fetch_mandatory_global_as<alert_tracker>("ALERTTRACKER");
         alertracker->raise_one_shot("CONFIGERROR", 
@@ -132,30 +152,30 @@ void log_tracker::trigger_deferred_startup() {
     }
 
     if (arg_enable < 0)
-        set_int_logging_enabled(Globalreg::globalreg->kismet_config->fetch_opt_bool("enable_logging", true));
+        set_int_logging_enabled(Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.enabled", true));
     else
         set_int_logging_enabled(false);
 
     if (argtitle.length() == 0)
-        set_int_log_title(Globalreg::globalreg->kismet_config->fetch_opt_dfl("log_title", "Kismet"));
+        set_int_log_title(Globalreg::globalreg->kismet_config->fetch_opt_dfl("logging.title", "Kismet"));
     else
         set_int_log_title(argtitle);
 
     if (argprefix.length() == 0) 
-        set_int_log_prefix(Globalreg::globalreg->kismet_config->fetch_opt_dfl("log_prefix", "./"));
+        set_int_log_prefix(Globalreg::globalreg->kismet_config->fetch_opt_dfl("logging.prefix", "./"));
     else
         set_int_log_prefix(argprefix);
 
     Globalreg::globalreg->log_prefix = get_log_prefix();
 
-    set_int_log_template(Globalreg::globalreg->kismet_config->fetch_opt_dfl("log_template", 
+    set_int_log_template(Globalreg::globalreg->kismet_config->fetch_opt_dfl("logging.template",
                 "%p/%n-%D-%t-%i.%l"));
 
 
     std::vector<std::string> types;
    
     if (argtypes.length() == 0) {
-        auto tv = Globalreg::globalreg->kismet_config->fetch_opt_vec("log_types");
+        auto tv = Globalreg::globalreg->kismet_config->fetch_opt_vec("logging.types");
 
         for (const auto& t : tv) {
             auto subtypes = str_tokenize(t, ",");
@@ -188,8 +208,33 @@ void log_tracker::trigger_deferred_startup() {
 
                     auto u = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
-                    if (u.error)
-                        throw std::runtime_error("invalid uuid");
+                    kis_lock_guard<kis_mutex> lk(tracker_mutex, static_cast<std::string>(con->uri()));
+
+                    std::shared_ptr<kis_logfile> logfile;
+                    for (auto lfi : *logfile_vec) {
+                        auto lf = std::static_pointer_cast<kis_logfile>(lfi);
+
+                        if (lf->get_log_uuid() == u) {
+                            logfile = lf;
+                            break;
+                        }
+                    }
+
+                    if (logfile == nullptr)
+                        throw kis_net_web_not_found_error("no such log");
+
+                    _MSG_INFO("Closing log file {} ({})", logfile->get_log_uuid(), logfile->get_log_path());
+                    logfile->close_log();
+
+                    stream << "OK\n";
+                }), kis_net_route_effect::changes_state);
+
+    httpd->register_route("/logging/by-uuid/:uuid/rotate", {"POST"}, httpd->LOGON_ROLE, {"cmd"},
+            std::make_shared<kis_net_web_function_endpoint>(
+                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                    std::ostream stream(&con->response_stream());
+
+                    auto u = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
                     kis_lock_guard<kis_mutex> lk(tracker_mutex, static_cast<std::string>(con->uri()));
 
@@ -204,10 +249,15 @@ void log_tracker::trigger_deferred_startup() {
                     }
 
                     if (logfile == nullptr)
-                        throw std::runtime_error("no such log");
+                        throw kis_net_web_not_found_error("no such log");
 
-                    _MSG_INFO("Closing log file {} ({})", logfile->get_log_uuid(), logfile->get_log_path());
-                    logfile->close_log();
+                    // The new file starts on the log's own rotation path, shortly after
+                    std::string err;
+                    if (!logfile->request_rotate(err))
+                        throw std::runtime_error(err);
+
+                    _MSG_INFO("Starting a new file for log {} ({})", logfile->get_log_uuid(),
+                            logfile->get_log_path());
 
                     stream << "OK\n";
                 }));
@@ -228,15 +278,35 @@ void log_tracker::trigger_deferred_startup() {
                     }
 
                     if (builder == nullptr)
-                        throw std::runtime_error("invalid logclass");
+                        throw kis_net_web_not_found_error("no such log class");
 
-                    shared_logfile logf = open_log(builder);
+                    // An optional title names only this log; the session title is unchanged
+                    auto title = get_log_title();
+                    auto title_j = con->json().find("title");
+
+                    if (title_j != con->json().end() && !title_j->is_null()) {
+                        if (!title_j->is_string())
+                            throw std::runtime_error("invalid title");
+
+                        title = title_j->get<std::string>();
+
+                        if (!valid_api_log_title(title))
+                            throw std::runtime_error("invalid title, expected 1-64 characters of "
+                                    "A-Z a-z 0-9 . _ - not starting with '.'");
+                    }
+
+                    shared_logfile logf = open_log(builder, title);
 
                     if (logf == nullptr)
                         throw std::runtime_error("unable to open log");
 
                     return logf;
-                }, tracker_mutex));
+                }, tracker_mutex), kis_net_route_effect::changes_state);
+
+    // Reports enabled=false unless logging is on and logging.disk_alert is set
+    disk_monitor = std::make_shared<log_disk_monitor>();
+    httpd->register_route("/logging/disk", {"GET"}, httpd->RO_ROLE, {},
+            std::make_shared<kis_net_web_tracked_endpoint>(disk_monitor, disk_monitor->get_mutex()));
 
     if (!get_logging_enabled()) {
         std::shared_ptr<alert_tracker> alertracker =
@@ -256,10 +326,56 @@ void log_tracker::trigger_deferred_startup() {
         open_log(logtype);
     }
 
+    std::weak_ptr<log_tracker> weak = shared_from_this();
+    disk_monitor->start([weak]() {
+            auto self = weak.lock();
+            if (self == nullptr)
+                return log_disk_footprint{};
+            return self->open_logs_footprint();
+        });
+
     return;
 }
 
+log_disk_footprint log_tracker::open_logs_footprint() {
+    std::vector<shared_logfile> logs;
+
+    {
+        kis_lock_guard<kis_mutex> lk(tracker_mutex, "log_tracker open_logs_footprint");
+
+        for (const auto& l : *logfile_vec)
+            logs.push_back(std::static_pointer_cast<kis_logfile>(l));
+    }
+
+    log_disk_footprint fp;
+
+    for (const auto& lf : logs) {
+        if (!lf->get_log_open())
+            continue;
+
+        auto lfp = lf->get_disk_footprint();
+        fp.growth_paths.insert(fp.growth_paths.end(), lfp.growth_paths.begin(), lfp.growth_paths.end());
+        fp.dirs.insert(fp.dirs.end(), lfp.dirs.begin(), lfp.dirs.end());
+    }
+
+    if (get_logging_enabled())
+        fp.dirs.push_back(get_log_prefix());
+
+    return fp;
+}
+
 void log_tracker::trigger_deferred_shutdown() {
+    // Stop checking free space before the logs close
+    if (disk_monitor != nullptr)
+        disk_monitor->stop();
+
+    // The sources are closed by now (the datasource tracker's deferred shutdown
+    // runs first and waits out graceful closes); with a graceful-close source,
+    // finish what they delivered before the logs close
+    auto packetchain = Globalreg::fetch_global_as<packet_chain>();
+    if (packetchain != nullptr)
+        packetchain->drain_and_stop();
+
     for (auto l : *logfile_vec) {
         shared_logfile lf = std::static_pointer_cast<kis_logfile>(l);
 
@@ -340,8 +456,16 @@ shared_logfile log_tracker::open_log(shared_log_builder in_builder, std::string 
                 in_title, lf->get_builder()->get_log_class(), 1, 0);
 
     if (logpath.length() == 0) {
-        _MSG_ERROR("Failed to resolve a log path for {}", 
-                   lf->get_builder()->get_log_class());
+        const auto tmpl = get_log_template();
+        if (tmpl.find("%i") == std::string::npos && tmpl.find("%I") == std::string::npos)
+            _MSG_ERROR("Failed to resolve a log path for {}: a file is already at the name "
+                    "logging.template '{}' makes (or its .gz or .bz2 copy, or a -journal, -wal or "
+                    "-shm a log of that name left); Kismet won't overwrite it.  Move it aside, "
+                    "or add %i to logging.template to number the files.",
+                    lf->get_builder()->get_log_class(), tmpl);
+        else
+            _MSG_ERROR("Failed to resolve a log path for {}",
+                    lf->get_builder()->get_log_class());
         return nullptr;
     }
 
@@ -378,3 +502,25 @@ void log_tracker::usage(const char *argv0) {
 		   " -n, --no-logging             Disable logging entirely\n");
 }
 
+void kis_logfile::publish_log_finished(const uuid& in_log_uuid, const std::string& in_path,
+        const std::string& in_reason, bool in_wal_left) {
+    auto eventbus = Globalreg::fetch_global_as<event_bus>();
+    if (eventbus == nullptr)
+        return;
+
+    auto evt = eventbus->get_eventbus_event(event_log_finished());
+    auto content = evt->get_event_content();
+
+    content->insert("kismet.logfile.uuid",
+            std::make_shared<tracker_element_string>(in_log_uuid.as_string()));
+    content->insert("kismet.logfile.class",
+            std::make_shared<tracker_element_string>(builder != nullptr ?
+                builder->get_log_class() : ""));
+    content->insert("kismet.logfile.path", std::make_shared<tracker_element_string>(in_path));
+    content->insert("kismet.logfile.finished_reason",
+            std::make_shared<tracker_element_string>(in_reason));
+    content->insert("kismet.logfile.wal_left",
+            std::make_shared<tracker_element_uint8>(0, in_wal_left ? 1 : 0));
+
+    eventbus->publish(evt);
+}

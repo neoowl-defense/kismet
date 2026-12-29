@@ -40,6 +40,7 @@
 #include <getopt.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <fcntl.h>
 
 /* According to POSIX.1-2001, POSIX.1-2008 */
@@ -59,6 +60,7 @@
 #endif
 
 #include "simple_ringbuf_c.h"
+#include "capture_env.h"
 
 #include "kis_external_packet.h"
 
@@ -87,6 +89,32 @@ struct cf_ws_msg {
 #define CAP_FRAMEWORK_RINGBUF_IN_SZ     (1024 * 64)
 #define CAP_FRAMEWORK_RINGBUF_OUT_SZ    (1024 * 1024 * 4)
 #define CAP_FRAMEWORK_WS_BUF_SZ         (1024 * 4)
+
+/* Largest server message a websocket remote reassembles; the same frame size
+ * the TCP path accepts from the server */
+#define CAP_FRAMEWORK_WS_RX_MAX         CAP_FRAMEWORK_RINGBUF_IN_SZ
+
+/* One websocket message, collected from the pieces libwebsockets delivers: the
+ * server sends long messages as continuation frames, and lws hands large frames
+ * over in chunks.  The cap is fixed by cf_ws_rx_init; buf is allocated at cap
+ * on the first split message and never grows. */
+typedef struct {
+    uint8_t *buf;
+    size_t cap;
+    size_t len;
+    /* Dropping the rest of a message that went over cap, up to its final piece */
+    int discard;
+} cf_ws_rx_t;
+
+/* Outbound space data frames can't use, so pongs, responses and messages still
+ * queue while a busy source keeps the rest full.  Helper notices (messages, hop
+ * and sync reports) leave the reply share free; replies (pong, error, probe/open/
+ * list/config reports) are bounded by the server's requests and may use it all.
+ * Bytes of the TCP/IPC ring, messages of the websocket ring. */
+#define CAP_FRAMEWORK_RINGBUF_OUT_CTL_RESERVE   (1024 * 256)
+#define CAP_FRAMEWORK_RINGBUF_OUT_REPLY_RESERVE (1024 * 64)
+#define CAP_FRAMEWORK_WS_CTL_RESERVE            64
+#define CAP_FRAMEWORK_WS_REPLY_RESERVE          16
 
 /* List devices callback
  * Called to list devices available
@@ -201,6 +229,14 @@ typedef int (*cf_callback_chancontrol)(kis_capture_handler_t *, uint32_t seqno,
  */
 typedef void (*cf_callback_chanfree)(void *);
 
+/* Channel band
+ * Optional.  Called with a private channel struct; returns an id for the band the
+ * channel is in (any value the source likes, such as the band's base frequency in
+ * MHz), or 0 if unknown.  Changes between two known, different bands are timed as
+ * band switches in the hop timing report.
+ */
+typedef unsigned int (*cf_callback_chanband)(kis_capture_handler_t *, void *privchan);
+
 /* Unknown frame callback
  * Called when an unknown frame is received on the protocol
  *
@@ -262,8 +298,9 @@ struct kis_capture_handler {
     /* Does this driver support remote capture?  Most should, and it defaults to true. */
     int remote_capable;
 
-    /* Last time we got a ping */
-    time_t last_ping;
+    /* Last PING from the server, CLOCK_MONOTONIC ms; loop/service thread only (connect
+     * sets it before the loop starts) */
+    uint64_t last_ping_ms;
 
     /* Sequence number counter */
     uint32_t seqno;
@@ -272,10 +309,10 @@ struct kis_capture_handler {
     int in_fd;
     int out_fd;
 
-	/* Child process in monitor mode */
+	/* Child process in monitor mode, under handler_lock; 0 once reaped */
 	pid_t monitor_pid;
 
-	/* Child process in ipc mode */
+	/* Unused, always 0: IPC children are tracked on ipc_list */
 	pid_t child_pid;
 
     /* Use legacy tcp mode */
@@ -303,11 +340,20 @@ struct kis_capture_handler {
 
     struct lws_ring *lwsring;
     uint32_t lwstail;
+    /* A wake or a chain of writeable callbacks is pending, under out_ringbuf_lock */
+    int lwswake;
 
     struct lws_client_connect_info lwsci;
     struct lws *lwsclientwsi;
 
     int lwsestablished;
+
+    /* Service thread only: when the loop next checks its deadlines (CLOCK_MONOTONIC
+     * ms), whether the ping timeout ended the loop, and whether the connection
+     * attempt failed (both fatal, however the loop ends) */
+    uint64_t lwstick_due_ms;
+    int lwspingtimeout;
+    int lwsconnfail;
 
     char *lwsuri;
 
@@ -320,12 +366,14 @@ struct kis_capture_handler {
 
     /* Numeric address of the remote host which answered */
     char lwsaddress[64];
+
+    /* Partial server message; lws service thread only */
+    cf_ws_rx_t lwsrx;
 #endif
 
 
-    /* Announced UUID, if one is required */
-    char *announced_uuid;
-
+    /* Names the open source in the framework's own messages; under handler_lock */
+    char source_label[65];
 
     /* Specified commandline source, used for remote cap */
     char *cli_sourcedef;
@@ -336,11 +384,34 @@ struct kis_capture_handler {
     /* Kick into daemon mode for remote connections */
     int daemonize;
 
+    /* --list: cf_handler_loop lists and exits, so the helper has already jailed
+     * itself and dropped its privileges as it would for a server launch */
+    int list_devices;
+
     /* TCP client connection */
     int tcp_fd;
 
-    /* Die when we hit the end of our write buffer */
+    /* Die when we hit the end of our write buffer.  Changed under handler_lock and
+     * out_ringbuf_lock (cf_handler_spindown_locked), so it holds still under either */
     atomic_int spindown;
+
+    /* Graceful close.  close_grace_ms > 0 means the source opted in with
+     * cf_handler_set_close_grace() and advertises it in its OPENREPORT.  When the
+     * server's CLOSEREQ arrives, close_requested is set; the capture thread is
+     * expected to leave its loop, run its teardown, and cf_handler_spindown().
+     * If it has not by close_deadline_ms (CLOCK_MONOTONIC), the loop spins down
+     * by itself so a stuck capture thread cannot hold the source open. */
+    unsigned int close_grace_ms;
+    int close_requested;
+    uint64_t close_deadline_ms;
+
+    /* Set when the loop spins down at close_deadline_ms: from then on every send is
+     * refused (-1) so a capture thread that keeps producing can't hold the close open;
+     * nothing more is needed to finish it.  Counted, and when one was last logged.
+     * Under out_ringbuf_lock; cleared with spindown for a new connection. */
+    int out_refuse;
+    uint64_t out_refused;
+    uint64_t out_refuse_log_ns;
 
     /* TCP/IPC buffers */
     kis_simple_ringbuf_t *in_ringbuf;
@@ -356,9 +427,31 @@ struct kis_capture_handler {
     /* Lock for output buffer or output ws ring */
     pthread_mutex_t out_ringbuf_lock;
 
-    /* conditional waiter for ringbuf flushing data */
+    /* conditional waiter for ringbuf flushing data; broadcast with the mutex held */
     pthread_cond_t out_ringbuf_flush_cond;
     pthread_mutex_t out_ringbuf_flush_cond_mutex;
+
+    /* Self-pipe that wakes cf_handler_loop() out of select() when data is
+     * committed to out_ringbuf; -1 if it couldn't be made, non-blocking.  In
+     * websocket mode it only wakes the ipc thread to stop.  Made before the remote
+     * monitor forks, so retry captures share it: a byte one of them left, or took
+     * from another, costs one spurious pass or one 500 ms select timeout, never a
+     * hang, since every read is non-blocking. */
+    int out_ringbuf_wake[2];
+
+    /* Set while the loop may block in select(); a commit only writes the pipe
+     * when it clears this */
+    int out_ringbuf_wake_armed;
+
+    /* Control frames refused for lack of room, how many of those the server was
+     * told about, and when one was last logged; under out_ringbuf_lock.  While
+     * out_ctl_reporting is set, a refusal of out_ctl_report_thread's report isn't
+     * counted. */
+    uint64_t out_ctl_dropped;
+    uint64_t out_ctl_dropped_reported;
+    uint64_t out_ctl_drop_log_ns;
+    int out_ctl_reporting;
+    pthread_t out_ctl_report_thread;
 
     /* Are we shutting down? */
     atomic_int shutdown;
@@ -382,13 +475,47 @@ struct kis_capture_handler {
     /* Arbitrary data blob for capture specific content */
     void *userdata;
 
-    /* Capture thread */
+    /* Capture thread.  capture_running: still in the capture callback, so it may
+     * be cancelled */
     int capture_running;
     pthread_t capturethread;
 
     /* Signal reaping thread */
     pthread_t signalthread;
 	int signal_running;
+
+    /* Framework threads that haven't left yet (hop threads are counted, an old
+     * generation can still be finishing).  Atomic; each thread drops its count
+     * as its last touch of the handler, under thread_exit_lock with a signal on
+     * thread_exit_cond, except from a cancel's cleanup handler (waiters poll).
+     * *_exit_timed_out: a wait already gave up on that thread, later waits don't
+     * wait for it again.  exit_deadline_ns: one budget for every exit wait, from
+     * the first close or shutdown, 0 when unset (thread_exit_clock).  All under
+     * thread_exit_lock, a leaf: take nothing while holding it. */
+    pthread_mutex_t thread_exit_lock;
+    pthread_cond_t thread_exit_cond;
+    clockid_t thread_exit_clock;
+    unsigned int capture_live;
+    unsigned int signal_live;
+    unsigned int hop_live;
+    int capture_exit_timed_out;
+    int signal_exit_timed_out;
+    int hop_exit_timed_out;
+    uint64_t exit_deadline_ns;
+
+    /* cf_handler_shutdown has run; under handler_lock */
+    int shutdown_done;
+
+    /* A shutdown is still running in shutdown_thread, a later caller waits for it
+     * on thread_exit_cond; under thread_exit_lock */
+    int shutdown_busy;
+    pthread_t shutdown_thread;
+
+    /* Services child programs while the websocket loop runs, which can't; stop is
+     * set under the handler lock */
+    pthread_t ipcthread;
+    int ipcthread_running;
+    int ipcthread_stop;
 
     /* Non-hopping channel */
     char *channel;
@@ -420,6 +547,40 @@ struct kis_capture_handler {
 
     int channel_hop_offset;
 
+    /* Bumped by every new hop configuration; a hop thread which finds it changed
+     * exits without touching the shared state */
+    unsigned int hop_generation;
+
+    cf_callback_chanband chanband_cb;
+
+    /* Hop on the shared slot grid (the server sent a sync epoch) */
+    int hop_sync;
+    uint64_t hop_sync_epoch_ns;
+
+    /* Send hop timing reports this often; 0 if the server doesn't take them */
+    unsigned int hop_report_ms;
+
+    /* Send sensor reports at most this often, and when the last one went (monotonic
+     * ms); 0 if the server doesn't take them.  Set under handler_lock before the open
+     * callback runs, read with atomics by cf_send_envreport. */
+    unsigned int env_report_ms;
+    uint64_t env_last_report_ms;
+
+    /* Clock estimate and switch timing, under handler_lock */
+    struct cf_hop_clock *hop_clock;
+    struct cf_hop_timing *hop_timing;
+
+    /* Recent switch windows, for tagging packets.  Written under handler_lock,
+     * read lock-free on the packet path: a capture thread can be cancelled at
+     * any point, so it must never hold a lock the hop thread needs. */
+    struct cf_switch_window *switch_windows;
+    _Atomic unsigned int switch_window_pos;
+
+    /* Realtime ns: start of the switch in progress (0 when none), and end of
+     * the last one */
+    _Atomic uint64_t switch_busy_start_ns;
+    _Atomic uint64_t switch_last_end_ns;
+
     /* Fixed GPS location from command line */
     double gps_fixed_lat, gps_fixed_lon, gps_fixed_alt;
 
@@ -441,13 +602,20 @@ struct cf_params_interface {
     char **channels;
     size_t channels_len;
     char *hardware;
+    /* Optional hardware attachment, see cf_hwid_ok; sent in the open report */
+    char *hw_id;
 };
 
 struct cf_params_list_interface {
     char *interface;
     char *flags;
     char *hardware;
+    /* Optional hardware attachment, see cf_hwid_ok */
+    char *hw_id;
 };
+
+/* Longest hardware attachment id a helper may send */
+#define CF_HWID_MAX_LEN     64
 
 struct cf_params_spectrum {
     uint64_t start_mhz;
@@ -537,6 +705,13 @@ int cf_find_flag(char **ret_value, const char *flag, char *definition);
  */
 int cf_count_flag(const char *flag, char *definition);
 
+/* Write device or helper text to a terminal (--list output): printable ASCII and
+ * printable UTF-8 pass, a backslash is doubled, and every other byte (controls,
+ * C1 and bidi controls, malformed UTF-8) is written as \xNN.  Text past max_len
+ * bytes is replaced with "...".  NULL writes nothing.
+ */
+void cf_fputs_printable(FILE *f, const char *str, size_t max_len);
+
 
 /* Parse a comma separated list of strings, such as channels, into an array of char*.
  *
@@ -575,6 +750,11 @@ size_t cf_append_unique_chans(char **in_list1, size_t in_list1_sz,
 
 /* Initialize a caphandler
  *
+ * Call before starting any thread: it blocks SIGALRM, SIGQUIT, SIGCHLD and
+ * SIGPIPE for the framework's signal thread and gives SIGCHLD a handler.  A
+ * helper must not set SIGCHLD to SIG_IGN after this; until the capture thread
+ * launch replaces it, children exiting are discarded unseen by the reaper.
+ *
  * Returns:
  * Pointer to handler or NULL on failure to allocate
  */
@@ -587,6 +767,27 @@ kis_capture_handler_t *cf_handler_init(const char *in_type);
 void cf_handler_free(kis_capture_handler_t *caph);
 
 
+/* Optional per-binary suffix on the reported version string, or NULL (default).
+ *
+ * version.c is generated once at the top level and linked into the server, every
+ * capture binary and the log tools alike, so it cannot describe anything that
+ * varies BETWEEN those binaries.  The celldiag helper's decoder is exactly such
+ * a thing: it is a property of capture_cell_diag's own build, and changing it
+ * does not (and must not) regenerate the shared version.c.
+ *
+ * A capture binary that has such a distinction sets this before parsing argv;
+ * cf_version_string() then appends it.  The server stores whatever the helper
+ * reports as that source's kismet.datasource.probed.datasource_version, so the
+ * distinction lands PER SOURCE in /datasource/all_sources.json -- which is where
+ * "which decoder produced these packets?" is actually asked.
+ */
+extern const char *cf_version_extra;
+
+/* Render this binary's full version into buf: the numeric triple, the git revision and
+ * cf_version_extra when set.  Always NUL-terminated. */
+void cf_version_string(char *buf, size_t len);
+
+
 /* Initialize an interface param
  *
  * Returns:
@@ -596,6 +797,14 @@ cf_params_interface_t *cf_params_interface_new();
 
 /* Destroy an interface parameter and it's internal fields */
 void cf_params_interface_free(cf_params_interface_t *pi);
+
+/* Destroy a listed interface and its fields; NULL is ignored */
+void cf_params_list_interface_free(cf_params_list_interface_t *li);
+
+/* Whether a hardware attachment id may be sent: 1 to CF_HWID_MAX_LEN bytes of
+ * [A-Za-z0-9:._-].  The server checks the full grammar; this keeps a helper bug from
+ * sending text, or more than the frame estimate allows for. */
+int cf_hwid_ok(const char *hw_id);
 
 /* Initialize a spectrum param
  *
@@ -624,16 +833,40 @@ void cf_handler_shutdown(kis_capture_handler_t *caph);
  */
 void cf_handler_spindown(kis_capture_handler_t *caph);
 
-/* Pivot into a new namespace and remount root as read-only - this should be
- * used whenever possible by data sources on Linux which can be installed as suidroot;
- * this pivots into a new namespace and remounts root as readonly.
+/* Graceful close.
+ *
+ * cf_handler_set_close_grace() opts a source in: its OPENREPORT advertises
+ * grace_ms, and the server then stops it with a CLOSEREQ instead of closing the
+ * pipe.  Call it before cf_handler_loop().  grace_ms must cover the source's
+ * whole teardown; it is also the helper-side deadline after which the loop
+ * spins down on its own.  Keep it under 10 s: the server caps the grace at 10 s
+ * and stops pinging once it asks for the close, and the loop's 15 s ping
+ * timeout still runs during a close.
+ *
+ * cf_handler_close_requested() is what a capture loop polls, next to
+ * caph->shutdown: once it is true, leave the loop, run the teardown (anything
+ * sent now still reaches the server), and finish with cf_handler_spindown().
+ * Past the deadline every cf_send_* call returns -1 at once, as an error, and
+ * cf_handler_wait_ringbuffer() no longer waits, so a send loop stops. */
+void cf_handler_set_close_grace(kis_capture_handler_t *caph, unsigned int grace_ms);
+int cf_handler_close_requested(kis_capture_handler_t *caph);
+
+/* Pivot into a new mount namespace where every filesystem is read-only except
+ * /dev, /proc, /sys, /run, /tmp, /var/tmp and the lock dirs; this should be used
+ * whenever possible by data sources on Linux which can be installed as suidroot,
+ * and must be called before cf_drop_most_caps.
+ *
+ * cf_jail_filesystem_keep also keeps a NULL-terminated list of directories
+ * writable, for a source which saves state elsewhere.
  *
  * Returns
  * -1   Error pivoting into restricted namespace
- *  0   Not compiled on Linux
+ *  0   Not compiled on Linux, not running as root, or new namespaces are denied
+ *      (unshare fails with EPERM or ENOSYS, as in a container without CAP_SYS_ADMIN)
  *  1   Success
  */
 int cf_jail_filesystem(kis_capture_handler_t *caph);
+int cf_jail_filesystem_keep(kis_capture_handler_t *caph, const char **writable);
 
 /* Drop most root capabilities - this should be used whenever possible by data
  * sources which can be installed as suidroot; this removes all capabilities except
@@ -645,6 +878,43 @@ int cf_jail_filesystem(kis_capture_handler_t *caph);
  *  1   Success
  */
 int cf_drop_most_caps(kis_capture_handler_t *caph);
+
+/* As cf_drop_most_caps, keeping only the listed capabilities (CAP_* values from
+ * linux/capability.h, at most 8), for a source which needs fewer than both.  Unlike
+ * it, this runs whatever the uid, since lowering needs no privilege: it clears the
+ * ambient and inheritable sets, and cuts the permitted and effective sets to the
+ * listed capabilities the process holds (a file capability's, or root's).  It
+ * doesn't set keep-caps, so it works under a locked SECBIT_KEEP_CAPS, and doesn't
+ * change the uid; a root caller which switches uid afterwards sets keep-caps itself.
+ *
+ * Returns:
+ * -1   Error dropping capabilities, or none or too many listed
+ *  0   Capability support not compiled in (the ambient set is still cleared)
+ *  1   Success
+ *  2   Success, but none of the listed capabilities was held, so none is left
+ */
+int cf_drop_caps_keep(kis_capture_handler_t *caph, const int *keep, size_t n_keep);
+
+/* Clears the keep-caps flag cf_drop_most_caps sets, so a later uid change away from root
+ * clears every capability.  The flag is per thread and threads inherit it: a helper which
+ * will call cf_drop_to_real_ids calls this in main, after the cap drop and before any thread
+ * starts.  Returns 0, or -1 if it can't be cleared (a parent locked it); a no-op off Linux. */
+int cf_clear_keepcaps(void);
+
+/* For a setuid or setgid helper which needed root only to open its device: drops every
+ * thread to the real uid and gid for good, saved ids included, and clears the calling
+ * thread's capabilities.  Other threads lose theirs with the uid change only if keep-caps
+ * was cleared before they started (cf_clear_keepcaps).  Opened descriptors stay usable.
+ * Call it from main (the thread that runs cf_handler_loop): a remote retry child's
+ * parent-death signal, which the drop clears, is armed again only for the calling
+ * thread, and is lost when that thread exits.
+ *
+ * Returns:
+ * -1   Error; the ids may be partly changed, so the caller should fail
+ *  0   Not setuid or setgid, nothing to drop
+ *  1   Dropped, and verified that root and the effective group can't be regained
+ */
+int cf_drop_to_real_ids(void);
 
 /* Assign a channel hopping list processed by a capture binary */
 void cf_handler_assign_hop_channels(kis_capture_handler_t *caph, char **stringchans,
@@ -683,6 +953,7 @@ void cf_handler_set_chantranslate_cb(kis_capture_handler_t *capf,
 void cf_handler_set_chancontrol_cb(kis_capture_handler_t *capf,
         cf_callback_chancontrol cb);
 void cf_handler_set_chanfree_cb(kis_capture_handler_t *capf, cf_callback_chanfree cb);
+void cf_handler_set_chanband_cb(kis_capture_handler_t *capf, cf_callback_chanband cb);
 
 void cf_handler_set_spectrumconfig_cb(kis_capture_handler_t *capf,
         cf_callback_spectrumconfig cb);
@@ -706,13 +977,30 @@ int cf_handler_launch_capture_thread(kis_capture_handler_t *caph);
 int cf_handler_launch_hopping_thread(kis_capture_handler_t *caph);
 
 
-/* Perform a blocking wait, waiting for the ringbuffer to free data */
+/* Perform a blocking wait, waiting for the ringbuffer to free data; returns at
+ * once if the ring is empty or sends are refused (past a close deadline), otherwise
+ * after a flush or at most 100ms */
 void cf_handler_wait_ringbuffer(kis_capture_handler_t *caph);
 
 
 /* Handle content in a data frame; called from rb rx or ws rx
  */
 int cf_handle_rx_content(kis_capture_handler_t *caph, const uint8_t *buffer, size_t len);
+
+/* Websocket message reassembly.  cf_ws_rx_init sets the cap on a new or freed
+ * collector.  cf_ws_rx_collect takes the next piece of a message; final is set on
+ * its last piece.  Returns 1 with *msg and *msg_len set to the whole message (in
+ * itself when it came in one piece, valid only as long as that input buffer; else
+ * valid until the next call on rx), 0 while more
+ * is coming or a dropped message ends, and -1 when the message is over cap or
+ * memory runs out; the rest of that message is then dropped up to its final piece.
+ * cf_ws_rx_reset drops a partial message and keeps the buffer; cf_ws_rx_free
+ * releases it and keeps the cap. */
+void cf_ws_rx_init(cf_ws_rx_t *rx, size_t cap);
+int cf_ws_rx_collect(cf_ws_rx_t *rx, const uint8_t *in, size_t len, int final,
+        const uint8_t **msg, size_t *msg_len);
+void cf_ws_rx_reset(cf_ws_rx_t *rx);
+void cf_ws_rx_free(cf_ws_rx_t *rx);
 
 /* Handle data in the rx ringbuffer; called from the select/poll loop.
  * Calls callbacks for packet types automatically when a complete packet is
@@ -752,8 +1040,72 @@ int cf_handler_ws_remote_connect(kis_capture_handler_t *caph);
  * Capture drivers should call this after configuring callbacks and parsing options,
  * but before dropping privileges, setting up any unique state inside the main loop,
  * or running cf_handler_loop.
+ *
+ * With retries on, SIGTERM, SIGINT and SIGHUP to the monitor go to the capture child;
+ * the monitor waits for it (SIGKILL after 5 s, and gives up 5 s after that) and then
+ * exits by that signal; a second stop signal kills the child and exits at once.  On
+ * Linux the child also gets SIGTERM (SIGKILL while SIGTERM is ignored or blocked) if
+ * the monitor dies; the kernel clears that on an id change, so the framework arms it
+ * again on the loop thread after main's drop and after an open, and in
+ * cf_drop_to_real_ids, which must run on main for it to last.  A helper that changes
+ * ids anywhere else (a capture thread), or ignores SIGTERM after the loop starts,
+ * outlives a killed monitor.
+ *
+ * On Linux the monitor drops every privilege once the first capture child is running
+ * (a set-user-id helper to the user who ran it, a root one to uid 0 with no
+ * capabilities), and starts each later child by running /proc/self/exe again with the
+ * original argv and environment plus the internal --retry-child=<monitor pid> option, so
+ * that child starts exactly as a fresh launch would, main included; descriptors from 3 up
+ * are closed and signals are as the process started.  Where a fresh launch would not get
+ * back what the monitor holds (no_new_privs, securebits, ambient capabilities, a helper
+ * that already changed its capabilities or ids or started a thread, such as libusb's,
+ * whose capabilities the drop can't reach, no /proc/self/exe, a start through ld.so or
+ * valgrind, a monitor that is pid 1) and on macOS and the BSDs, the monitor keeps its
+ * privileges and forks children from itself, and says so once; a monitor with nothing
+ * to drop forks them quietly.  A monitor that can't signal a child which moved to
+ * another user exits on a stop, and the death signal stops the child.  A monitor
+ * dropped to the user counts against that user's RLIMIT_NPROC, which root ignored,
+ * when it forks; and it exits after 3 fresh children in a row fail to start (exec
+ * failed, or exit 255 from their own option checks), since it can't fork them instead.
+ *
+ * Between children the monitor waits cf_remote_retry_delay_ms: 5 s, doubling for each
+ * child in a row that ended within a minute of starting (a failed connect or open, or a
+ * source that fell over soon after), up to 60 s, and 5 s again after one that ran for a
+ * minute or more.
  */
 void cf_handler_remote_capture(kis_capture_handler_t *caph);
+
+/* The count of capture children in a row that ended within a minute of starting, after
+ * one that ran lived_ms; count is the count before it.  Saturates. */
+unsigned int cf_remote_retry_count(unsigned int count, uint64_t lived_ms);
+
+/* The retry monitor's wait before the next capture child, after count such children */
+unsigned int cf_remote_retry_delay_ms(unsigned int count);
+
+/* A service loop ends when the server has sent no PING for longer than this */
+#define CF_PING_TIMEOUT_MS          15000U
+
+/* What a service loop owes its deadlines at now_ms; exposed for tests.  last_ping_ms 0
+ * means no ping clock yet, close_deadline_ms 0 no close pending.  A ping timeout wins
+ * over a close deadline. */
+enum cf_loop_due {
+    CF_LOOP_DUE_NONE = 0,
+    CF_LOOP_DUE_PING,
+    CF_LOOP_DUE_CLOSE
+};
+
+enum cf_loop_due cf_loop_deadline_due(uint64_t now_ms, uint64_t last_ping_ms,
+        uint64_t close_deadline_ms);
+
+/* How long a loop may wait before its next deadline check: the time to the nearest
+ * pending deadline, at most max_ms and at least 1 ms */
+unsigned int cf_loop_deadline_wait_ms(uint64_t now_ms, uint64_t last_ping_ms,
+        uint64_t close_deadline_ms, unsigned int max_ms);
+
+/* The daemon fork cf_handler_remote_capture starts with, for a capture tool which
+ * has to fork its own processes after it and before the remote capture; only the
+ * first call forks */
+void cf_handler_daemonize(kis_capture_handler_t *caph);
 
 /* Handle the sockets in a select() loop; this function will block until it
  * encounters an error or gets a shutdown command.
@@ -886,7 +1238,11 @@ int cf_send_warning(kis_capture_handler_t *caph, const char *warning);
 /* Send an ERROR
  * Can be called from any thread
  *
- * Send an error message indicating this source is now closed
+ * Report an error, usually just before the source spins down.  The server logs
+ * it and, if the connection closes soon after, gives it as the reason the
+ * source closed; the ERROR alone doesn't close the source.  Older servers drop
+ * it, so helpers that must be seen there send the text as an error MESSAGE
+ * first.
  *
  * Returns:
  * -1   An error occurred writing the frame
@@ -1020,6 +1376,25 @@ int cf_send_ping(kis_capture_handler_t *caph);
  */
 int cf_send_pong(kis_capture_handler_t *caph, uint32_t in_seqno);
 
+/* Hop sync exchange and hop timing report; the framework sends these itself */
+int cf_send_timesyncreq(kis_capture_handler_t *caph, uint64_t t1);
+int cf_send_hopreport(kis_capture_handler_t *caph);
+
+/* Send the current sensor readings (cf_env_reading_t, in capture_env.h), if the server takes them.  Invalid readings are
+ * left out, and at most KIS_EXTERNAL_V3_ENV_MAX_READINGS are sent.  Reports are rate
+ * limited to the interval the server asked for, so put every reading in one call.
+ *
+ * Can be called from the capture thread, like cf_send_json; never from a libusb
+ * reader thread, a hop callback, or with handler_lock held.
+ *
+ * Returns:
+ * -1   An error occurred
+ *  0   Not sent: the server doesn't take reports, too soon after the last one, no
+ *      valid readings, or no space in the buffer
+ *  1   Sent
+ */
+int cf_send_envreport(kis_capture_handler_t *caph, const cf_env_reading_t *readings, size_t n);
+
 /* Send a NEWSOURCE command to initiate connecting to a remote server
  *
  * Returns:
@@ -1061,13 +1436,8 @@ uint32_t adler32_csum(uint8_t *in_buf, size_t in_len);
 #define CF_FIRMWARE_MAX_DIRS    5
 size_t cf_system_firmware_dirs(char dirs[CF_FIRMWARE_MAX_DIRS][CF_FIRMWARE_PATH_LEN]);
 
-/* Wait for an announcement from a Kismet server, populate the connection info */
-int cf_wait_announcement(kis_capture_handler_t *caph);
-
 /* websockets interface */
 #ifdef HAVE_LIBWEBSOCKETS
-static void ws_connect_client(kis_capture_handler_t *caph);
-
 static int ws_remotecap_broker(struct lws *wsi, enum lws_callback_reasons reason,
         void *user, void *in, size_t len);
 
@@ -1086,7 +1456,10 @@ typedef int (*cf_callback_ipc_data)(kis_capture_handler_t *, cf_ipc_t *, uint32_
 
 /* IPC termination callback
  *
- * Called if a spawned process terminates
+ * Called if a spawned process terminates, with handler_lock held (and
+ * out_ringbuf_lock, from the reaper); it may send to Kismet, but must not wait
+ * on another thread that takes either lock.  The reaper doesn't call it once shutdown
+ * starts.
  */
 typedef void (*cf_callback_ipc_term)(kis_capture_handler_t *, cf_ipc_t *, int rc);
 
@@ -1095,6 +1468,10 @@ struct cf_ipc {
     pid_t pid;
 
     int running;
+
+    /* Reaped during shutdown, left on the list for it to free; never signal it.
+     * Under the handler's out_ringbuf_lock */
+    int reaped;
 
     int in_fd;
     int out_fd;

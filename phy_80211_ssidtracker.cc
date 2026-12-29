@@ -24,8 +24,14 @@
 #include "trackedelement_workers.h"
 #include "messagebus.h"
 
+#include <algorithm>
+#include <limits>
+
+// Devices remembered per SSID group, per role
+constexpr size_t ssid_group_max_devices = 4096;
+
 dot11_tracked_ssid_group::dot11_tracked_ssid_group(const dot11_tracked_ssid_group *p, const std::string& in_ssid, unsigned int in_ssid_len,
-        unsigned int in_crypt_set) :
+        size_t in_ssid_hash, unsigned int in_crypt_set) :
     tracker_component(p) {
         mutex.set_name("dot11_tracked_ssid_group internal");
 
@@ -55,7 +61,46 @@ dot11_tracked_ssid_group::dot11_tracked_ssid_group(const dot11_tracked_ssid_grou
         auto crypt_s = kis_80211_phy::crypt_to_simple_string(in_crypt_set);
         set_crypt_string(crypt_s);
 
-        set_ssid_hash(kis_80211_phy::ssid_hash(in_ssid, in_ssid_len));
+        set_ssid_hash(in_ssid_hash);
+}
+
+dot11_tracked_ssid_group::dot11_tracked_ssid_group(const dot11_tracked_ssid_group *p,
+        const dot11_tracked_ssid_group& src, const snapshot& snap) :
+    tracker_component(p) {
+        mutex.set_name("dot11_tracked_ssid_group detached");
+
+        __ImportField(ssid_hash, p);
+        __ImportField(ssid, p);
+        __ImportField(ssid_len, p);
+        __ImportField(crypt_set, p);
+        __ImportField(crypt_string, p);
+
+        __ImportField(advertising_device_map, p);
+        __ImportField(responding_device_map, p);
+        __ImportField(probing_device_map, p);
+
+        __ImportField(advertising_device_len, p);
+        __ImportField(responding_device_len, p);
+        __ImportField(probing_device_len, p);
+
+        __ImportField(first_time, p);
+        __ImportField(last_time, p);
+
+        reserve_fields(nullptr);
+
+        // Set once when src was created, before it was published under the tracker mutex;
+        // the strings are interned, so the pointers can be shared
+        ssid->set(src.ssid->get());
+        crypt_string->set(src.crypt_string->get());
+        set_ssid_hash(src.get_ssid_hash());
+        set_ssid_len(src.get_ssid_len());
+        set_crypt_set(src.get_crypt_set());
+
+        set_first_time(snap.first_time);
+        set_last_time(snap.last_time);
+        set_advertising_device_len(snap.advertising_len);
+        set_responding_device_len(snap.responding_len);
+        set_probing_device_len(snap.probing_len);
 }
 
 void dot11_tracked_ssid_group::register_fields() {
@@ -94,7 +139,8 @@ void dot11_tracked_ssid_group::reserve_fields(std::shared_ptr<tracker_element_ma
 
 void dot11_tracked_ssid_group::add_advertising_device(std::shared_ptr<kis_tracked_device_base> device) {
     kis_lock_guard<kis_mutex> lk(mutex);
-    advertising_device_map->insert(device->get_key(), nullptr);
+    if (advertising_device_map->size() < ssid_group_max_devices)
+        advertising_device_map->insert(device->get_key(), nullptr);
 
     if (device->get_first_time() < get_first_time() || get_first_time() == 0)
         set_first_time(device->get_first_time());
@@ -105,7 +151,8 @@ void dot11_tracked_ssid_group::add_advertising_device(std::shared_ptr<kis_tracke
 
 void dot11_tracked_ssid_group::add_probing_device(std::shared_ptr<kis_tracked_device_base> device) {
     kis_lock_guard<kis_mutex> lk(mutex);
-    probing_device_map->insert(device->get_key(), nullptr);
+    if (probing_device_map->size() < ssid_group_max_devices)
+        probing_device_map->insert(device->get_key(), nullptr);
 
     if (device->get_first_time() < get_first_time() || get_first_time() == 0)
         set_first_time(device->get_first_time());
@@ -116,7 +163,8 @@ void dot11_tracked_ssid_group::add_probing_device(std::shared_ptr<kis_tracked_de
 
 void dot11_tracked_ssid_group::add_responding_device(std::shared_ptr<kis_tracked_device_base> device) {
     kis_lock_guard<kis_mutex> lk(mutex);
-    responding_device_map->insert(device->get_key(), nullptr);
+    if (responding_device_map->size() < ssid_group_max_devices)
+        responding_device_map->insert(device->get_key(), nullptr);
 
     if (device->get_first_time() < get_first_time() || get_first_time() == 0)
         set_first_time(device->get_first_time());
@@ -142,8 +190,11 @@ phy_80211_ssid_tracker::phy_80211_ssid_tracker() {
 
     ssid_tracking_enabled = true;
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11_view_ssids", true)) {
-        _MSG_INFO("Disabling 802.11 SSID view (dot11_view_ssids=false in configuration)");
+    max_ssid_groups =
+        Globalreg::globalreg->kismet_config->fetch_opt_as<size_t>("dot11.ssids.max_groups", 10000);
+
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.views.ssids", true)) {
+        _MSG_INFO("Disabling 802.11 SSID view (dot11.views.ssids=false in configuration)");
         ssid_tracking_enabled = false;
     }
 
@@ -166,11 +217,62 @@ phy_80211_ssid_tracker::phy_80211_ssid_tracker() {
 
 }
 
+// Over the cap, drop the least recently seen tenth so a beacon flood can't grow the
+// table forever or freeze out real networks.  Called under mutex.
+void phy_80211_ssid_tracker::trim_groups() {
+    if (max_ssid_groups == 0 || ssid_map.size() <= max_ssid_groups)
+        return;
+
+    std::vector<std::pair<time_t, size_t>> ages;
+    ages.reserve(ssid_map.size());
+
+    for (const auto& s : ssid_map)
+        ages.emplace_back(s.second->get_last_time(), s.first);
+
+    auto drop = ssid_map.size() - (max_ssid_groups - max_ssid_groups / 10);
+    std::nth_element(ages.begin(), ages.begin() + drop, ages.end());
+
+    for (size_t i = 0; i < drop; i++)
+        ssid_map.erase(ages[i].second);
+
+    ssid_vector->clear();
+    for (const auto& s : ssid_map)
+        ssid_vector->push_back(s.second);
+}
+
 phy_80211_ssid_tracker::~phy_80211_ssid_tracker() {
     auto timetracker = Globalreg::fetch_mandatory_global_as<time_tracker>();
 
     timetracker->remove_timer(cleanup_timer_id);
 
+}
+
+// The last_time filter: a unix time, or a negative offset from now; 0 is no filter.  Only
+// integers in time_t's range; floats and other types throw
+static time_t ssid_filter_time(const nlohmann::json& j, time_t now) {
+    if (j.is_number_unsigned()) {
+        const auto v = j.get<uint64_t>();
+        if (v > static_cast<uint64_t>(std::numeric_limits<time_t>::max()))
+            throw std::runtime_error("last_time out of range");
+        return static_cast<time_t>(v);
+    }
+
+    if (!j.is_number_integer())
+        throw std::runtime_error("last_time must be an integer");
+
+    const auto v = j.get<int64_t>();
+
+    if (v >= 0) {
+        if (static_cast<uint64_t>(v) > static_cast<uint64_t>(std::numeric_limits<time_t>::max()))
+            throw std::runtime_error("last_time out of range");
+        return static_cast<time_t>(v);
+    }
+
+    // Further back than the epoch filters nothing out
+    if (now <= 0 || v <= -static_cast<int64_t>(now))
+        return 0;
+
+    return now + static_cast<time_t>(v);
 }
 
 void phy_80211_ssid_tracker::ssid_endpoint_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
@@ -187,7 +289,14 @@ void phy_80211_ssid_tracker::ssid_endpoint_handler(std::shared_ptr<kis_net_beast
 
     auto order_field = std::vector<int>{};
 
-    auto regex = con->json()["regex"];
+    // A request without a body is null; the value() lookups below need an object
+    auto& req_json = con->json();
+    if (req_json.is_null())
+        req_json = nlohmann::json::object();
+
+    // find() doesn't insert into the request
+    const auto regex_k = req_json.find("regex");
+    const auto regex = regex_k != req_json.end() ? *regex_k : nlohmann::json{};
 
     std::shared_ptr<tracker_element_string_map> wrapper_elem;
 
@@ -224,15 +333,13 @@ void phy_80211_ssid_tracker::ssid_endpoint_handler(std::shared_ptr<kis_net_beast
             }
         }
 
-        // Capture timestamp and negative-offset timestamp
-        auto raw_ts = con->json().value("last_time", 0);
-        if (raw_ts < 0)
-            timestamp_min = time(0) + raw_ts;
-        else
-            timestamp_min = raw_ts;
+        const auto ts_k = req_json.find("last_time");
+        if (ts_k != req_json.end())
+            timestamp_min = ssid_filter_time(*ts_k, time(0));
     } catch (const std::runtime_error& e) {
-        con->set_status(400);
-        stream << "Invalid request: " << e.what() << "\n";
+        throw kis_net_web_request_error(fmt::format("Invalid request: {}", e.what()));
+    } catch (const nlohmann::json::exception& e) {
+        throw kis_net_web_request_error(fmt::format("Invalid request: {}", e.what()));
     }
 
     // Input fields from variables
@@ -254,13 +361,13 @@ void phy_80211_ssid_tracker::ssid_endpoint_handler(std::shared_ptr<kis_net_beast
         if (length_k != con->http_variables().end()) {
             in_window_len = string_to_n<unsigned int>(length_k->second);
 
-            in_window_start *= in_window_len;
+            in_window_start = page_window_start(in_window_start, in_window_len);
         } else {
             length_k = con->http_variables().find("size");
             if (length_k != con->http_variables().end())
                 in_window_len = string_to_n<unsigned int>(length_k->second);
 
-            in_window_start *= in_window_len;
+            in_window_start = page_window_start(in_window_start, in_window_len);
         }
 
         // Set the window elements for datatables
@@ -300,90 +407,135 @@ void phy_80211_ssid_tracker::ssid_endpoint_handler(std::shared_ptr<kis_net_beast
         for (const auto& svi : summary_vec)
             search_paths.push_back(svi->resolved_path);
 
-    // Next vector we do work on
-    auto next_work_vec = std::make_shared<tracker_element_vector>();
+    // Snapshot every group under the tracker mutex: the times and device counts change as packets
+    // arrive.  The filters, regex and sort then run on detached copies with no lock held, so packet
+    // processing never waits on them; the groups stay alive through the snapshot.
+    struct ssid_entry {
+        std::shared_ptr<dot11_tracked_ssid_group> group;
+        dot11_tracked_ssid_group::snapshot snap;
+        std::shared_ptr<dot11_tracked_ssid_group> copy;
+    };
 
-    // Copy the entire vector list, under lock, to the next work vector; this makes it an independent copy
-    // which is protected from the main vector being grown/shrank.  While we're in there, log the total
-    // size of the original vector for windowed ops.
+    auto entries = std::vector<ssid_entry>{};
+
     {
-        kis_lock_guard<kis_mutex> lk(mutex);
+        kis_lock_guard<kis_mutex> lk(mutex, "phy_80211_ssid_tracker ssid_endpoint_handler");
 
-        next_work_vec->set(ssid_vector->begin(), ssid_vector->end());
-        total_sz_elem->set(next_work_vec->size());
+        entries.reserve(ssid_vector->size());
+
+        for (const auto& e : *ssid_vector) {
+            auto g = std::static_pointer_cast<dot11_tracked_ssid_group>(e);
+            entries.push_back(ssid_entry{g, g->take_snapshot(), nullptr});
+        }
     }
+
+    total_sz_elem->set(entries.size());
 
     // If we have a time filter, apply that first, it's the fastest.
-    if (timestamp_min > 0) {
-        auto worker = 
-            tracker_element_function_worker([timestamp_min](std::shared_ptr<tracker_element> e) -> bool {
-            auto si = static_cast<dot11_tracked_ssid_group *>(e.get());
-
-            return (si->get_last_time() >= timestamp_min);
+    if (timestamp_min > 0)
+        std::erase_if(entries, [timestamp_min](const ssid_entry& e) {
+                return e.snap.last_time < timestamp_min;
             });
 
-        next_work_vec = worker.do_work(next_work_vec);
+    const bool search = search_term.length() > 0 && search_paths.size() > 0;
+
+    std::optional<tracker_element_regex_worker> regex_worker;
+
+    if (!regex.is_null()) {
+        try {
+            regex_worker.emplace(regex, std::chrono::steady_clock::now() + kis_regex::max_filter_time);
+        } catch (const kis_regex::regex_error& e) {
+            throw kis_net_web_request_error(e.what());
+        }
     }
 
+    // Filters and sorts on the group's fixed fields read the group itself, and a sort on its times
+    // or device counts reads the snapshot; anything else works on copies, which cost about 2 us
+    // a group
+    auto fixed_paths = [this](const std::vector<std::vector<int>>& paths) {
+        return std::all_of(paths.begin(), paths.end(), [this](const std::vector<int>& p) {
+                return p.size() == 1 && group_builder->fixed_field(p[0]);
+            });
+    };
+
+    const bool search_fixed = fixed_paths(search_paths);
+    const bool regex_fixed = regex_worker.has_value() && fixed_paths(regex_worker->target_paths());
+    const bool sort_snapshot = order_field.size() == 1 &&
+        (group_builder->snapshot_value(order_field[0], {}).has_value() ||
+         group_builder->fixed_field(order_field[0]));
+
+    if ((search && !search_fixed) || (regex_worker.has_value() && !regex_fixed) ||
+            (order_field.size() > 0 && !sort_snapshot))
+        for (auto& e : entries)
+            e.copy = std::make_shared<dot11_tracked_ssid_group>(group_builder.get(), *e.group, e.snap);
+
     // Apply a string filter
-    if (search_term.length() > 0 && search_paths.size() > 0) {
-        auto worker = 
-            tracker_element_icasestringmatch_worker(search_term, search_paths);
-        next_work_vec = worker.do_work(next_work_vec);
+    if (search) {
+        auto worker = tracker_element_icasestringmatch_worker(search_term, search_paths);
+        std::erase_if(entries, [&worker, search_fixed](const ssid_entry& e) {
+                return !worker.match_element(search_fixed ? e.group : e.copy);
+            });
     }
 
     // Apply a regex filter
-    if (!regex.is_null()) {
+    if (regex_worker.has_value()) {
         try {
-            auto worker = 
-                tracker_element_regex_worker(regex);
-            next_work_vec = worker.do_work(next_work_vec);
-        } catch (const std::exception& e) {
-            con->set_status(400);
-            stream << "Invalid regex: " << e.what() << "\n";
+            std::erase_if(entries, [&regex_worker, regex_fixed](const ssid_entry& e) {
+                    return !regex_worker->match_element(regex_fixed ? e.group : e.copy);
+                });
+            regex_worker->report_skipped();
+        } catch (const kis_regex::regex_error& e) {
+            throw kis_net_web_request_error(e.what());
         }
     }
 
     // Apply the filtered length
-    filtered_sz_elem->set(next_work_vec->size());
+    filtered_sz_elem->set(entries.size());
 
     if (in_window_len > 0) {
-        max_page_elem->set(ceil(((float) next_work_vec->size()) / in_window_len));
+        max_page_elem->set(ceil(((float) entries.size()) / in_window_len));
     }
 
     // Slice from the beginning of the list
-    if (in_window_start >= next_work_vec->size()) 
+    if (in_window_start >= entries.size())
         in_window_start = 0;
 
     // Update the start
     start_elem->set(in_window_start);
 
-    tracker_element_vector::iterator si = std::next(next_work_vec->begin(), in_window_start);
-    tracker_element_vector::iterator ei;
+    size_t window_end = entries.size();
 
-    if (in_window_len + in_window_start >= next_work_vec->size() || in_window_len == 0)
-        ei = next_work_vec->end();
-    else
-        ei = std::next(next_work_vec->begin(), in_window_start + in_window_len);
+    if (in_window_len != 0 && in_window_len < entries.size() - in_window_start)
+        window_end = in_window_start + in_window_len;
 
     // Update the end
-    length_elem->set(ei - si);
+    length_elem->set(window_end - in_window_start);
 
     // Unfortunately we need to do a stable sort to get a consistent display
     if (order_field.size() > 0) {
-        std::stable_sort(next_work_vec->begin(), next_work_vec->end(),
-                [&](shared_tracker_element a, shared_tracker_element b) -> bool {
-                shared_tracker_element fa;
-                shared_tracker_element fb;
+        std::stable_sort(entries.begin(), entries.end(),
+                [&](const ssid_entry& a, const ssid_entry& b) -> bool {
+                if (sort_snapshot) {
+                    const auto va = a.group->snapshot_value(order_field[0], a.snap);
 
-                fa = get_tracker_element_path(order_field, a);
-                fb = get_tracker_element_path(order_field, b);
+                    if (va.has_value()) {
+                        const auto vb = b.group->snapshot_value(order_field[0], b.snap).value_or(0);
 
-                if (fa == nullptr) 
-                    return in_order_direction == 0;
+                        if (in_order_direction == 0)
+                            return *va < vb;
+                        return vb < *va;
+                    }
+                }
 
-                if (fb == nullptr)
-                    return in_order_direction != 0;
+                // A fixed field is read from the group itself
+                const auto fa = get_tracker_element_path(order_field, sort_snapshot ? a.group : a.copy);
+                const auto fb = get_tracker_element_path(order_field, sort_snapshot ? b.group : b.copy);
+
+                if (fa == nullptr || fb == nullptr) {
+                    if (fa == fb)
+                        return false;
+                    return (fa == nullptr) == (in_order_direction == 0);
+                }
 
                 if (in_order_direction == 0)
                     return fast_sort_tracker_element_less(fa, fb);
@@ -392,9 +544,9 @@ void phy_80211_ssid_tracker::ssid_endpoint_handler(std::shared_ptr<kis_net_beast
             });
     }
 
-    // Summarize into the output element
-    for (auto i = si; i != ei; ++i) {
-        output_ssids_elem->push_back(summarize_tracker_element(*i, summary_vec, rename_map));
+    // Summarize the live groups into the output element; serializing them takes each group's lock
+    for (size_t i = in_window_start; i < window_end; i++) {
+        output_ssids_elem->push_back(dot11_tracked_ssid_group::summarize(entries[i].group, summary_vec, rename_map));
     }
 
     // If the transmit wasn't assigned to a wrapper...
@@ -413,14 +565,14 @@ std::shared_ptr<tracker_element> phy_80211_ssid_tracker::detail_endpoint_handler
     auto k = ssid_map.find(h);
 
     if (k == ssid_map.end())
-        throw std::runtime_error("unknown ssid");
+        throw kis_net_web_not_found_error("unknown ssid");
 
     return k->second;
 }
 
 
-void phy_80211_ssid_tracker::handle_broadcast_ssid(const std::string& ssid, unsigned int ssid_len, 
-        uint64_t crypt_set, std::shared_ptr<kis_tracked_device_base> device) {
+void phy_80211_ssid_tracker::handle_broadcast_ssid(const std::string& ssid, unsigned int ssid_len,
+        size_t ssid_hash, uint64_t crypt_set, std::shared_ptr<kis_tracked_device_base> device) {
 
     if (!ssid_tracking_enabled)
         return;
@@ -428,52 +580,120 @@ void phy_80211_ssid_tracker::handle_broadcast_ssid(const std::string& ssid, unsi
     if (ssid_len == 0)
         return;
 
-    auto key = kis_80211_phy::ssid_hash(ssid, ssid_len);
+    auto key = ssid_hash;
 
     kis_lock_guard<kis_mutex> lk(mutex);
 
     auto mapdev = ssid_map.find(key);
 
     if (mapdev == ssid_map.end()) {
-        auto tssid = std::make_shared<dot11_tracked_ssid_group>(group_builder.get(), ssid, ssid_len, crypt_set);
+        auto tssid = std::make_shared<dot11_tracked_ssid_group>(group_builder.get(), ssid, ssid_len, ssid_hash, crypt_set);
         tssid->add_advertising_device(device);
         ssid_map[key] = tssid;
         ssid_vector->push_back(tssid);
+        trim_groups();
     } else {
         auto tssid = static_cast<dot11_tracked_ssid_group *>(mapdev->second.get());
         tssid->add_advertising_device(device);
     }
 }
 
-void phy_80211_ssid_tracker::handle_response_ssid(const std::string& ssid, unsigned int ssid_len, 
-        uint64_t crypt_set, std::shared_ptr<kis_tracked_device_base> device) {
+time_t phy_80211_ssid_tracker::handle_response_ssid(const std::string& ssid, unsigned int ssid_len,
+        size_t ssid_hash, uint64_t crypt_set, std::shared_ptr<kis_tracked_device_base> device) {
 
     if (!ssid_tracking_enabled)
-        return;
+        return 0;
 
     if (ssid_len == 0)
-        return;
+        return 0;
 
-    auto key = kis_80211_phy::ssid_hash(ssid, ssid_len);
+    auto key = ssid_hash;
 
     kis_lock_guard<kis_mutex> lk(mutex);
 
     auto mapdev = ssid_map.find(key);
 
     if (mapdev == ssid_map.end()) {
-        auto tssid = std::make_shared<dot11_tracked_ssid_group>(group_builder.get(), ssid, ssid_len, crypt_set);
+        auto tssid = std::make_shared<dot11_tracked_ssid_group>(group_builder.get(), ssid, ssid_len, ssid_hash, crypt_set);
         tssid->add_responding_device(device);
         ssid_map[key] = tssid;
         ssid_vector->push_back(tssid);
-    } else {
-        auto tssid = static_cast<dot11_tracked_ssid_group *>(mapdev->second.get());
-        tssid->add_responding_device(device);
+        trim_groups();
+        return 0;
     }
 
+    auto tssid = static_cast<dot11_tracked_ssid_group *>(mapdev->second.get());
+    tssid->add_responding_device(device);
+    return tssid->last_probe_ts;
 }
 
-void phy_80211_ssid_tracker::handle_probe_ssid(const std::string& ssid, unsigned int ssid_len, 
-        uint64_t crypt_set, std::shared_ptr<kis_tracked_device_base> device) {
+void phy_80211_ssid_tracker::karma_match_probes(dot11_karma::state& st, time_t probe_window) {
+    if (!ssid_tracking_enabled)
+        return;
+
+    kis_lock_guard<kis_mutex> lk(mutex);
+
+    for (auto& e : st.entries) {
+        if (dot11_karma::has(e.flags, dot11_karma::flag::matched) ||
+                dot11_karma::has(e.flags, dot11_karma::flag::excluded) ||
+                dot11_karma::has(e.flags, dot11_karma::flag::beaconed))
+            continue;
+
+        // Only probes near the newest response are still arriving
+        if (!dot11_karma::in_window(st.newest, e.last, probe_window))
+            continue;
+
+        auto mapdev = ssid_map.find(e.hash);
+
+        if (mapdev == ssid_map.end())
+            continue;
+
+        auto tssid = static_cast<dot11_tracked_ssid_group *>(mapdev->second.get());
+
+        if (dot11_karma::probe_matches(e.first, e.last, tssid->last_probe_ts, probe_window))
+            e.flags = e.flags | dot11_karma::flag::matched;
+    }
+}
+
+void phy_80211_ssid_tracker::karma_exclude_related(dot11_karma::state& st,
+        const std::vector<device_key>& related) {
+    if (!ssid_tracking_enabled || related.empty())
+        return;
+
+    // Group device maps only change under this mutex as well as the group mutex
+    kis_lock_guard<kis_mutex> lk(mutex);
+
+    for (auto *list : {&st.entries, &st.pool}) {
+        for (auto& e : *list) {
+            if (dot11_karma::has(e.flags, dot11_karma::flag::excluded))
+                continue;
+
+            auto mapdev = ssid_map.find(e.hash);
+
+            if (mapdev == ssid_map.end())
+                continue;
+
+            if (static_cast<dot11_tracked_ssid_group *>(mapdev->second.get())->advertised_by_any(related))
+                e.flags = e.flags | dot11_karma::flag::excluded;
+        }
+    }
+}
+
+void phy_80211_ssid_tracker::update_ssid_time(size_t ssid_hash, time_t in_time) {
+    if (!ssid_tracking_enabled)
+        return;
+
+    kis_lock_guard<kis_mutex> lk(mutex);
+
+    auto mapdev = ssid_map.find(ssid_hash);
+
+    if (mapdev != ssid_map.end())
+        static_cast<dot11_tracked_ssid_group *>(mapdev->second.get())->update_last_time(in_time);
+}
+
+void phy_80211_ssid_tracker::handle_probe_ssid(const std::string& ssid, unsigned int ssid_len,
+        size_t ssid_hash, uint64_t crypt_set, std::shared_ptr<kis_tracked_device_base> device,
+        time_t probe_ts) {
 
     if (!ssid_tracking_enabled)
         return;
@@ -481,20 +701,23 @@ void phy_80211_ssid_tracker::handle_probe_ssid(const std::string& ssid, unsigned
     if (ssid_len == 0)
         return;
 
-    auto key = kis_80211_phy::ssid_hash(ssid, ssid_len);
+    auto key = ssid_hash;
 
     kis_lock_guard<kis_mutex> lk(mutex);
 
     auto mapdev = ssid_map.find(key);
 
     if (mapdev == ssid_map.end()) {
-        auto tssid = std::make_shared<dot11_tracked_ssid_group>(group_builder.get(), ssid, ssid_len, crypt_set);
+        auto tssid = std::make_shared<dot11_tracked_ssid_group>(group_builder.get(), ssid, ssid_len, ssid_hash, crypt_set);
         tssid->add_probing_device(device);
+        tssid->last_probe_ts = probe_ts;
         ssid_map[key] = tssid;
         ssid_vector->push_back(tssid);
+        trim_groups();
     } else {
         auto tssid = static_cast<dot11_tracked_ssid_group *>(mapdev->second.get());
         tssid->add_probing_device(device);
+        tssid->last_probe_ts = std::max(tssid->last_probe_ts, probe_ts);
     }
 
 }

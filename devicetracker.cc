@@ -41,20 +41,59 @@
 #include "datasourcetracker.h"
 #include "devicetracker.h"
 #include "devicetracker_component.h"
+#include "device_rules.h"
 #include "devicetracker_view.h"
 #include "entrytracker.h"
 #include "globalregistry.h"
 #include "gpstracker.h"
 #include "json_adapter.h"
+#include "device_periodic.h"
 #include "kis_datasource.h"
 #include "kis_databaselogfile.h"
 #include "manuf.h"
 #include "messagebus.h"
 #include "packet.h"
 #include "packetchain.h"
+#include "range_tracker.h"
 #include "pcapng_stream_futurebuf.h"
 #include "util.h"
 #include "zstr.hpp"
+
+namespace {
+    // Scan reports can carry a mask. mac_addr orders by the left operand's
+    // mask, so mixing masks in the index can hide a device from equal_range.
+    // Index the same full value device rules compare, leaving the device alone.
+    mac_addr mac_index_key(mac_addr mac) {
+        mac.maskbits = 64;
+        return mac;
+    }
+
+    // Keys of modified devices; a leaf lock, taken with a device locked
+    std::mutex mod_queue_mutex;
+    std::vector<device_key> mod_queue;
+    constexpr uint8_t rules_bit = 1;
+    constexpr auto channel_bit = static_cast<uint8_t>(device_tracker::periodic_reader::channels);
+    constexpr auto log_bit = static_cast<uint8_t>(device_tracker::periodic_reader::database);
+    device_periodic::pending<device_key> channel_queue, log_queue;
+
+    // Caller holds mod_queue_mutex. A device may be modified before joining
+    // the view, so membership changes must enqueue even an already marked key.
+    void queue_periodic(kis_tracked_device_base& dev, uint8_t bits) {
+        if (bits & channel_bit)
+            channel_queue.push(dev.get_key());
+        if (bits & log_bit)
+            log_queue.push(dev.get_key());
+    }
+
+    void queue_modified(kis_tracked_device_base *dev) {
+        std::lock_guard<std::mutex> lk(mod_queue_mutex);
+        const auto mask = kis_device_mod_mask.load(std::memory_order_relaxed);
+        const auto missing = mask & ~dev->mod_queued.fetch_or(mask, std::memory_order_relaxed);
+        if (missing & rules_bit)
+            mod_queue.push_back(dev->get_key());
+        queue_periodic(*dev, missing);
+    }
+}
 
 device_tracker::device_tracker() :
     lifetime_global(),
@@ -66,11 +105,10 @@ device_tracker::device_tracker() :
     phy_mutex.set_name("device_tracker::phy_mutex");
     devicelist_mutex.set_name("devicetracker::devicelist");
     kis_devicelist_mutex = &devicelist_mutex;
+    kis_device_mod_hook.store(&queue_modified, std::memory_order_release);
+    baseline_mac_mutex.set_name("device_tracker::baseline_macs");
 
     next_phy_id = 0;
-
-    // create a vector
-    immutable_tracked_vec = std::make_shared<tracker_element_vector>();
 
     entrytracker =
         Globalreg::fetch_mandatory_global_as<entry_tracker>();
@@ -92,6 +130,8 @@ device_tracker::device_tracker() :
                 tracker_element_factory<kis_tracked_device_base>(),
                 "core device record");
     device_builder = std::make_shared<kis_tracked_device_base>(device_base_id);
+    // Registered with DHCP naming off too, so device rules naming the fields still load
+    kis_tracked_device_base::register_name_fields(entrytracker.get());
     device_list_base_id =
         entrytracker->register_field("kismet.device.list",
                 tracker_element_factory<tracker_element_vector>(),
@@ -112,6 +152,11 @@ device_tracker::device_tracker() :
                 tracker_element_factory<tracker_element_uint64>(),
                 "device list timestamp");
 
+    ephemeral_tags_id =
+        entrytracker->register_field("kismet.device.base.ephemeral_tags",
+                tracker_element_factory<tracker_element_vector_string>(),
+                "user tags set for this run only, which aren't saved");
+
     // These need unique IDs to be put in the map for serialization.
     // They also need unique field names, we can rename them with setlocalname
     dt_length_id =
@@ -131,6 +176,7 @@ device_tracker::device_tracker() :
     packets_rrd =
         entrytracker->register_and_get_field_as<kis_tracked_rrd<>>("kismet.device.packets_rrd",
             tracker_element_factory<kis_tracked_rrd<>>(), "Packets seen RRD");
+    packets_rrd->defer_same_second_rollups();
 
 	num_packets = num_datapackets = num_errorpackets =
 		num_filterpackets = 0;
@@ -176,30 +222,30 @@ device_tracker::device_tracker() :
 				return 1;
         }, this, CHAINPOS_TRACKER, 0x7FFFFFFF);
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("track_device_rrds", true)) {
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("tracker.devices.rrds", true)) {
         _MSG("Not tracking historical packet data to save RAM", MSGFLAG_INFO);
         ram_no_rrd = true;
     } else {
         ram_no_rrd = false;
     }
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("track_device_seenby_views", true)) {
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("tracker.views.seenby", true)) {
         _MSG("Not building device seenby views to save RAM", MSGFLAG_INFO);
         map_seenby_views = false;
     } else {
         map_seenby_views = true;
     }
 
-    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("track_device_phy_views", true)) {
+    if (!Globalreg::globalreg->kismet_config->fetch_opt_bool("tracker.views.phy", true)) {
         _MSG("Not building device phy views to save RAM", MSGFLAG_INFO);
         map_phy_views = false;
     } else {
         map_phy_views = true;
     }
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kis_log_devices", true)) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("logging.kismetdb.devices", true)) {
         unsigned int lograte =
-            Globalreg::globalreg->kismet_config->fetch_opt_uint("kis_log_device_rate", 30);
+            Globalreg::globalreg->kismet_config->fetch_opt_uint("logging.kismetdb.devices_rate", 30);
 
         _MSG_INFO("Saving devices to the Kismet database log every {} seconds", lograte);
 
@@ -215,7 +261,7 @@ device_tracker::device_tracker() :
                         _MSG_ERROR("Attempting to log devices, but devices are still being "
                                 "saved from the last logging attempt.  It's possible your "
                                 "system is slow or you have a very large number of devices "
-                                "to log.  Try increasing the delay in 'kis_log_device_rate' "
+                                "to log.  Try increasing the delay in 'logging.kismetdb.devices_rate' "
                                 "in kismet_logging.conf");
                         return 1;
                     }
@@ -244,18 +290,18 @@ device_tracker::device_tracker() :
     last_database_logged = 0;
 
     // Preload the vector for speed
-    unsigned int preload_sz =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker_device_presize", 1000);
+    device_presize =
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker.devices.presize", 1000);
 
-    immutable_tracked_vec->reserve(preload_sz);
+    tracked_map.reserve(device_presize);
 
     // Set up the device timeout
     device_idle_expiration =
-        Globalreg::globalreg->kismet_config->fetch_opt_int("tracker_device_timeout", 0);
+        Globalreg::globalreg->kismet_config->fetch_opt_int("tracker.devices.timeout", 0);
 
     if (device_idle_expiration != 0) {
         device_idle_min_packets =
-            Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker_device_packets", 0);
+            Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker.devices.timeout_packets", 0);
 
         std::stringstream ss;
         ss << "Removing tracked devices which have been inactive for more than " <<
@@ -278,7 +324,7 @@ device_tracker::device_tracker() :
     }
 
 	max_num_devices =
-		Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker_max_devices", 0);
+		Globalreg::globalreg->kismet_config->fetch_opt_uint("tracker.devices.max", 0);
 
 	if (max_num_devices > 0) {
         _MSG_INFO("Limiting maximum number of devices to {}, older devices will be "
@@ -298,14 +344,14 @@ device_tracker::device_tracker() :
     full_refresh_time = (time_t) Globalreg::globalreg->last_tv_sec;
 
     track_persource_history =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("keep_per_datasource_stats", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("tracker.devices.per_source_stats", false);
 
     track_history_cloud =
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("keep_location_cloud_history", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("tracker.devices.location_cloud", false);
 
     if (track_history_cloud)
         _MSG_INFO("Location history cloud tracking enabled; this may use more RAM.  To "
-                  "save RAM, set keep_location_cloud_history=false");
+                  "save RAM, set tracker.devices.location_cloud=false");
 
     // Initialize the view system
     view_vec = std::make_shared<tracker_element_vector>();
@@ -337,14 +383,10 @@ device_tracker::device_tracker() :
     httpd->register_route("/devices/all_devices", {"GET", "POST"}, httpd->RO_ROLE, {"ekjson", "itjson"},
             std::make_shared<kis_net_web_tracked_endpoint>(
                 [this](shared_con con) -> std::shared_ptr<tracker_element> {
-                    // Copy under the list lock; devices are locked individually as they're serialized
-                    auto device_ro = std::make_shared<tracker_element_vector>();
-                    {
-                        KIS_CHECK_NO_DEVICE_LOCKS("device_tracker all_devices endpoint");
-                        kis_lock_guard<kis_mutex> lk(get_devicelist_mutex(), "all_devices endpoint");
-                        device_ro->set(immutable_tracked_vec->begin(), immutable_tracked_vec->end());
-                    }
-                    return device_ro;
+                    // A copy in creation order; devices are locked individually as they're serialized
+                    if (all_view == nullptr)
+                        return std::make_shared<tracker_element_vector>();
+                    return all_view->copy_devices();
                 }));
 
     httpd->register_route("/devices/by-key/:key/device", {"GET", "POST"}, httpd->RO_ROLE, {},
@@ -354,12 +396,12 @@ device_tracker::device_tracker() :
                     auto devkey = string_to_n<device_key>(key_k->second);
 
                     if (devkey.get_error())
-                        throw std::runtime_error("invalid device key");
+                        throw kis_net_web_request_error("invalid device key");
 
                     auto dev = fetch_device(devkey);
 
                     if (dev == nullptr)
-                        throw std::runtime_error("nonexistent device key");
+                        throw kis_net_web_not_found_error("no such device");
 
                     return dev;
                 }));
@@ -371,7 +413,7 @@ device_tracker::device_tracker() :
                     auto mac = string_to_n<mac_addr>(mac_k->second);
 
                     if (mac.error())
-                        throw std::runtime_error("invalid device MAC");
+                        throw kis_net_web_request_error("invalid device MAC");
 
                     auto devvec = std::make_shared<tracker_element_vector>();
 
@@ -392,11 +434,12 @@ device_tracker::device_tracker() :
     auto device_time_endpoint = [this](bool modified) {
         return std::make_shared<kis_net_web_tracked_endpoint>(
                 [this, modified](shared_con con) -> std::shared_ptr<tracker_element> {
-                    std::ostream os(&con->response_stream());
                     auto ts_k = con->uri_params().find(":timestamp");
                     auto tv = string_to_n<long>(ts_k->second);
 
-                    auto regex = con->json()["regex"];
+                    // find() doesn't insert into the request, and a non-object has no regex
+                    const auto& req_json = con->json();
+                    const auto regex = req_json.find("regex");
 
                     time_t ts;
 
@@ -416,16 +459,14 @@ device_tracker::device_tracker() :
 
                     auto next_work_vec = do_device_work(ts_worker);
 
-                    if (!regex.is_null()) {
+                    if (regex != req_json.end() && !regex->is_null()) {
                         try {
-                            auto worker =
-                                device_tracker_view_regex_worker(regex);
-                            auto r_vec = do_readonly_device_work(worker, next_work_vec);
-                            next_work_vec = r_vec;
-                        } catch (const std::exception& e) {
-                            con->set_status(400);
-                            os << "Invalid regex: " << e.what() << "\n";
-                            return nullptr;
+                            auto worker = device_tracker_view_regex_worker(*regex,
+                                    std::chrono::steady_clock::now() + kis_regex::max_filter_time);
+                            next_work_vec = do_readonly_device_work(worker, next_work_vec);
+                            worker.report_skipped();
+                        } catch (const kis_regex::regex_error& e) {
+                            throw kis_net_web_request_error(e.what());
                         }
                     }
 
@@ -446,16 +487,17 @@ device_tracker::device_tracker() :
                     auto devkey = string_to_n<device_key>(key_k->second);
 
                     if (devkey.get_error())
-                        throw std::runtime_error("invalid device key");
+                        throw kis_net_web_request_error("invalid device key");
 
                     auto dev = fetch_device(devkey);
 
                     if (dev == nullptr)
-                        throw std::runtime_error("no such device");
+                        throw kis_net_web_not_found_error("no such device");
 
                     std::string name = con->json()["username"];
 
                     set_device_user_name(dev, name);
+                    recheck_rules(dev);
 
                     std::ostream os(&con->response_stream());
                     os << "Device name set\n";
@@ -468,17 +510,54 @@ device_tracker::device_tracker() :
                     auto devkey = string_to_n<device_key>(key_k->second);
 
                     if (devkey.get_error())
-                        throw std::runtime_error("invalid device key");
+                        throw kis_net_web_request_error("invalid device key");
 
                     auto dev = fetch_device(devkey);
 
                     if (dev == nullptr)
-                        throw std::runtime_error("no such device");
+                        throw kis_net_web_not_found_error("no such device");
 
-                    std::string tag = con->json()["tagname"];
-                    std::string content = con->json()["tagvalue"];
+                    const auto& j = con->json();
 
-                    set_device_tag(dev, tag, content);
+                    if (!j.contains("tagname") || !j["tagname"].is_string() ||
+                            !j.contains("tagvalue") || !j["tagvalue"].is_string())
+                        throw std::runtime_error("expected tagname and tagvalue strings");
+
+                    const std::string tag = j["tagname"];
+                    const std::string content = j["tagvalue"];
+
+                    if (tag.empty() || tag.size() > max_tag_name)
+                        throw std::runtime_error("tagname must be 1 to 256 characters");
+                    if (content.size() > max_tag_value)
+                        throw std::runtime_error("tagvalue is longer than 65536 bytes");
+
+                    bool ephemeral = false;
+                    if (j.contains("ephemeral")) {
+                        if (!j["ephemeral"].is_boolean())
+                            throw std::runtime_error("ephemeral must be true or false");
+                        ephemeral = j["ephemeral"];
+                    }
+
+                    bool ok;
+
+                    if (tag == baseline_tag) {
+                        // Added by hand: by the user, and clear of any hold a filter put on it
+                        ok = set_device_tag(dev, tag, content, ephemeral);
+                        if (ok)
+                            apply_tag_ops({
+                                    {dev, baseline_by_tag, "", true, false},
+                                    {dev, baseline_by_tag, baseline_user, false, ephemeral},
+                                    {dev, baseline_hold_tag, "", true, false},
+                                    {dev, baseline_expired_tag, "", true, false},
+                                });
+                    } else {
+                        ok = set_device_tag(dev, tag, content, ephemeral);
+                    }
+
+                    if (!ok)
+                        throw std::runtime_error("the device has a saved tag by that name; an "
+                                "ephemeral tag can't replace it");
+                    recheck_rules(dev);
 
                     std::ostream os(&con->response_stream());
                     os << "Device tag set\n";
@@ -491,17 +570,29 @@ device_tracker::device_tracker() :
                     auto devkey = string_to_n<device_key>(key_k->second);
 
                     if (devkey.get_error())
-                        throw std::runtime_error("invalid device key");
+                        throw kis_net_web_request_error("invalid device key");
 
                     auto dev = fetch_device(devkey);
 
                     if (dev == nullptr)
-                        throw std::runtime_error("no such device");
+                        throw kis_net_web_not_found_error("no such device");
 
-                    std::string tag = con->json()["tagname"];
+                    const auto& j = con->json();
+                    if (!j.contains("tagname") || !j["tagname"].is_string())
+                        throw std::runtime_error("expected a tagname string");
+
+                    const std::string tag = j["tagname"];
 
                     if (!remove_device_tag(dev, tag))
                         throw std::runtime_error("no such tag");
+
+                    // Taken out by hand: baseline filters leave it out until it's added back
+                    if (tag == baseline_tag)
+                        apply_tag_ops({
+                                {dev, baseline_by_tag, "", true, false},
+                                {dev, baseline_hold_tag, baseline_user, false, false},
+                            });
+                    recheck_rules(dev);
 
                     std::ostream os(&con->response_stream());
                     os << "Device tag deleted\n";
@@ -514,7 +605,7 @@ device_tracker::device_tracker() :
                     auto devkey = string_to_n<device_key>(key_k->second);
 
                     if (devkey.get_error())
-                        throw std::runtime_error("invalid device key");
+                        throw kis_net_web_request_error("invalid device key");
 
                     auto pcapng =
 						std::make_shared<pcapng_stream_packetchain<pcapng_devicetracker_accept_ftor, pcapng_stream_select_ftor>>(&con->response_stream(),
@@ -522,17 +613,18 @@ device_tracker::device_tracker() :
 
                     con->clear_timeout();
                     con->set_target_file(fmt::format("kismet-device-{}.pcapng", devkey));
-                    con->set_closure_cb([pcapng]() { pcapng->stop_stream("http connection lost"); });
 
-                    auto sid =
-                        streamtracker->register_streamer(pcapng, fmt::format("kismet-device-{}.pcapng", devkey),
+                    scoped_streamer stream_reg(streamtracker, pcapng, fmt::format("kismet-device-{}.pcapng", devkey),
                             "pcapng", "httpd",
                             fmt::format("pcapng of packets for dev key {}", devkey));
 
                     pcapng->start_stream();
+
+                    // Once the packet handler exists to stop; runs at once if the client already left
+                    con->set_closure_cb([pcapng]() { pcapng->stop_stream("http connection lost"); });
+
                     pcapng->block_until_stream_done();
 
-                    streamtracker->remove_streamer(sid);
                 }));
 
     httpd->register_route("/devices/alerts/mac/:type/add", {"POST"}, httpd->LOGON_ROLE, {"cmd"},
@@ -548,7 +640,7 @@ device_tracker::device_tracker() :
                     else if (type == "both")
                         type_set = 3;
                     else
-                        throw std::runtime_error("Unknown alert type, expected found, lost, or both");
+                        throw kis_net_web_request_error("Unknown alert type, expected found, lost, or both");
 
                     std::vector<mac_addr> mac_list;
 
@@ -577,8 +669,9 @@ device_tracker::device_tracker() :
                         throw std::runtime_error("expected MAC address in mac or macs[]");
 
                     kis_lock_guard<kis_mutex> mlk(macdevice_mutex, "macdevice add endpoint");
+                    macdevice_alerts_active.store(true, std::memory_order_release);
 
-                    for (auto mi : mac_list) {
+                    for (const auto& mi : mac_list) {
                         auto ek = macdevice_alert_conf_map.find(mi);
 
                         if (ek != macdevice_alert_conf_map.end())
@@ -601,7 +694,7 @@ device_tracker::device_tracker() :
                     else if (type == "both")
                         type_set = 3;
                     else
-                        throw std::runtime_error("Unknown alert type, expected found, lost, or both");
+                        throw kis_net_web_request_error("Unknown alert type, expected found, lost, or both");
 
                     std::vector<mac_addr> mac_list;
 
@@ -630,7 +723,7 @@ device_tracker::device_tracker() :
 
                     kis_lock_guard<kis_mutex> mlk(macdevice_mutex, "macdevice remove endpoint");
 
-                    for (auto mi : mac_list) {
+                    for (const auto& mi : mac_list) {
                         auto ek = macdevice_alert_conf_map.find(mi);
 
                         if (ek != macdevice_alert_conf_map.end()) {
@@ -648,6 +741,8 @@ device_tracker::device_tracker() :
                             }
                         }
                     }
+                    if (macdevice_alert_conf_map.empty())
+                        macdevice_alerts_active.store(false, std::memory_order_release);
                 }));
 
     httpd->register_route("/devices/alerts/mac/:type/macs", {"GET"}, httpd->RO_ROLE, {},
@@ -663,13 +758,13 @@ device_tracker::device_tracker() :
                     else if (type == "both")
                         type_set = 3;
                     else
-                        throw std::runtime_error("Unknown alert type, expected found, lost, or both");
+                        throw kis_net_web_request_error("Unknown alert type, expected found, lost, or both");
 
                     auto ret = std::make_shared<tracker_element_vector>();
 
                     kis_lock_guard<kis_mutex> mlk(macdevice_mutex, "macdevice list endpoint");
 
-                    for (auto mi : macdevice_alert_conf_map) {
+                    for (const auto& mi : macdevice_alert_conf_map) {
                         if ((mi.second & type_set))
                             ret->push_back(std::make_shared<tracker_element_mac_addr>(mi.first));
                     }
@@ -729,7 +824,14 @@ device_tracker::device_tracker() :
                                 if (dev_r != "*" && dev_k.get_error() && dev_m.error())
                                     throw std::runtime_error("invalid device reference");
 
-                                auto rate = json["rate"];
+                                auto rate = json["rate"].get<int>();
+                                if (rate < device_monitor_rate_min || rate > device_monitor_rate_max)
+                                    throw std::runtime_error("invalid monitor rate");
+
+                                // Each request is a timer for the life of the socket
+                                if (key_timer_map.find(req_id) == key_timer_map.end() &&
+                                        key_timer_map.size() >= device_monitor_max_requests)
+                                    throw std::runtime_error("too many monitor requests on one connection");
 
                                 // Remove any existing request under this ID
                                 auto kt_v = key_timer_map.find(req_id);
@@ -741,13 +843,15 @@ device_tracker::device_tracker() :
                                 auto last_tm = std::make_shared<time_t>(0);
 
                                 // Generate a timer event that goes and looks for the devices and
-                                // serializes them with the fields record
+                                // serializes them with the fields record.  Mod times are whole
+                                // seconds, so a device changed in the second of the last send
+                                // (such as a tag set on a quiet device) is sent again, not lost
                                 auto tid =
                                     timetracker->register_timer(std::chrono::seconds(rate), true,
                                             [this, con, dev_r, dev_k, dev_m, json, ws, last_tm, rename_map, format_t](int) -> int {
                                                 if (dev_r == "*") {
                                                     auto worker = device_tracker_view_function_worker([json, last_tm, format_t, this, ws](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
-                                                        if (dev->get_mod_time() > *last_tm) {
+                                                        if (dev->get_mod_time() >= *last_tm) {
                                                             std::stringstream ss;
                                                             entrytracker->serialize_with_json_summary(format_t, ss, dev, json);
                                                             auto data = ss.str();
@@ -763,7 +867,7 @@ device_tracker::device_tracker() :
 
                                                     auto dev = fetch_device(dev_k);
                                                     if (dev != nullptr) {
-                                                        if (dev->get_mod_time() > *last_tm) {
+                                                        if (dev->get_mod_time() >= *last_tm) {
                                                             std::stringstream ss;
                                                             entrytracker->serialize_with_json_summary(format_t, ss, dev, json);
                                                             auto data = ss.str();
@@ -775,7 +879,7 @@ device_tracker::device_tracker() :
 
                                                     const auto mmp = tracked_mac_multimap.equal_range(dev_m);
                                                     for (auto mmpi = mmp.first; mmpi != mmp.second; ++mmpi) {
-                                                        if (mmpi->second->get_mod_time() > *last_tm) {
+                                                        if (mmpi->second->get_mod_time() >= *last_tm) {
                                                             std::stringstream ss;
                                                             entrytracker->serialize_with_json_summary(format_t, ss, mmpi->second, json);
                                                             auto data = ss.str();
@@ -863,9 +967,9 @@ device_tracker::device_tracker() :
                 });
 
     devicefound_timeout =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("devicefound_timeout", 60);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("alerts.devicefound.timeout", 60);
     devicelost_timeout =
-        Globalreg::globalreg->kismet_config->fetch_opt_uint("devicelost_timeout", 60);
+        Globalreg::globalreg->kismet_config->fetch_opt_uint("alerts.devicelost.timeout", 60);
 
     alert_macdevice_found_ref =
         alertracker->activate_configured_alert("DEVICEFOUND",
@@ -877,12 +981,12 @@ device_tracker::device_tracker() :
                 "A target device has timed out", -1);
 
     auto found_vec =
-        Globalreg::globalreg->kismet_config->fetch_opt_vec("devicefound");
+        Globalreg::globalreg->kismet_config->fetch_opt_vec("alerts.devicefound.macs");
     for (const auto& m : found_vec) {
         auto mac = mac_addr(m);
 
         if (mac.state.error) {
-            _MSG_ERROR("Invalid 'devicefound=' option, expected MAC address "
+            _MSG_ERROR("Invalid 'alerts.devicefound.macs=' option, expected MAC address "
                     "or MAC address mask");
             continue;
         }
@@ -891,12 +995,12 @@ device_tracker::device_tracker() :
     }
 
     auto lost_vec =
-        Globalreg::globalreg->kismet_config->fetch_opt_vec("devicelost");
+        Globalreg::globalreg->kismet_config->fetch_opt_vec("alerts.devicelost.macs");
     for (const auto& m : lost_vec) {
         auto mac = mac_addr(m);
 
         if (mac.state.error) {
-            _MSG_ERROR("Invalid 'devicelost=' option, expected MAC address "
+            _MSG_ERROR("Invalid 'alerts.devicelost.macs=' option, expected MAC address "
                     "or MAC address mask.");
             continue;
         }
@@ -908,6 +1012,8 @@ device_tracker::device_tracker() :
             macdevice_alert_conf_map[mac] = 2;
     }
 
+    macdevice_alerts_active.store(!macdevice_alert_conf_map.empty(), std::memory_order_release);
+
     macdevice_alert_timeout_timer =
         timetracker->register_timer(std::chrono::seconds(30), 1,
                 [this](int) -> int {
@@ -916,7 +1022,11 @@ device_tracker::device_tracker() :
                 });
 
     device_location_signal_threshold =
-        Globalreg::globalreg->kismet_config->fetch_opt_as<int>("device_location_signal_threshold", 0);
+        Globalreg::globalreg->kismet_config->fetch_opt_as<int>("tracker.location.signal_threshold_dbm", 0);
+
+    if (device_location_signal_threshold != 0)
+        _MSG_INFO("Device locations will only use packets at or above {} dBm; packets "
+                "without a signal level are always used.", device_location_signal_threshold);
 
     // httpd->register_alias("/devices/summary/devices.json", "/devices/views/all/devices.json");
 }
@@ -932,11 +1042,21 @@ void device_tracker::trigger_deferred_startup() {
                 [](const std::shared_ptr<kis_tracked_device_base>&) -> bool {
                     return true;
                 });
+    all_view->fixed_membership = true;
+    all_view->track_periodic_changes = true;
     add_view(all_view);
 
 }
 
 device_tracker::~device_tracker() {
+    enable_modified_queue(false);
+    {
+        std::lock_guard<std::mutex> lk(mod_queue_mutex);
+        kis_device_mod_mask.store(0, std::memory_order_release);
+        kis_device_mod_hook.store(nullptr, std::memory_order_release);
+        channel_queue.invalidate();
+        log_queue.invalidate();
+    }
     kis_devicelist_mutex = nullptr;
 
     // The kis_database destructor closes the handle after this runs
@@ -972,10 +1092,8 @@ device_tracker::~device_tracker() {
 		delete track_filter;
     */
 
-    for (auto p : phy_handler_map)
-        delete(p.second);
+    phy_handler_map.clear();
 
-    immutable_tracked_vec->clear();
     tracked_mac_multimap.clear();
 }
 
@@ -993,7 +1111,7 @@ void device_tracker::macdevice_timer_event() {
     std::vector<std::shared_ptr<kis_tracked_device_base>> lost;
 
     for (const auto& k : flagged) {
-        std::string alrt;
+        censor::marked_string alrt;
         std::string channel;
 
         {
@@ -1002,8 +1120,8 @@ void device_tracker::macdevice_timer_event() {
             if (now - k->get_mod_time() <= devicelost_timeout)
                 continue;
 
-            alrt = fmt::format("Monitored device {} ({}) hasn't been seen for {} "
-                    "seconds.", k->get_macaddr(), k->get_commonname(),
+            alrt = censor::format("Monitored device {} ({}) hasn't been seen for {} "
+                    "seconds.", k->get_macaddr(), censor::name(k->get_commonname()),
                     devicelost_timeout);
             channel = k->get_channel();
         }
@@ -1035,7 +1153,7 @@ kis_phy_handler *device_tracker::fetch_phy_handler(int in_phy) {
 	if (i == phy_handler_map.end())
 		return NULL;
 
-	return i->second;
+	return i->second.get();
 }
 
 kis_phy_handler *device_tracker::fetch_phy_handler_by_name(const std::string& in_name) {
@@ -1043,7 +1161,7 @@ kis_phy_handler *device_tracker::fetch_phy_handler_by_name(const std::string& in
 
     for (const auto& i : phy_handler_map) {
         if (i.second->fetch_phy_name() == in_name) {
-            return i.second;
+            return i.second.get();
         }
     }
     return NULL;
@@ -1074,16 +1192,19 @@ int device_tracker::fetch_num_packets() {
 }
 
 
+// The weak builder is never destroyed: phy destructors unregister hooks a builder never set up
 int device_tracker::register_phy_handler(kis_phy_handler *in_weak_handler) {
     kis_unique_lock<kis_shared_mutex> lk(phy_mutex, "device_tracker register_phy_handler");
 
 	int num = next_phy_id++;
 
     lk.unlock();
-	kis_phy_handler *strongphy = in_weak_handler->create_phy_handler(num);
+	auto strong_owner = std::unique_ptr<kis_phy_handler>(in_weak_handler->create_phy_handler(num));
     lk.lock();
 
-	phy_handler_map[num] = strongphy;
+    // Handlers are never removed until shutdown, so the pointer stays valid once unlocked
+	kis_phy_handler *strongphy = strong_owner.get();
+	phy_handler_map[num] = std::move(strong_owner);
 
 	phy_packets[num] = 0;
 	phy_datapackets[num] = 0;
@@ -1093,28 +1214,35 @@ int device_tracker::register_phy_handler(kis_phy_handler *in_weak_handler) {
     // phy_mutex is not recursive; release it before building views and publishing events
     lk.unlock();
 
+    // Plugins register phys after the httpd and IO threads start; phy_view_map readers hold
+    // devicelist_mutex.  The view (and its routes) is built unlocked, phy ids are never reused.
     if (map_phy_views) {
         auto phy_id = strongphy->fetch_phy_id();
 
-        auto k = phy_view_map.find(phy_id);
-        if (k == phy_view_map.end()) {
-            auto phy_view =
-                std::make_shared<device_tracker_view>(fmt::format("phy-{}", strongphy->fetch_phy_name()),
-                        fmt::format("{} devices", strongphy->fetch_phy_name()),
-                        std::vector<std::string>{"phy", strongphy->fetch_phy_name()},
-                        [phy_id](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
-                            return dev->get_phyid() == phy_id;
-                        },
-                        [phy_id](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
-                            return dev->get_phyid() == phy_id;
-                        }
-                        );
-            phy_view_map[phy_id] = phy_view;
+        auto phy_view =
+            std::make_shared<device_tracker_view>(fmt::format("phy-{}", strongphy->fetch_phy_name()),
+                    fmt::format("{} devices", strongphy->fetch_phy_name()),
+                    std::vector<std::string>{"phy", strongphy->fetch_phy_name()},
+                    [phy_id](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
+                        return dev->get_phyid() == phy_id;
+                    },
+                    [phy_id](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
+                        return dev->get_phyid() == phy_id;
+                    }
+                    );
 
-            if (!strongphy->fetch_phy_indexed()) {
-                phy_view->set_indexed(false);
-            }
+        phy_view->fixed_membership = true;
+        if (!strongphy->fetch_phy_indexed()) {
+            phy_view->set_indexed(false);
+        }
 
+        bool inserted = false;
+        {
+            kis_lock_guard<kis_mutex> dlk(devicelist_mutex, "device_tracker register_phy_handler phy_view_map");
+            inserted = phy_view_map.try_emplace(phy_id, phy_view).second;
+        }
+
+        if (inserted) {
             add_view(phy_view);
         }
     }
@@ -1249,7 +1377,8 @@ void device_tracker::update_location_set(const std::shared_ptr<kis_tracked_locat
     if (loc->get_last_location_time() != Globalreg::globalreg->last_tv_sec) {
         loc->set_last_location_time(Globalreg::globalreg->last_tv_sec);
 
-        loc->add_loc_with_avg(gps.lat, gps.lon, gps.alt, gps.fix, gps.speed, gps.heading);
+        loc->add_loc_with_avg(gps.lat, gps.lon, gps.alt, gps.fix, gps.speed, gps.heading_if_valid(),
+                gps.tv.tv_sec != 0 ? &gps.tv : &in_pack->ts);
 
         // Throttle history cloud to one update per second to prevent floods of
         // data from swamping the cloud
@@ -1265,7 +1394,8 @@ void device_tracker::update_location_set(const std::shared_ptr<kis_tracked_locat
             histloc->set_time_sec(in_pack->ts.tv_sec);
 
             if (in_pack->signal_info.data_ok) {
-                histloc->set_frequency(in_pack->signal_info.freq_khz);
+                if (freq_bounds::khz_valid(in_pack->signal_info.freq_khz))
+                    histloc->set_frequency(in_pack->signal_info.freq_khz);
                 if (in_pack->signal_info.signal_dbm != 0)
                     histloc->set_signal(in_pack->signal_info.signal_dbm);
                 else
@@ -1275,8 +1405,34 @@ void device_tracker::update_location_set(const std::shared_ptr<kis_tracked_locat
             get_cloud()->add_sample(histloc);
         }
     } else {
-        loc->add_loc(gps.lat, gps.lon, gps.alt, gps.fix, gps.speed, gps.heading);
+        loc->add_loc(gps.lat, gps.lon, gps.alt, gps.fix, gps.speed, gps.heading_if_valid(),
+                gps.tv.tv_sec != 0 ? &gps.tv : &in_pack->ts);
     }
+}
+
+void device_tracker::update_reported_location(const std::shared_ptr<kis_tracked_device_base>& device,
+        const std::string& kind, const std::shared_ptr<kis_packet>& in_pack) {
+    auto rt = range.load(std::memory_order_acquire);
+
+    if (rt != nullptr) {
+        // Where the device said it was before this packet, to check the new position by
+        double plat = 0, plon = 0;
+        time_t ptime = 0;
+        if (device->has_reported_location()) {
+            auto loc = device->get_reported_location();
+            if (loc->has_last_loc()) {
+                auto last = loc->get_last_loc();
+                plat = last->get_lat();
+                plon = last->get_lon();
+                ptime = last->has_time_sec() ? last->get_only_time_sec() : 0;
+            }
+        }
+
+        rt->add(kind, in_pack, in_pack->gps_info, in_pack->reported_gps, plat, plon, ptime);
+    }
+
+    update_location_set(device->get_reported_location(), in_pack->reported_gps, in_pack,
+            [&device]() { return device->get_reported_location_cloud(); });
 }
 
 std::shared_ptr<kis_tracked_device_base>
@@ -1293,7 +1449,7 @@ std::shared_ptr<kis_tracked_device_base>
             unsigned int in_flags, const std::string& in_basic_type, bool &new_device) {
     kis_device_lock dlg;
     auto device = update_common_device_impl(in_mac, in_phy, in_pack, in_flags, in_basic_type,
-            new_device, dlg);
+            new_device, dlg, nullptr);
     dlg.unlock();
 
     // Without a packet to carry the new device event, publish it now that the device is
@@ -1312,26 +1468,29 @@ std::shared_ptr<kis_tracked_device_base>
     device_tracker::update_common_device(const mac_addr& in_mac, kis_phy_handler *in_phy,
             const std::shared_ptr<kis_packet>& in_pack,
             unsigned int in_flags, const std::string& in_basic_type,
-            kis_device_lock& held_lock) {
+            kis_device_lock& held_lock, bool *freq_changed) {
     if (in_pack == nullptr)
         throw std::runtime_error("update_common_device with a held lock requires a packet");
 
     bool new_device;
     return update_common_device_impl(in_mac, in_phy, in_pack, in_flags, in_basic_type,
-            new_device, held_lock);
+            new_device, held_lock, freq_changed);
 }
 
 std::shared_ptr<kis_tracked_device_base>
     device_tracker::update_common_device_impl(const mac_addr& in_mac, kis_phy_handler *in_phy,
             const std::shared_ptr<kis_packet>& in_pack,
             unsigned int in_flags, const std::string& in_basic_type, bool &new_device,
-            kis_device_lock& dlg) {
+            kis_device_lock& dlg, bool *freq_changed) {
 
     // Find or create the device under the device list lock, then update it holding only
     // its own lock; a device expired in between is looked up (or created) again
     KIS_CHECK_NO_DEVICE_LOCKS("device_tracker update_common_device");
 
     new_device = false;
+
+    if (freq_changed != nullptr)
+        *freq_changed = false;
 
     std::shared_ptr<kis_tracked_device_base> device;
     device_key key(in_phy->fetch_phyname_hash(), in_mac);
@@ -1359,9 +1518,7 @@ std::shared_ptr<kis_tracked_device_base>
 
                 device = std::make_shared<kis_tracked_device_base>(device_builder.get());
 
-                // Device ID is the size of the vector so a new device always gets put
-                // in it's numbered slot
-                device->set_kis_internal_id(immutable_tracked_vec->size());
+                device->set_kis_internal_id(next_device_id++);
 
                 device->set_key(key);
 
@@ -1377,7 +1534,12 @@ std::shared_ptr<kis_tracked_device_base>
                 // Seen now, so the idle timer can't expire it before its first update
                 device->set_last_time(in_pack->ts.tv_sec);
 
-                device->set_tracker_type_string(get_cached_devicetype(in_basic_type));
+                {
+                    const auto nt = resolve_new_device_type(in_basic_type);
+                    device->set_simple_type(nt.simple);
+                    if (nt.display != nullptr)
+                        device->set_display_type(device_display_type{nt.display});
+                }
 
                 if (new_manuf != nullptr)
                     device->set_manuf(new_manuf);
@@ -1389,12 +1551,15 @@ std::shared_ptr<kis_tracked_device_base>
                     auto tagc = std::make_shared<tracker_element_string>();
                     tagc->set(t.second);
                     device->get_tag_map()->insert(t.first, tagc);
+
+                    if (t.first == baseline_tag)
+                        count_baseline(in_mac, true);
                 }
 
                 // Add it before releasing the list so other threads find this device
                 tracked_map[key] = device;
-                immutable_tracked_vec->push_back(device);
-                tracked_mac_multimap.insert(std::make_pair(in_mac, device));
+                tracked_mac_multimap.emplace(mac_index_key(in_mac), device);
+                phy_device_counts[in_phy->fetch_phy_id()]++;
 
                 new_device = true;
             }
@@ -1419,7 +1584,11 @@ std::shared_ptr<kis_tracked_device_base>
             continue;
         }
 
-        update_common_device_locked(device, in_mac, in_pack, in_flags, new_device);
+        const bool moved = update_common_device_locked(device, in_mac, in_pack, in_flags, new_device);
+
+        if (freq_changed != nullptr)
+            *freq_changed = moved;
+
         break;
     }
 
@@ -1434,10 +1603,92 @@ std::shared_ptr<kis_tracked_device_base>
     return device;
 }
 
-void device_tracker::update_common_device_locked(const std::shared_ptr<kis_tracked_device_base>& device,
+bool device_tracker::update_device_radio(const std::shared_ptr<kis_tracked_device_base>& device,
+        const std::shared_ptr<kis_packet>& in_pack, unsigned int in_flags) {
+    bool freq_changed = false;
+
+	if ((in_flags & UCD_UPDATE_FREQUENCIES)) {
+        bool set_channel = false;
+        bool set_freq = false;
+
+        if (in_pack->common_info.common_info_ok) {
+            if (!in_pack->common_info.channel.empty() && in_pack->common_info.channel != "0") {
+                set_channel = true;
+                device->set_channel(in_pack->common_info.channel);
+            }
+
+            // Any phy or source may hand over any value; the int cast needs it in range
+            if (freq_bounds::khz_valid(in_pack->common_info.freq_khz)) {
+                set_freq = true;
+                freq_changed = device->get_frequency() != in_pack->common_info.freq_khz;
+                device->set_frequency(in_pack->common_info.freq_khz);
+                device->inc_frequency_count((int) in_pack->common_info.freq_khz);
+            }
+        }
+
+        if (in_pack->signal_info.data_ok) {
+            if (set_channel == false && !in_pack->signal_info.channel.empty() && in_pack->signal_info.channel != "0") {
+                device->set_channel(in_pack->signal_info.channel);
+            }
+
+            if (set_freq == false && freq_bounds::khz_valid(in_pack->signal_info.freq_khz)) {
+                freq_changed = device->get_frequency() != in_pack->signal_info.freq_khz;
+                device->set_frequency(in_pack->signal_info.freq_khz);
+                device->inc_frequency_count((int) in_pack->signal_info.freq_khz);
+            }
+
+            // auto sc = std::make_shared<packinfo_sig_combo>(pack_l1info, pack_gpsinfo);
+            // device->get_signal_data()->append_signal(*sc, !ram_no_rrd, in_pack->ts.tv_sec);
+            device->get_signal_data()->append_signal(&in_pack->signal_info, &in_pack->gps_info,
+                    !ram_no_rrd, in_pack->ts.tv_sec, true);
+        }
+	}
+
+    if (((in_flags & UCD_UPDATE_LOCATION) ||
+         ((in_flags & UCD_UPDATE_EMPTY_LOCATION) && !device->has_location())) &&
+            in_pack->gps_info.gps_info_ok && (device_location_signal_threshold == 0 ||
+                !in_pack->signal_info.data_ok ||
+                in_pack->signal_info.signal_dbm >= device_location_signal_threshold)) {
+        update_location_set(device->get_location(), in_pack->gps_info, in_pack,
+                [&device]() { return device->get_location_cloud(); });
+    }
+
+    return freq_changed;
+}
+
+void device_tracker::update_device_seenby(const std::shared_ptr<kis_tracked_device_base>& device,
+        const std::shared_ptr<kis_packet>& in_pack, unsigned int in_flags) {
+    auto pack_datasrc = in_pack->fetch<packetchain_comp_datasource>(pack_comp_datasrc);
+
+	// Update seenby records for time, frequency, packets
+	if ((in_flags & UCD_UPDATE_SEENBY) && pack_datasrc != nullptr) {
+        double f = -1;
+
+        packinfo_sig_combo *sc = nullptr;
+
+        if (in_pack->signal_info.data_ok && freq_bounds::khz_valid(in_pack->signal_info.freq_khz))
+            f = in_pack->signal_info.freq_khz;
+
+        if (track_persource_history) {
+            // Only populate signal, frequency map, etc per-source if we're tracking that
+            // auto sc = std::make_shared<packinfo_sig_combo>(pack_l1info, pack_gpsinfo);
+            device->inc_seenby_count(pack_datasrc->ref_source, in_pack->ts.tv_sec, f,
+                    &in_pack->signal_info, &in_pack->gps_info, !ram_no_rrd);
+        } else {
+            device->inc_seenby_count(pack_datasrc->ref_source, in_pack->ts.tv_sec, 0, nullptr, false);
+        }
+
+        if (map_seenby_views && !(in_flags & UCD_UPDATE_DEFER_VIEWS))
+            update_packet_views(device);
+
+        if (sc != nullptr)
+            delete(sc);
+	}
+}
+
+bool device_tracker::update_common_device_locked(const std::shared_ptr<kis_tracked_device_base>& device,
         const mac_addr& in_mac, const std::shared_ptr<kis_packet>& in_pack,
         unsigned int in_flags, bool new_device) {
-    auto pack_datasrc = in_pack->fetch<packetchain_comp_datasource>(pack_comp_datasrc);
     auto pack_tags = in_pack->fetch<kis_devicetag_packetinfo>(pack_comp_devicetag);
 
     // Tag the packet with the base device
@@ -1457,7 +1708,7 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
     // Also keep them in macdevice_flagged_vec to send devicelost alerts
     unsigned int macdevice_conf = 0;
 
-    {
+    if (macdevice_alerts_active.load(std::memory_order_acquire)) {
         kis_lock_guard<kis_mutex> mlk(macdevice_mutex, "update_common_device macdevice");
         auto k = macdevice_alert_conf_map.find(device->get_macaddr());
         if (k != macdevice_alert_conf_map.end())
@@ -1478,8 +1729,8 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
                 }
 
                 auto alrt =
-                    fmt::format("Monitored device {} ({}) has been found.",
-                            device->get_macaddr(), device->get_commonname());
+                    censor::format("Monitored device {} ({}) has been found.",
+                            device->get_macaddr(), censor::name(device->get_commonname()));
                    alertracker->raise_alert(alert_macdevice_found_ref,
                            in_pack, netmac, device->get_macaddr(), dstmac, transmac,
                            device->get_channel(), alrt);
@@ -1493,6 +1744,7 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
 
     }
 
+    device->set_if_earlier_first_time(in_pack->ts.tv_sec);
     device->set_if_lt_last_time(in_pack->ts.tv_sec);
 
     if (in_flags & UCD_UPDATE_PACKETS) {
@@ -1537,80 +1789,15 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
         }
     }
 
-	if ((in_flags & UCD_UPDATE_FREQUENCIES)) {
-        bool set_channel = false;
-        bool set_freq = false;
-
-        if (in_pack->common_info.common_info_ok) {
-            if (!in_pack->common_info.channel.empty() && in_pack->common_info.channel != "0") {
-                set_channel = true;
-                device->set_channel(in_pack->common_info.channel);
-            }
-
-            if (in_pack->common_info.freq_khz != 0) {
-                set_freq = true;
-                device->set_frequency(in_pack->common_info.freq_khz);
-                device->inc_frequency_count((int) in_pack->common_info.freq_khz);
-            }
-        }
-
-        if (in_pack->signal_info.data_ok) {
-            if (set_channel == false && !in_pack->signal_info.channel.empty() && in_pack->signal_info.channel != "0") {
-                device->set_channel(in_pack->signal_info.channel);
-            }
-
-            if (set_freq == false && in_pack->signal_info.freq_khz != 0) {
-                device->set_frequency(in_pack->signal_info.freq_khz);
-                device->inc_frequency_count((int) in_pack->signal_info.freq_khz);
-            }
-
-            // auto sc = std::make_shared<packinfo_sig_combo>(pack_l1info, pack_gpsinfo);
-            // device->get_signal_data()->append_signal(*sc, !ram_no_rrd, in_pack->ts.tv_sec);
-            device->get_signal_data()->append_signal(&in_pack->signal_info, &in_pack->gps_info,
-                    !ram_no_rrd, in_pack->ts.tv_sec, true);
-        }
-	}
-
-    if (((in_flags & UCD_UPDATE_LOCATION) ||
-         ((in_flags & UCD_UPDATE_EMPTY_LOCATION) && !device->has_location())) &&
-            in_pack->gps_info.gps_info_ok && (device_location_signal_threshold == 0 ||
-                ( device_location_signal_threshold != 0 && in_pack->signal_info.data_ok &&
-                  in_pack->signal_info.signal_dbm >= device_location_signal_threshold))) {
-        update_location_set(device->get_location(), in_pack->gps_info, in_pack,
-                [&device]() { return device->get_location_cloud(); });
-    }
+    const bool freq_changed = update_device_radio(device, in_pack, in_flags);
 
     // The device's own position is good however weakly it was heard, so the
     // signal threshold doesn't apply
     if ((in_flags & UCD_UPDATE_REPORTED_LOCATION) && in_pack->reported_gps.gps_info_ok) {
-        update_location_set(device->get_reported_location(), in_pack->reported_gps, in_pack,
-                [&device]() { return device->get_reported_location_cloud(); });
+        update_reported_location(device, device->get_phyname(), in_pack);
     }
 
-	// Update seenby records for time, frequency, packets
-	if ((in_flags & UCD_UPDATE_SEENBY) && pack_datasrc != nullptr) {
-        double f = -1;
-
-        packinfo_sig_combo *sc = nullptr;
-
-        if (in_pack->signal_info.data_ok)
-            f = in_pack->signal_info.freq_khz;
-
-        if (track_persource_history) {
-            // Only populate signal, frequency map, etc per-source if we're tracking that
-            // auto sc = std::make_shared<packinfo_sig_combo>(pack_l1info, pack_gpsinfo);
-            device->inc_seenby_count(pack_datasrc->ref_source, in_pack->ts.tv_sec, f,
-                    &in_pack->signal_info, &in_pack->gps_info, !ram_no_rrd);
-        } else {
-            device->inc_seenby_count(pack_datasrc->ref_source, in_pack->ts.tv_sec, 0, nullptr, false);
-        }
-
-        if (map_seenby_views)
-            update_view_device(device);
-
-        if (sc != nullptr)
-            delete(sc);
-	}
+    update_device_seenby(device, in_pack, in_flags);
 
     if (in_pack->common_info.common_info_ok)
         device->add_basic_crypt(in_pack->common_info.basic_crypt_set);
@@ -1620,6 +1807,8 @@ void device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
             set_device_tag(device, i.first, i.second);
         }
     }
+
+    return freq_changed;
 }
 
 // Sort based on internal kismet ID
@@ -1646,58 +1835,12 @@ std::shared_ptr<tracker_element_vector> device_tracker::do_readonly_device_work(
 // seen devices
 void device_tracker::timetracker_event(int eventid) {
     if (eventid == device_idle_timer) {
-        kis_lock_guard<kis_mutex> lk(get_devicelist_mutex(), "device_tracker timetracker_event device_idle_timer");
+        const time_t ts_now = Globalreg::globalreg->last_tv_sec;
 
-        time_t ts_now = Globalreg::globalreg->last_tv_sec;
-        bool purged = false;
-
-        // Reset the smart pointer of any devices we're dropping from the device list
-        for (size_t pi = 0; pi < immutable_tracked_vec->size(); pi++) {
-            auto d = std::static_pointer_cast<kis_tracked_device_base>(*(immutable_tracked_vec->begin() + pi));
-
-            if (d == nullptr)
-                continue;
-
-            {
-                kis_device_lock dlk(d, false);
-
-                if (ts_now - d->get_last_time() <= device_idle_expiration ||
-                        (d->get_packets() >= device_idle_min_packets && device_idle_min_packets > 0))
-                    continue;
-
-                // Mark it under its own lock so anything holding a stale reference looks
-                // it up again instead of updating a device we no longer track
-                d->set_removed();
-            }
-
-            {
-                device_itr mi = tracked_map.find(d->get_key());
-                if (mi != tracked_map.end())
-                    tracked_map.erase(mi);
-
-                // Erase it from the multimap
-                auto mmp = tracked_mac_multimap.equal_range(d->get_macaddr());
-
-                for (auto mmpi = mmp.first; mmpi != mmp.second; ++mmpi) {
-                    if (mmpi->second->get_key() == d->get_key()) {
-                        tracked_mac_multimap.erase(mmpi);
-                        break;
-                    }
-                }
-
-                // Forget it from any views
-                remove_view_device(d);
-
-                // Forget the immutable vec pointer to it
-                (immutable_tracked_vec->begin() + pi)->reset();
-
-                purged = true;
-
-            }
-        }
-
-        if (purged)
-            update_full_refresh();
+        expire_devices([this, ts_now](kis_tracked_device_base& d) {
+                return ts_now - d.get_last_time() > device_idle_expiration &&
+                    (device_idle_min_packets == 0 || d.get_packets() < device_idle_min_packets);
+            });
 
     } else if (eventid == max_devices_timer) {
         kis_lock_guard<kis_mutex> lk(get_devicelist_mutex(), "device_tracker timetracker_event max_devices_timer");
@@ -1715,12 +1858,7 @@ void device_tracker::timetracker_event(int eventid) {
         std::vector<std::pair<time_t, std::shared_ptr<kis_tracked_device_base>>> by_time;
         by_time.reserve(tracked_map.size());
 
-        for (const auto& i : *immutable_tracked_vec) {
-            auto d = std::static_pointer_cast<kis_tracked_device_base>(i);
-
-            if (d == nullptr)
-                continue;
-
+        for (const auto& [k, d] : tracked_map) {
             kis_device_lock dlk(d, true);
             by_time.emplace_back(d->get_last_time(), d);
         }
@@ -1745,34 +1883,127 @@ void device_tracker::timetracker_event(int eventid) {
             {
                 kis_device_lock dlk(d, false);
                 d->set_removed();
+
+                if (d->has_tag_map() && d->get_tag_map()->find(baseline_tag) != d->get_tag_map()->end())
+                    count_baseline(d->get_macaddr(), false);
             }
 
-            device_itr mi = tracked_map.find(d->get_key());
-            if (mi != tracked_map.end())
-                tracked_map.erase(mi);
-
-            // Erase it from the multimap
-            auto mmp = tracked_mac_multimap.equal_range(d->get_macaddr());
-
-            for (auto mmpi = mmp.first; mmpi != mmp.second; ++mmpi) {
-                if (mmpi->second->get_key() == d->get_key()) {
-                    tracked_mac_multimap.erase(mmpi);
-                    break;
-                }
-            }
-
-            // Forget it from any views
-            remove_view_device(d);
-
-            // Forget it from the immutable vec, but keep its
-            // position; we need to have vecpos = devid
-            (immutable_tracked_vec->begin() + d->get_kis_internal_id())->reset();
+            forget_device(d);
         }
 
         // Do an update since we're trimming something
         update_full_refresh();
 
 	}
+}
+
+void device_tracker::forget_device(const std::shared_ptr<kis_tracked_device_base>& d) {
+    device_itr mi = tracked_map.find(d->get_key());
+    if (mi != tracked_map.end()) {
+        tracked_map.erase(mi);
+
+        auto ci = phy_device_counts.find(d->get_phyid());
+        if (ci != phy_device_counts.end() && ci->second > 0)
+            ci->second--;
+    }
+
+    auto mmp = tracked_mac_multimap.equal_range(mac_index_key(d->get_macaddr()));
+
+    for (auto mmpi = mmp.first; mmpi != mmp.second; ++mmpi) {
+        if (mmpi->second->get_key() == d->get_key()) {
+            tracked_mac_multimap.erase(mmpi);
+            break;
+        }
+    }
+
+    remove_view_device(d);
+
+    if (!removed_hooks.empty())
+        for (const auto& [id, hook] : removed_hooks)
+            hook(*d);
+}
+
+unsigned long device_tracker::add_removed_hook(removed_hook_t hook) {
+    kis_lock_guard<kis_mutex> lk(get_devicelist_mutex(), "device_tracker add_removed_hook");
+    const auto id = next_removed_hook_id++;
+    removed_hooks.emplace_back(id, std::move(hook));
+    return id;
+}
+
+void device_tracker::remove_removed_hook(unsigned long id) {
+    kis_lock_guard<kis_mutex> lk(get_devicelist_mutex(), "device_tracker remove_removed_hook");
+    std::erase_if(removed_hooks, [id](const auto& h) { return h.first == id; });
+}
+
+size_t device_tracker::expire_devices(const std::function<bool(kis_tracked_device_base&)>& pred) {
+    kis_lock_guard<kis_mutex> lk(get_devicelist_mutex(), "device_tracker expire_devices");
+
+    // Pick under each device's lock, then forget them; the map can't change mid-walk
+    std::vector<std::shared_ptr<kis_tracked_device_base>> drop;
+
+    for (const auto& [k, d] : tracked_map) {
+        kis_device_lock dlk(d, false);
+
+        if (d->get_removed() || !pred(*d))
+            continue;
+
+        // Marked under its own lock so anything holding a stale reference looks it up
+        // again instead of updating a device we no longer track
+        d->set_removed();
+
+        if (d->has_tag_map() && d->get_tag_map()->find(baseline_tag) != d->get_tag_map()->end())
+            count_baseline(d->get_macaddr(), false);
+
+        drop.push_back(d);
+    }
+
+    for (const auto& d : drop)
+        forget_device(d);
+
+    if (!drop.empty())
+        update_full_refresh();
+
+    return drop.size();
+}
+
+bool device_tracker::expire_device(const device_key& key,
+        const std::function<bool(kis_tracked_device_base&)>& pred) {
+    KIS_CHECK_NO_DEVICE_LOCKS("device_tracker expire_device");
+    kis_lock_guard<kis_mutex> lk(get_devicelist_mutex(), "device_tracker expire_device");
+
+    auto mi = tracked_map.find(key);
+    if (mi == tracked_map.end())
+        return false;
+
+    auto d = mi->second;
+
+    {
+        kis_device_lock dlk(d, false);
+
+        if (d->get_removed() || !pred(*d))
+            return false;
+
+        d->set_removed();
+
+        if (d->has_tag_map() && d->get_tag_map()->find(baseline_tag) != d->get_tag_map()->end())
+            count_baseline(d->get_macaddr(), false);
+    }
+
+    forget_device(d);
+    update_full_refresh();
+
+    return true;
+}
+
+bool device_tracker::has_saved_tag(kis_tracked_device_base *dev) {
+    if (!dev->has_tag_map())
+        return false;
+
+    for (const auto& t : *dev->get_tag_map())
+        if (!tag_is_ephemeral(dev, t.first))
+            return true;
+
+    return false;
 }
 
 void device_tracker::usage(const char *name __attribute__((unused))) {
@@ -1873,20 +2104,23 @@ void device_tracker::add_device(std::shared_ptr<kis_tracked_device_base> device)
     kis_lock_guard<kis_mutex> lk(get_devicelist_mutex(), "device_tracker add_device");
 
     if (fetch_device_nr(device->get_key()) != NULL) {
-        _MSG("device_tracker tried to add device " + device->get_macaddr().mac_to_string() +
-                " which already exists", MSGFLAG_ERROR);
+        _MSG(censor::format("device_tracker tried to add device {} which already exists",
+                    device->get_macaddr()), MSGFLAG_ERROR);
         return;
     }
 
-    // Device ID is the size of the vector so a new device always gets put
-    // in it's numbered slot
-    device->set_kis_internal_id(immutable_tracked_vec->size());
+    device->set_kis_internal_id(next_device_id++);
 
     tracked_map[device->get_key()] = device;
-    immutable_tracked_vec->push_back(device);
+    phy_device_counts[device->get_phyid()]++;
 
-    auto mm_pair = std::make_pair(device->get_macaddr(), device);
-    tracked_mac_multimap.emplace(mm_pair);
+    tracked_mac_multimap.emplace(mac_index_key(device->get_macaddr()), device);
+
+    // Modified before it was listed, so its queued key couldn't be found
+    if (device->mod_queued.load(std::memory_order_acquire) & rules_bit) {
+        std::lock_guard<std::mutex> qlk(mod_queue_mutex);
+        mod_queue.push_back(device->get_key());
+    }
 }
 
 bool device_tracker::add_view(std::shared_ptr<device_tracker_view> in_view) {
@@ -1901,10 +2135,16 @@ bool device_tracker::add_view(std::shared_ptr<device_tracker_view> in_view) {
     view_vec->push_back(in_view);
     rebuild_view_snapshot();
 
-    for (const auto& i : *immutable_tracked_vec) {
-        auto di = std::static_pointer_cast<kis_tracked_device_base>(i);
-        in_view->new_device(di);
-    }
+    // In creation order, as views list devices
+    std::vector<std::shared_ptr<kis_tracked_device_base>> devs;
+    devs.reserve(tracked_map.size());
+    for (const auto& [k, d] : tracked_map)
+        devs.push_back(d);
+
+    std::sort(devs.begin(), devs.end(), devicetracker_sort_internal_id);
+
+    for (const auto& d : devs)
+        in_view->new_device(d);
 
     return true;
 }
@@ -1927,7 +2167,7 @@ void device_tracker::new_view_device(std::shared_ptr<kis_tracked_device_base> in
     const auto views = get_view_snapshot();
 
     for (const auto& i : *views) {
-        auto vi = dynamic_cast<device_tracker_view *>(i.get());
+        auto vi = static_cast<device_tracker_view *>(i.get());
         vi->new_device(in_device);
     }
 }
@@ -1937,9 +2177,26 @@ void device_tracker::update_view_device(std::shared_ptr<kis_tracked_device_base>
     const auto views = get_view_snapshot();
 
     for (const auto& i : *views) {
-        auto vi = dynamic_cast<device_tracker_view *>(i.get());
+        auto vi = static_cast<device_tracker_view *>(i.get());
         vi->update_device(in_device);
     }
+}
+
+void device_tracker::update_packet_views(const std::shared_ptr<kis_tracked_device_base>& device) {
+    if (device->view_membership_changed.load(std::memory_order_acquire) &&
+            device->view_membership_changed.exchange(false, std::memory_order_acq_rel)) {
+        try {
+            update_view_device(device);
+        } catch (...) {
+            device->view_membership_changed.store(true, std::memory_order_release);
+            throw;
+        }
+        return;
+    }
+
+    const auto views = get_view_snapshot(false);
+    for (const auto& i : *views)
+        static_cast<device_tracker_view *>(i.get())->update_device(device);
 }
 
 void device_tracker::remove_view_device(std::shared_ptr<kis_tracked_device_base> in_device) {
@@ -1947,7 +2204,7 @@ void device_tracker::remove_view_device(std::shared_ptr<kis_tracked_device_base>
     const auto views = get_view_snapshot();
 
     for (const auto& i : *views) {
-        auto vi = dynamic_cast<device_tracker_view *>(i.get());
+        auto vi = static_cast<device_tracker_view *>(i.get());
         vi->remove_device(in_device);
     }
 }
@@ -1962,6 +2219,76 @@ std::shared_ptr<device_tracker_view> device_tracker::get_phy_view(int in_phyid) 
     return nullptr;
 }
 
+std::shared_ptr<device_tracker_view> device_tracker::get_all_view() {
+    kis_lock_guard<kis_mutex> lk(devicelist_mutex, "device_tracker get_all_view");
+    return all_view;
+}
+
+size_t device_tracker::count_phy_devices(int in_phyid) {
+    kis_lock_guard<kis_mutex> lk(get_devicelist_mutex(), "device_tracker count_phy_devices");
+
+    auto ci = phy_device_counts.find(in_phyid);
+    if (ci != phy_device_counts.end())
+        return ci->second;
+
+    return 0;
+}
+
+void device_tracker::record_view_change(kis_tracked_device_base& device) {
+    std::lock_guard<std::mutex> lk(mod_queue_mutex);
+    auto mask = kis_device_mod_mask.load(std::memory_order_relaxed) & (channel_bit | log_bit);
+    device.mod_queued.fetch_or(mask, std::memory_order_relaxed);
+    queue_periodic(device, mask);
+}
+
+device_tracker::periodic_snapshot device_tracker::take_periodic_changes(periodic_reader reader, bool force_full) {
+    KIS_CHECK_NO_DEVICE_LOCKS("device_tracker take_periodic_changes");
+    periodic_snapshot result;
+    std::vector<device_key> keys;
+    const auto bit = static_cast<uint8_t>(reader);
+
+    // Same order as set_present. Pin view slots only while copying pointers,
+    // and never take a device lock here. A writer racing the bit clear is
+    // either visible under the later device lock or queued for the next pass.
+    kis_view_lock vlk(all_view->view_mutex, true);
+    {
+        std::lock_guard<std::mutex> lk(mod_queue_mutex);
+        kis_device_mod_mask.fetch_or(bit, std::memory_order_release);
+        auto& queue = reader == periodic_reader::channels ? channel_queue : log_queue;
+        result.full = queue.take(keys) || force_full;
+    }
+
+    auto append = [&](const shared_tracker_element& element) {
+        auto dev = std::static_pointer_cast<kis_tracked_device_base>(element);
+        dev->mod_queued.fetch_and(~bit, std::memory_order_relaxed);
+        result.devices.push_back(std::move(dev));
+    };
+
+    if (result.full) {
+        result.devices.reserve(all_view->device_presence_map.size());
+        for (const auto& element : *all_view->device_list)
+            if (element != nullptr)
+                append(element);
+    } else {
+        // Keep view order and collapse repeated departures and joins.
+        std::vector<uint32_t> slots;
+        slots.reserve(keys.size());
+        for (const auto& key : keys) {
+            auto it = all_view->device_presence_map.find(key);
+            if (it != all_view->device_presence_map.end())
+                slots.push_back(it->second.slot);
+            else if (reader == periodic_reader::channels)
+                result.removed.push_back(key);
+        }
+        std::sort(slots.begin(), slots.end());
+        auto end = std::unique(slots.begin(), slots.end());
+        result.devices.reserve(end - slots.begin());
+        for (auto it = slots.begin(); it != end; ++it)
+            append((*all_view->device_list)[*it]);
+    }
+    return result;
+}
+
 void device_tracker::databaselog_write_devices() {
     auto dbf = Globalreg::fetch_global_as<kis_database_logfile>();
 
@@ -1971,32 +2298,53 @@ void device_tracker::databaselog_write_devices() {
     if (!dbf->is_enabled())
         return;
 
-    device_tracker_view_function_worker worker([this, dbf](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
-            if (dev->get_mod_time() >= last_database_logged) {
-                dbf->log_device(dev);
-            }
+    std::lock_guard<std::mutex> pass_lk(databaselog_pass_mutex);
 
+    const time_t since = last_database_logged;
+
+    const time_t log_time = Globalreg::globalreg->last_tv_sec;
+    databaselog_logging = true;
+    try {
+        auto changes = take_periodic_changes(periodic_reader::database);
+        for (const auto& dev : changes.devices) {
+            kis_device_lock dlk(dev, false);
+            if (dev->get_mod_time() >= since)
+                dbf->log_device(dev);
+
+            // The next pass includes the second this pass started in.
+            if (dev->get_mod_time() >= log_time) {
+                std::lock_guard<std::mutex> lk(mod_queue_mutex);
+                if (!(dev->mod_queued.fetch_or(log_bit, std::memory_order_relaxed) & log_bit))
+                    log_queue.push(dev->get_key());
+            }
+        }
+        if (log_time < since) {
+            // Previously skipped records may now qualify on the next pass.
+            std::lock_guard<std::mutex> lk(mod_queue_mutex);
+            log_queue.invalidate();
+        }
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(mod_queue_mutex);
+        log_queue.invalidate();
+        databaselog_logging = false;
+        throw;
+    }
+    databaselog_logging = false;
+    last_database_logged = log_time;
+}
+
+void device_tracker::databaselog_write_all_devices() {
+    auto dbf = Globalreg::fetch_global_as<kis_database_logfile>();
+
+    if (dbf == nullptr || !dbf->is_enabled())
+        return;
+
+    device_tracker_view_function_worker worker([dbf](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
+            dbf->log_device(dev);
             return false;
         });
 
-    // Remember the time BEFORE we spend time looking at all the devices
-    uint64_t log_time = Globalreg::globalreg->last_tv_sec;
-
-    // _MSG_DEBUG("starting database log at {}", log_time);
-
-    databaselog_logging = true;
-
-    // _MSG_DEBUG("got devicelist lock at {}", (uint64_t) Globalreg::globalreg->last_tv_sec);
-
     do_device_work(worker);
-
-    // _MSG_DEBUG("finished database log at {}", (uint64_t) Globalreg::globalreg->last_tv_sec);
-
-    databaselog_logging = false;
-
-    // Then update the log; we might catch a few high-change devices twice, but this is
-    // safer by far
-    last_database_logged = log_time;
 }
 
 sqlite3_stmt *device_tracker::get_stored_stmt(sqlite3_stmt*& stmt, const char *sql) {
@@ -2108,6 +2456,14 @@ void device_tracker::lookup_stored_tags(const std::string& keystring, stored_dev
     sqlite3_clear_bindings(stmt);
 }
 
+// Device rules see a name or tag change at once, so the views it moves the device between
+// update without waiting for the next rules pass
+void device_tracker::recheck_rules(std::shared_ptr<kis_tracked_device_base> in_dev) {
+    auto rules = Globalreg::fetch_global_as<device_rules>();
+    if (rules != nullptr)
+        rules->check_device(in_dev);
+}
+
 void device_tracker::set_device_user_name(std::shared_ptr<kis_tracked_device_base> in_dev,
         const std::string& in_username) {
 
@@ -2163,130 +2519,251 @@ void device_tracker::set_device_user_name(std::shared_ptr<kis_tracked_device_bas
     return;
 }
 
-void device_tracker::set_device_tag(std::shared_ptr<kis_tracked_device_base> in_dev,
-        const std::string& in_tag, const std::string& in_content) {
+bool device_tracker::tag_is_ephemeral(kis_tracked_device_base *dev, const std::string& tag) {
+    auto eph = dev->get_sub_as<tracker_element_vector_string>(ephemeral_tags_id);
+    if (eph == nullptr)
+        return false;
+    return std::find(eph->begin(), eph->end(), tag) != eph->end();
+}
+
+void device_tracker::mark_ephemeral(kis_tracked_device_base *dev, const std::string& tag, bool ephemeral) {
+    auto eph = dev->get_sub_as<tracker_element_vector_string>(ephemeral_tags_id);
+
+    if (ephemeral) {
+        if (eph == nullptr) {
+            eph = Globalreg::globalreg->entrytracker->get_shared_instance_as<tracker_element_vector_string>(ephemeral_tags_id);
+            dev->insert(eph);
+        }
+        if (std::find(eph->begin(), eph->end(), tag) == eph->end())
+            eph->push_back(tag);
+        return;
+    }
+
+    if (eph == nullptr)
+        return;
+
+    auto i = std::find(eph->begin(), eph->end(), tag);
+    if (i != eph->end())
+        eph->erase(i);
+
+    // Devices without ephemeral tags carry no list
+    if (eph->empty())
+        dev->erase(eph);
+}
+
+device_tracker::tag_result device_tracker::set_tag_memory(const std::shared_ptr<kis_tracked_device_base>& in_dev,
+        const std::string& in_tag, const std::string& in_content, bool ephemeral) {
 
     auto e = std::make_shared<tracker_element_string>();
     e->set(in_content);
 
-    {
-        kis_device_lock dlk(in_dev, false);
+    kis_device_lock dlk(in_dev, false);
 
-        auto sm = in_dev->get_tag_map();
+    auto sm = in_dev->get_tag_map();
 
-        auto t = sm->find(in_tag);
-        if (t != sm->end()) {
-            t->second = e;
-        } else {
-            sm->insert(in_tag, e);
-        }
+    auto t = sm->find(in_tag);
+    const bool was_ephemeral = t != sm->end() && tag_is_ephemeral(in_dev.get(), in_tag);
 
-        // A tag change is new device state; let last-time clients see it
-        in_dev->update_modtime();
+    if (ephemeral && t != sm->end() && !was_ephemeral)
+        return tag_result::refused;
+
+    if (t != sm->end()) {
+        t->second = e;
+    } else {
+        sm->insert(in_tag, e);
+
+        // A device already dropped from the list isn't counted again
+        if (in_tag == baseline_tag && !in_dev->get_removed())
+            count_baseline(in_dev->get_macaddr(), true);
     }
 
+    if (ephemeral != was_ephemeral)
+        mark_ephemeral(in_dev.get(), in_tag, ephemeral);
+
+    // A tag change is new device state; let last-time clients see it
+    in_dev->update_modtime();
+
+    return ephemeral ? tag_result::memory : tag_result::save;
+}
+
+device_tracker::tag_result device_tracker::remove_tag_memory(const std::shared_ptr<kis_tracked_device_base>& in_dev,
+        const std::string& in_tag) {
+
+    kis_device_lock dlk(in_dev, false);
+
+    auto sm = in_dev->get_tag_map();
+
+    auto t = sm->find(in_tag);
+    if (t == sm->end())
+        return tag_result::refused;
+
+    sm->erase(t);
+
+    if (in_tag == baseline_tag && !in_dev->get_removed())
+        count_baseline(in_dev->get_macaddr(), false);
+
+    const bool was_ephemeral = tag_is_ephemeral(in_dev.get(), in_tag);
+    if (was_ephemeral)
+        mark_ephemeral(in_dev.get(), in_tag, false);
+
+    // A tag change is new device state; let last-time clients see it
+    in_dev->update_modtime();
+
+    return was_ephemeral ? tag_result::memory : tag_result::save;
+}
+
+void device_tracker::write_tags(const std::vector<tag_write>& writes) {
+    if (writes.empty())
+        return;
+
     if (!database_valid()) {
-        _MSG("Unable to store device name to permanent storage, the database connection "
+        _MSG("Unable to store device tags to permanent storage, the database connection "
                 "is not available", MSGFLAG_ERROR);
         return;
     }
 
-    std::string sql;
+    kis_lock_guard<kis_mutex> lk(ds_mutex, "device_tracker write_tags");
 
-    int r;
-    sqlite3_stmt *stmt = NULL;
-    const char *pz = NULL;
+    sqlite3_stmt *ins = nullptr, *del = nullptr;
+    const char *pz = nullptr;
 
-    std::string keystring = in_dev->get_key().as_string();
+    static constexpr const char *ins_sql =
+        "INSERT INTO device_tags (key, tag, content) VALUES (?, ?, ?)";
+    static constexpr const char *del_sql =
+        "DELETE FROM device_tags WHERE key = ? AND tag = ?";
 
-    sql =
-        "INSERT INTO device_tags "
-        "(key, tag, content) "
-        "VALUES (?, ?, ?)";
-
-    r = sqlite3_prepare(db, sql.c_str(), sql.length(), &stmt, &pz);
-
-    if (r != SQLITE_OK) {
-        _MSG("device_tracker unable to prepare database insert for device tags in " +
+    if (sqlite3_prepare_v2(db, ins_sql, -1, &ins, &pz) != SQLITE_OK ||
+            sqlite3_prepare_v2(db, del_sql, -1, &del, &pz) != SQLITE_OK) {
+        _MSG("device_tracker unable to prepare database writes for device tags in " +
                 ds_dbfile + ":" + std::string(sqlite3_errmsg(db)), MSGFLAG_ERROR);
+        sqlite3_finalize(ins);
+        sqlite3_finalize(del);
         return;
     }
 
-    sqlite3_reset(stmt);
+    // Several writes go in one transaction, so a baseline pass costs one sync
+    const bool batch = writes.size() > 1;
+    if (batch)
+        sqlite3_exec(db, "BEGIN TRANSACTION", nullptr, nullptr, nullptr);
 
-    sqlite3_bind_text(stmt, 1, keystring.c_str(), keystring.length(), 0);
-    sqlite3_bind_text(stmt, 2, in_tag.c_str(), in_tag.length(), 0);
-    sqlite3_bind_text(stmt, 3, in_content.c_str(), in_content.length(), 0);
-
-    // Only lock the database while we're inserting
-    {
-        kis_lock_guard<kis_mutex> lk(ds_mutex);
+    for (const auto& w : writes) {
+        auto stmt = w.remove ? del : ins;
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+        sqlite3_bind_text(stmt, 1, w.key.c_str(), w.key.length(), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, w.tag.c_str(), w.tag.length(), SQLITE_TRANSIENT);
+        if (!w.remove)
+            sqlite3_bind_text(stmt, 3, w.content.c_str(), w.content.length(), SQLITE_TRANSIENT);
         sqlite3_step(stmt);
     }
 
-    sqlite3_finalize(stmt);
+    if (batch)
+        sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
 
-    return;
+    sqlite3_finalize(ins);
+    sqlite3_finalize(del);
+}
+
+bool device_tracker::set_device_tag(std::shared_ptr<kis_tracked_device_base> in_dev,
+        const std::string& in_tag, const std::string& in_content, bool ephemeral) {
+    const auto r = set_tag_memory(in_dev, in_tag, in_content, ephemeral);
+
+    if (r == tag_result::save)
+        write_tags({{in_dev->get_key().as_string(), in_tag, in_content, false}});
+
+    return r != tag_result::refused;
+}
+
+void device_tracker::apply_tag_ops(const std::vector<tag_op>& ops, std::vector<uint8_t> *applied) {
+    KIS_CHECK_NO_DEVICE_LOCKS("device_tracker apply_tag_ops");
+
+    std::vector<tag_write> writes;
+
+    if (applied != nullptr)
+        applied->assign(ops.size(), 0);
+
+    for (size_t i = 0; i < ops.size(); i++) {
+        const auto& op = ops[i];
+
+        const auto r = op.remove ? remove_tag_memory(op.dev, op.tag) :
+            set_tag_memory(op.dev, op.tag, op.content, op.ephemeral);
+
+        if (r == tag_result::refused)
+            continue;
+        if (applied != nullptr)
+            (*applied)[i] = 1;
+        if (r == tag_result::save)
+            writes.push_back({op.dev->get_key().as_string(), op.tag, op.content, op.remove});
+    }
+
+    write_tags(writes);
+}
+
+void device_tracker::enable_modified_queue(bool enable) {
+    std::lock_guard<std::mutex> lk(mod_queue_mutex);
+    if (enable) {
+        kis_device_mod_mask.fetch_or(rules_bit, std::memory_order_release);
+    } else {
+        kis_device_mod_mask.fetch_and(~rules_bit, std::memory_order_release);
+        mod_queue.clear();
+        mod_queue.shrink_to_fit();
+    }
+}
+
+void device_tracker::take_modified(std::vector<std::shared_ptr<kis_tracked_device_base>>& out) {
+    KIS_CHECK_NO_DEVICE_LOCKS("device_tracker take_modified");
+
+    std::vector<device_key> keys;
+    {
+        std::lock_guard<std::mutex> lk(mod_queue_mutex);
+        keys.swap(mod_queue);
+    }
+
+    if (keys.empty())
+        return;
+
+    kis_lock_guard<kis_mutex> lk(get_devicelist_mutex(), "device_tracker take_modified");
+
+    out.reserve(out.size() + keys.size());
+
+    // A key queued twice, or for a device removed and made again, is only returned while
+    // that device is still marked
+    for (const auto& k : keys) {
+        auto d = fetch_device_nr(k);
+        if (d != nullptr && (d->mod_queued.fetch_and(~rules_bit, std::memory_order_acq_rel) & rules_bit))
+            out.push_back(d);
+    }
+}
+
+bool device_tracker::mac_in_baseline(uint64_t mac) {
+    kis_lock_guard<kis_mutex> lk(baseline_mac_mutex, "device_tracker mac_in_baseline");
+    return baseline_macs.find(mac) != baseline_macs.end();
+}
+
+void device_tracker::count_baseline(const mac_addr& mac, bool add) {
+    kis_lock_guard<kis_mutex> lk(baseline_mac_mutex, "device_tracker count_baseline");
+
+    if (add) {
+        baseline_macs[mac.longmac]++;
+        return;
+    }
+
+    auto i = baseline_macs.find(mac.longmac);
+    if (i == baseline_macs.end())
+        return;
+    if (--i->second == 0)
+        baseline_macs.erase(i);
 }
 
 bool device_tracker::remove_device_tag(std::shared_ptr<kis_tracked_device_base> in_dev,
         const std::string& in_tag) {
 
-    {
-        kis_device_lock dlk(in_dev, false);
+    const auto r = remove_tag_memory(in_dev, in_tag);
 
-        auto sm = in_dev->get_tag_map();
+    if (r == tag_result::save)
+        write_tags({{in_dev->get_key().as_string(), in_tag, std::string(), true}});
 
-        auto t = sm->find(in_tag);
-        if (t == sm->end())
-            return false;
-
-        sm->erase(t);
-
-        // A tag change is new device state; let last-time clients see it
-        in_dev->update_modtime();
-    }
-
-    if (!database_valid()) {
-        _MSG("Unable to remove device tag from permanent storage, the database connection "
-                "is not available", MSGFLAG_ERROR);
-        return true;
-    }
-
-    std::string sql;
-
-    int r;
-    sqlite3_stmt *stmt = NULL;
-    const char *pz = NULL;
-
-    std::string keystring = in_dev->get_key().as_string();
-
-    sql =
-        "DELETE FROM device_tags "
-        "WHERE key = ? AND tag = ?";
-
-    r = sqlite3_prepare(db, sql.c_str(), sql.length(), &stmt, &pz);
-
-    if (r != SQLITE_OK) {
-        _MSG("device_tracker unable to prepare database delete for device tags in " +
-                ds_dbfile + ":" + std::string(sqlite3_errmsg(db)), MSGFLAG_ERROR);
-        return true;
-    }
-
-    sqlite3_reset(stmt);
-
-    sqlite3_bind_text(stmt, 1, keystring.c_str(), keystring.length(), 0);
-    sqlite3_bind_text(stmt, 2, in_tag.c_str(), in_tag.length(), 0);
-
-    // Only lock the database while we're deleting
-    {
-        kis_lock_guard<kis_mutex> lk(ds_mutex);
-        sqlite3_step(stmt);
-    }
-
-    sqlite3_finalize(stmt);
-
-    return true;
+    return r != tag_result::refused;
 }
 
 void device_tracker::handle_new_datasource_event(std::shared_ptr<eventbus_event> evt) {
@@ -2314,6 +2791,7 @@ void device_tracker::handle_new_datasource_event(std::shared_ptr<eventbus_event>
                         [source_key](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
                             return dev->get_seenby_map()->find(source_key) != dev->get_seenby_map()->end();
                         });
+            seenby_view->fixed_membership = true;
             seenby_view_map[source_uuid] = seenby_view;
             add_view(seenby_view);
         }
@@ -2329,21 +2807,65 @@ void device_tracker::handle_new_device_event(std::shared_ptr<eventbus_event> evt
     new_view_device(std::static_pointer_cast<kis_tracked_device_base>(device_k->second));
 }
 
-std::shared_ptr<tracker_element_string> device_tracker::get_cached_devicetype(const std::string& type) {
+device_simple_type device_tracker::get_cached_devicetype(const std::string& type) {
     kis_lock_guard<kis_mutex> lk(device_type_cache_mutex, "device_tracker get_cached_devicetype");
+    return get_cached_devicetype_nl(type);
+}
 
+device_simple_type device_tracker::get_cached_devicetype_nl(const std::string& type) {
     auto k = device_type_cache.find(type);
 
     if (k == device_type_cache.end()) {
         // Shared by every device of this type; give it the field id now so devices never
         // need to write it
-        auto r = std::make_shared<tracker_element_string>(type);
-        r->set_id(entrytracker->get_field_id("kismet.device.base.type"));
+        auto s = std::make_shared<tracker_element_string>(type);
+        s->set_id(entrytracker->get_field_id("kismet.device.base.simple_type"));
+        auto r = device_simple_type{s, get_cached_shown_type_nl(type)};
         device_type_cache[type] = r;
         return r;
     }
 
     return k->second;
+}
+
+std::shared_ptr<tracker_element_string> device_tracker::get_cached_shown_type_nl(const std::string& type) {
+    auto k = display_type_cache.find(type);
+
+    if (k == display_type_cache.end()) {
+        auto r = std::make_shared<tracker_element_string>(type);
+        r->set_id(entrytracker->get_field_id("kismet.device.base.type"));
+        display_type_cache[type] = r;
+        return r;
+    }
+
+    return k->second;
+}
+
+device_display_type device_tracker::get_cached_display_type(const std::string& display,
+        const std::string& simple) {
+    kis_lock_guard<kis_mutex> lk(device_type_cache_mutex, "device_tracker get_cached_display_type");
+
+    auto r = get_cached_shown_type_nl(display);
+
+    if (!simple.empty())
+        new_device_types[display] = new_device_type{get_cached_devicetype_nl(simple), r};
+
+    return device_display_type{r};
+}
+
+void device_tracker::register_type_alias(const std::string& name, const std::string& simple) {
+    kis_lock_guard<kis_mutex> lk(device_type_cache_mutex, "device_tracker register_type_alias");
+    new_device_types[name] = new_device_type{get_cached_devicetype_nl(simple), nullptr};
+}
+
+device_tracker::new_device_type device_tracker::resolve_new_device_type(const std::string& name) {
+    kis_lock_guard<kis_mutex> lk(device_type_cache_mutex, "device_tracker resolve_new_device_type");
+
+    auto k = new_device_types.find(name);
+    if (k != new_device_types.end())
+        return k->second;
+
+    return new_device_type{get_cached_devicetype_nl(name), nullptr};
 }
 
 std::shared_ptr<tracker_element_string> device_tracker::get_cached_phyname(const std::string& phyname) {

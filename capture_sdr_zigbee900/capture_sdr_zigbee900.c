@@ -63,20 +63,31 @@
 #include <rtl-sdr.h>
 
 #include "../capture_framework.h"
+#include "../capture_hwid_rtlsdr.h"
 #include "../config.h"
 
 #define LINKTYPE_IEEE802_15_4_NOFCS     230
-#define LINKTYPE_IEEE802_15_4           195
 
 #define ZIGBEE900_MIN_CHANNEL 1
 #define ZIGBEE900_MAX_CHANNEL 10
 
 /* Overridable via a "script=" source option; this default assumes the
  * script has been installed alongside the capture helper. */
-#define DEFAULT_SCRIPT_PATH "/usr/share/kismet/zigbee900/zigbee900_live_rx.py"
+#define DEFAULT_SCRIPT_PATH DATA_LOC "/kismet/zigbee900/zigbee900_live_rx.py"
+
+/* A source definition can come from any web admin, so running as root only the installed
+ * script runs; a setuid helper runs it as the user who launched the helper */
+static int zigbee900_script_allowed(char *msg) {
+    if (getuid() == 0) {
+        snprintf(msg, STATUS_MAX, "zigbee900sdr does not accept script= when running as root; "
+                "only the installed script (%s) is used", DEFAULT_SCRIPT_PATH);
+        return 0;
+    }
+
+    return 1;
+}
 
 #define MAX_PSDU_BYTES 127
-#define MAX_LINE_LEN (16 + MAX_PSDU_BYTES * 2 + 8)   /* "PSDU NN -NNN <hex>\n" plus slack */
 
 typedef struct {
     char *name;
@@ -322,6 +333,8 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
     }
 
     if ((placeholder_len = cf_find_flag(&placeholder, "script", definition)) > 0) {
+        if (!zigbee900_script_allowed(msg))
+            return 0;
         script_path = strndup(placeholder, placeholder_len);
     } else {
         script_path = strdup(DEFAULT_SCRIPT_PATH);
@@ -421,6 +434,10 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     have_device_strings =
         (rtlsdr_get_device_usb_strings(num_device, manuf_buf, product_buf, serial_buf) == 0);
 
+    /* Open only: zigbee900sdr can't list, but a running one marks the dongle's rtl rows in use */
+    if (have_device_strings)
+        (*ret_interface)->hw_id = cf_hwid_rtlsdr_dup((unsigned int) num_device);
+
     if ((placeholder_len = cf_find_flag(&placeholder, "name", definition)) > 0) {
         local900->name = strndup(placeholder, placeholder_len);
     } else {
@@ -428,6 +445,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     }
 
     if ((placeholder_len = cf_find_flag(&placeholder, "script", definition)) > 0) {
+        if (!zigbee900_script_allowed(msg))
+            return -1;
         local900->script_path = strndup(placeholder, placeholder_len);
     } else {
         local900->script_path = strdup(DEFAULT_SCRIPT_PATH);
@@ -523,11 +542,18 @@ int ipc_handle_rx(kis_capture_handler_t *caph, cf_ipc_t *ipc, uint32_t read_sz) 
 
     while (1) {
         newline = kis_simple_ringbuf_search_byte(ipc->in_ringbuf, '\n');
-        if (newline <= 0)
+        if (newline < 0)
             break;
 
-        peeked_sz = kis_simple_ringbuf_peek_zc(ipc->in_ringbuf, (void **) &buf, newline);
-        if (peeked_sz < (size_t) newline) {
+        /* skip blank lines */
+        if (newline == 0) {
+            kis_simple_ringbuf_read(ipc->in_ringbuf, NULL, 1);
+            continue;
+        }
+
+        /* peek the newline too, it becomes the terminator */
+        peeked_sz = kis_simple_ringbuf_peek_zc(ipc->in_ringbuf, (void **) &buf, newline + 1);
+        if (peeked_sz < (size_t) newline + 1) {
             kis_simple_ringbuf_peek_free(ipc->in_ringbuf, buf);
             break;
         }
@@ -536,7 +562,7 @@ int ipc_handle_rx(kis_capture_handler_t *caph, cf_ipc_t *ipc, uint32_t read_sz) 
 
         matched = 0;
         if (strncmp(buf, "PSDU ", 5) == 0) {
-            if (sscanf(buf + 5, "%u %d %127s", &line_channel, &line_rssi, hexbuf) == 3) {
+            if (sscanf(buf + 5, "%u %d %254s", &line_channel, &line_rssi, hexbuf) == 3) {
                 pkt_len = hex_decode(hexbuf, strlen(hexbuf), pkt, sizeof(pkt));
                 if (pkt_len > 0) {
                     struct cf_params_signal sig;
@@ -591,17 +617,30 @@ int ipc_handle_err(kis_capture_handler_t *caph, cf_ipc_t *ipc, uint32_t read_sz)
 
     while (1) {
         newline = kis_simple_ringbuf_search_byte(ipc->err_ringbuf, '\n');
-        if (newline <= 0)
+        if (newline < 0)
             break;
 
-        peeked_sz = kis_simple_ringbuf_peek_zc(ipc->err_ringbuf, (void **) &buf, newline);
-        if (peeked_sz < (size_t) newline) {
+        /* skip blank lines */
+        if (newline == 0) {
+            kis_simple_ringbuf_read(ipc->err_ringbuf, NULL, 1);
+            continue;
+        }
+
+        /* peek the newline too, it becomes the terminator */
+        peeked_sz = kis_simple_ringbuf_peek_zc(ipc->err_ringbuf, (void **) &buf, newline + 1);
+        if (peeked_sz < (size_t) newline + 1) {
             kis_simple_ringbuf_peek_free(ipc->err_ringbuf, buf);
             break;
         }
 
+        /* Decoder output is escaped and capped before it reaches the terminal */
         buf[newline] = '\0';
-        fprintf(stderr, "%s decoder stderr: %s\n", local900->name, buf);
+        flockfile(stderr);
+        cf_fputs_printable(stderr, local900->name, STATUS_MAX);
+        fputs(" decoder stderr: ", stderr);
+        cf_fputs_printable(stderr, buf, STATUS_MAX);
+        fputc('\n', stderr);
+        funlockfile(stderr);
         fflush(stderr);
 
         kis_simple_ringbuf_peek_free(ipc->err_ringbuf, buf);

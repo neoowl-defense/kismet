@@ -38,6 +38,9 @@ struct kis_simple_ringbuf {
     int mid_peek, mid_commit; /* Are we in a peek or reserve? */
     int free_peek, free_commit; /* Do we need to free the peek or reserved buffers */
 
+    void *reserve_data; /* Current reserve and its size; a commit can't exceed it */
+    size_t reserve_sz;
+
 #ifdef USE_MMAP_RBUF
     void *mmap_region0;
     void *mmap_region1;
@@ -129,13 +132,25 @@ size_t kis_simple_ringbuf_peek(kis_simple_ringbuf_t *ringbuf, void *ptr, size_t 
 /* Peeks at data, using a zero-copy method if possible.  Does NOT advance ringbuf
  * or consume data.
  *
- * Peeked data MUST BE 'returned' via kis_simple_ringbuf_peek_free.
+ * Peeked data MUST BE 'returned' via kis_simple_ringbuf_peek_free, also when
+ * fewer bytes than requested were peeked; until then every other peek_zc is
+ * refused.
+ *
+ * A peek that returns 0 (empty ring, refused because another peek is open, or
+ * a failed split-peek copy) sets *ptr to NULL and holds nothing.  peek_free
+ * ignores NULL, so every peek can be released unconditionally and releasing
+ * a refused one leaves the open peek to its owner.
  *
  * Returns amount peeked.
  */
 size_t kis_simple_ringbuf_peek_zc(kis_simple_ringbuf_t *ringbuf, void **ptr, size_t size);
 
-/* Frees peeked zc data.  Must be called after peeking.
+/* Peek the longest contiguous prefix of the queued bytes without copying.
+ * Release it with peek_free, just like peek_zc. */
+size_t kis_simple_ringbuf_peek_contiguous(kis_simple_ringbuf_t *ringbuf, void **ptr);
+
+/* Frees peeked zc data.  Must be called after peeking; a NULL ptr (from a
+ * 0-byte peek) is a no-op.
  *
  */
 void kis_simple_ringbuf_peek_free(kis_simple_ringbuf_t *ringbuf, void *ptr);

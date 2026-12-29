@@ -19,12 +19,14 @@
 #ifndef __DEVICETRACKER_COMPONENT_V2__
 #define __DEVICETRACKER_COMPONENT_V2__
 
+#include <compare>
 #include <string>
 
 #include <memory>
 #include <stdint.h>
 
 #include "fmt/base.h"
+#include "freq_bounds.h"
 #include "json_adapter_v2.h"
 #include "macaddr.h"
 #include "packet.h"
@@ -74,12 +76,17 @@ protected:
     uint64_t spkey_, dkey_;
     bool error_;
 
-    friend bool operator <(const device_key_v2& x, const device_key_v2& y);
-    friend bool operator ==(const device_key_v2& x, const device_key_v2& y);
+    friend bool operator==(const device_key_v2& x, const device_key_v2& y) {
+        return x.spkey_ == y.spkey_ && x.dkey_ == y.dkey_;
+    }
+
+    friend std::strong_ordering operator<=>(const device_key_v2& x, const device_key_v2& y) {
+        if (auto c = x.spkey_ <=> y.spkey_; c != 0)
+            return c;
+        return x.dkey_ <=> y.dkey_;
+    }
 };
 
-bool operator <(const device_key_v2& x, const device_key_v2& y);
-bool operator ==(const device_key_v2& x, const device_key_v2& y);
 std::ostream& operator<<(std::ostream& os, const device_key_v2& k);
 std::istream& operator>>(std::istream& is, device_key_v2& k);
 
@@ -193,6 +200,9 @@ public:
         datasource_ = datasource;
         first_time_ = time;
     }
+
+    const auto first_time() { return first_time_; }
+    const auto last_time() { return last_time_; }
 
     void inc_seenby(uint64_t frequency, uint64_t time, const kis_tracked_signal_data_v2& signal);
 
@@ -359,7 +369,7 @@ public:
     const auto first_time() { return first_time_; }
     template<typename T> void set_first_time(T time) { first_time_ = time; }
     template<typename T> void set_first_time_ifless(T time) {
-        if (time < first_time_) {
+        if (time != 0 && (first_time_ == 0 || static_cast<uint64_t>(time) < first_time_)) {
             first_time_ = time;
         }
     }
@@ -367,7 +377,7 @@ public:
     const auto last_time() { return last_time_; }
     template<typename T> void set_last_time(T time) { last_time_ = time; }
     template<typename T> void set_last_time_ifgreater(T time) {
-        if (last_time_ < time) {
+        if (last_time_ < static_cast<uint64_t>(time)) {
             last_time_ = time;
         }
     }
@@ -442,7 +452,7 @@ public:
     template<typename T> void set_frequency_khz(T freq) { frequency_khz_ = freq; }
 
     auto& freq_khz_distribution() { return freq_khz_distribution_; }
-    void inc_freq_khz_distribution(uint64_t freq) { freq_khz_distribution_[freq]++; }
+    void inc_freq_khz_distribution(uint64_t freq) { freq_bounds::count_freq(freq_khz_distribution_, freq); }
 
     auto& signal() { return signal_; }
 

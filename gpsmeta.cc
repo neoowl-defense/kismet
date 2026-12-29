@@ -60,7 +60,15 @@ bool kis_gps_meta::open_gps(std::string in_opts) {
                     alt = con->json().value("alt", (double) 0);
                     spd = con->json().value("spd", (double) 0);
 
+                    // Same range check as the websocket update
+                    if (!kis_gps_packinfo::values_valid(lat, lon, alt, spd)) {
+                        con->set_status(400);
+                        stream << "Invalid position\n";
+                        return;
+                    }
+
                     auto new_location = packetchain->new_packet_component<kis_gps_packinfo>();
+                    new_location->gps_info_ok = true;
                     new_location->lat = lat;
                     new_location->lon = lon;
                     new_location->fix = 2;
@@ -73,14 +81,9 @@ bool kis_gps_meta::open_gps(std::string in_opts) {
 
                     gettimeofday(&(new_location->tv), NULL);
                     new_location->gps_id = gps_id;
+                    kis_lock_guard<kis_mutex> lk(data_mutex, "gps_meta update");
 
-                    if (time(0) - last_heading_time > 5 &&
-                        gps_location != nullptr && gps_location->fix >= 2) {
-                        new_location->heading = 
-                            gps_calc_heading(new_location->lat, new_location->lon, 
-                                             gps_location->lat, gps_location->lon);
-                        last_heading_time = new_location->tv.tv_sec;
-                    }
+                    calc_heading_from(new_location, gps_location, last_heading_time);
 
                     gps_last_location = gps_location;
                     gps_location = new_location;
@@ -119,8 +122,15 @@ bool kis_gps_meta::open_gps(std::string in_opts) {
                                         alt = json.value("alt", (double) 0);
                                         spd = json.value("spd", (double) 0);
 
-                                        auto new_location = 
+                                        if (!kis_gps_packinfo::values_valid(lat, lon, alt, spd)) {
+                                            stream << "{\"update\": \"error\"}";
+                                            ws->write(stream.str());
+                                            return;
+                                        }
+
+                                        auto new_location =
                                             packetchain->new_packet_component<kis_gps_packinfo>();
+                                        new_location->gps_info_ok = true;
                                         new_location->lat = lat;
                                         new_location->lon = lon;
                                         new_location->fix = 2;
@@ -133,14 +143,9 @@ bool kis_gps_meta::open_gps(std::string in_opts) {
 
                                         gettimeofday(&(new_location->tv), NULL);
                                         new_location->gps_id = gps_id;
+                                        kis_lock_guard<kis_mutex> lk(data_mutex, "gps_meta update");
 
-                                        if (time(0) - last_heading_time > 5 &&
-                                                gps_location != nullptr && gps_location->fix >= 2) {
-                                            new_location->heading = 
-                                                gps_calc_heading(new_location->lat, new_location->lon, 
-                                                        gps_location->lat, gps_location->lon);
-                                            last_heading_time = new_location->tv.tv_sec;
-                                        }
+                                        calc_heading_from(new_location, gps_location, last_heading_time);
 
                                         gps_last_location = gps_location;
                                         gps_location = new_location;

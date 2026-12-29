@@ -522,12 +522,8 @@ void kis_ais_phy::register_aivdm_websocket(const std::string& uri, bool by_uuid)
 
                 uuid srcuuid;
 
-                if (by_uuid) {
-                    srcuuid = uuid(con->uri_params()[":uuid"]);
-
-                    if (srcuuid.error)
-                        throw std::runtime_error("invalid UUID");
-                }
+                if (by_uuid)
+                    srcuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
                 auto ws =
                     std::make_shared<kis_net_web_websocket_endpoint>(con,
@@ -541,7 +537,7 @@ void kis_ais_phy::register_aivdm_websocket(const std::string& uri, bool by_uuid)
                     kis_ais_phy *ais;
                     bool by_uuid;
                     uuid srcuuid;
-                    std::atomic<unsigned int> seq_id;
+                    std::atomic<unsigned int> seq_id{0};
                 };
 
                 auto uptr = new uptr_t();
@@ -715,7 +711,7 @@ bool kis_ais_phy::process_ais_json(nlohmann::json& json, const std::shared_ptr<k
 
     // AIS stations report their own position; it's their reported location
     if (d.lat.has_value() && d.lon.has_value()) {
-        double heading = 0;
+        std::optional<double> heading;
         if (d.heading.has_value())
             heading = *d.heading;
         else if (d.cog.has_value())
@@ -752,15 +748,14 @@ bool kis_ais_phy::process_ais_json(nlohmann::json& json, const std::shared_ptr<k
         aisdev->set_station_class("Unknown");
 
         basedev->set_manuf(ais_manuf);
-        basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("AIS Station"));
+        basedev->set_display_type(devicetracker->get_cached_display_type("AIS Station"));
     }
 
     aisdev->set_last_msg_type(d.msg_type);
 
     if (d.station_class.has_value() && aisdev->get_station_class() != *d.station_class) {
         aisdev->set_station_class(*d.station_class);
-        basedev->set_tracker_type_string(
-                devicetracker->get_cached_devicetype(ais_class_to_devicetype(*d.station_class)));
+        basedev->set_display_type(devicetracker->get_cached_display_type(ais_class_to_devicetype(*d.station_class)));
     }
 
     if (d.name.has_value())
@@ -826,7 +821,7 @@ bool kis_ais_phy::process_ais_json(nlohmann::json& json, const std::shared_ptr<k
         basedev->set_devicename(fmt::format("AIS {}", d.mmsi));
 
     if (new_device) {
-        _MSG_INFO("Detected new AIS station MMSI {} ({})", d.mmsi, aisdev->get_country());
+        _MSG_INFO("Detected new AIS station MMSI {} ({})", censor::ident(d.mmsi), aisdev->get_country());
     }
 
     return true;

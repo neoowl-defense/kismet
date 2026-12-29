@@ -29,14 +29,21 @@
 #endif
 
 #include <algorithm>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include <map>
 
 #include "base64.h"
+#include "dot11_phy_rate.h"
 #include "eventbus.h"
 #include "globalregistry.h"
+#include "freq_bounds.h"
+#include "gps_bounds.h"
 #include "json_adapter_v2.h"
 #include "macaddr.h"
 #include "packet_ieee80211.h"
@@ -103,7 +110,7 @@ public:
         phyid = -1;
         error = 0;
         datasize = 0;
-        channel = "0";
+        channel.assign(1, '0');
         freq_khz = 0;
         basic_crypt_set = 0;
 
@@ -111,6 +118,10 @@ public:
         dest = mac_addr(0);
         network = mac_addr(0);
         transmitter = mac_addr(0);
+
+        retry_valid = false;
+        retry = false;
+        link_tx = mac_addr(0);
     }
 
     // initialization indicator
@@ -139,6 +150,12 @@ public:
     std::string channel;
     // Frequency in khz
     double freq_khz;
+
+    // Link-layer retransmission flag, for phys whose frames carry a meaningful one (802.11
+    // data and management, not control); link_tx is the frame's transmitter on the air
+    bool retry_valid;
+    bool retry;
+    mac_addr link_tx;
 };
 
 class kis_gps_packinfo : public packet_component {
@@ -160,6 +177,7 @@ public:
         alt = src->alt;
         speed = src->speed;
         heading = src->heading;
+        heading_valid = src->heading_valid;
         magheading = src->magheading;
         precision = src->precision;
         fix = src->fix;
@@ -180,6 +198,7 @@ public:
         alt = src.alt;
         speed = src.speed;
         heading = src.heading;
+        heading_valid = src.heading_valid;
         magheading = src.magheading;
         precision = src.precision;
         fix = src.fix;
@@ -195,6 +214,7 @@ public:
         merge_flags = 0;
 
         lat = lon = alt = speed = heading = magheading = 0;
+        heading_valid = false;
         precision = 0;
         fix = 0;
         tv.tv_sec = 0;
@@ -206,23 +226,36 @@ public:
         gps_id = 0;
     }
 
+    // A position from a web client or capture tool, which may send anything; NaN fails
+    // every comparison
+    static constexpr bool values_valid(double in_lat, double in_lon, double in_alt, double in_speed) {
+        return gps_bounds::lat_valid(in_lat) && gps_bounds::lon_valid(in_lon) &&
+            gps_bounds::alt_valid(in_alt) && gps_bounds::speed_valid(in_speed);
+    }
+
     // A position reported by the device itself (ADS-B, AIS, Remote ID...),
     // starting clean so nothing from an earlier fix is left over.  A fix of
-    // 0 means 3d if there's an altitude, else 2d.
+    // 0 means 3d if there's an altitude, else 2d.  No heading leaves it unknown.
     void set_reported(double in_lat, double in_lon, double in_alt, double in_speed,
-            double in_heading, int in_fix, const struct timeval& in_tv) {
+            std::optional<double> in_heading, int in_fix, const struct timeval& in_tv) {
         reset();
         lat = in_lat;
         lon = in_lon;
         alt = in_alt;
         speed = in_speed;
-        heading = in_heading;
+        heading = in_heading.value_or(0);
+        heading_valid = in_heading.has_value();
         fix = in_fix != 0 ? in_fix : (in_alt != 0 ? 3 : 2);
         tv = in_tv;
         // Altitude or speed with no position yet (adsb sends them separately)
         // isn't a location
         gps_info_ok = in_lat != 0 || in_lon != 0;
     }
+
+    // A bare heading would always count as known: pass std::nullopt when it isn't
+    template <typename H>
+        requires std::is_arithmetic_v<H>
+    void set_reported(double, double, double, double, H, int, const struct timeval&) = delete;
 
     bool gps_info_ok;
 
@@ -232,6 +265,16 @@ public:
     double speed;
     double heading;
     double magheading;
+
+    // Set only by sources that know the heading; when false, heading is 0 and means unknown,
+    // not north
+    bool heading_valid;
+
+    std::optional<double> heading_if_valid() const {
+        if (heading_valid)
+            return heading;
+        return std::nullopt;
+    }
 
     // If we know it, how accurate our location is, in meters
     double precision;
@@ -277,9 +320,11 @@ public:
         carrier = carrier_unknown;
         encoding = encoding_unknown;
         datarate = 0;
+        phy_rate = {};
         freq_khz = 0;
+        chan_width_mhz = 0;
         accuracy = 0;
-        channel = "0";
+        channel.assign(1, '0');
         antenna_signal_map.clear();
         content_checkum = 0;
     }
@@ -292,6 +337,10 @@ public:
 
     // Frequency seen on
     double freq_khz;
+
+    // Channel width of a half (10) or quarter (5) rate channel, as 802.11p uses; 0 for any other.
+    // Nothing shows it yet.
+    unsigned int chan_width_mhz;
 
     // Logical channel
     std::string channel;
@@ -312,6 +361,9 @@ public:
 
     // What data rate?
     double datarate;
+
+    // 802.11 MCS, streams, width and rate from the capture header
+    dot11_phy_rate phy_rate;
 
     // Checksum, if checksumming is enabled; Only of the non-header
     // data
@@ -355,6 +407,10 @@ public:
     // Order the packet was queued for processing; bounds the dedupe lookback
     uint64_t arrival_no;
 
+    // When the server queued it, steady clock microseconds; dedupe compares this rather
+    // than ts, which comes from each source's own clock
+    int64_t arrival_us;
+
     // Do we know this is in error from the capture source itself?
     int error;
 
@@ -371,6 +427,15 @@ public:
 
     // Are we a duplicate?
     int duplicate;
+
+    // Set by a datasource whose packets are unique by construction -- e.g. an
+    // offset-stamped slice of a byte stream -- so the packetchain never treats
+    // one as a duplicate. The dedupe key is a 32-bit hash, and a false match
+    // would drop the packet or overwrite its link frame with the earlier one's.
+    bool dedupe_exempt;
+
+    // The source was changing channels when this was captured
+    bool chanswitch;
 
     // What hash has been calculated, if any?
     uint32_t hash;
@@ -432,7 +497,7 @@ public:
 
     // set just the streambuf, the data can be set as views of this later
     void set_streambuf(std::shared_ptr<boost::asio::streambuf> streambuf) {
-        raw_streambuf = streambuf;
+        raw_streambuf = std::move(streambuf);
         data = std::string_view{};
     }
     // take both a buffer and a subview of that buffer; packets are a sub-portion of the total
@@ -465,6 +530,20 @@ public:
         return content_vec[index];
     }
 
+    // Reads a component of a packet another thread may still insert into: an original,
+    // after its own chain, from a duplicate's thread
+    std::shared_ptr<packet_component> fetch_locked(const unsigned int index) const {
+        if (index >= MAX_PACKET_COMPONENTS)
+            return nullptr;
+
+        std::lock_guard<std::mutex> lk(content_mutex);
+        return content_vec[index];
+    }
+
+    template<class T>
+    std::shared_ptr<T> fetch_locked(const unsigned int index) const {
+        return std::static_pointer_cast<T>(fetch_locked(index));
+    }
 
     template<class T>
     std::shared_ptr<T> fetch() const {
@@ -509,8 +588,21 @@ public:
     // Original packet if we're a duplicate
     std::shared_ptr<kis_packet> original;
 
-    // Packet lock
+    // On an original, the sources that delivered its frame, its own first.  The same
+    // frame again from one of them is a new transmission, not a duplicate.
+    std::vector<const void *> dedupe_sources;
+
+    // The source this packet came from, set before it's visible to the dedupe scan
+    const void *dedupe_source;
+
+    // Packet lock: held for the packet's whole chain, and by dedupe while it compares a
+    // duplicate with it
     kis_mutex mutex;
+
+    // Leaf lock for content_vec once other threads can reach it.  A packet's own thread reads
+    // and writes its components unlocked during its chain; after the chain, its duplicates'
+    // inserts and the dedupe borrow of its components take this.  Nothing is locked under it.
+    mutable std::mutex content_mutex;
 };
 
 
@@ -604,12 +696,8 @@ public:
     // Underlying raw data if this isn't a subset of another chunk
     std::string raw_data_;
 
-    int dlt;
-    uint16_t source_id;
-
-    kis_datachunk() {
-        source_id = 0;
-    }
+    int dlt = 0;
+    uint16_t source_id = 0;
 
     virtual ~kis_datachunk() { }
 
@@ -716,7 +804,8 @@ enum kis_protocol_info_type {
     proto_iapp,
     proto_isakmp,
     proto_pptp,
-    proto_eap
+    proto_eap,
+    proto_dhcp_ack
 };
 
 class kis_data_packinfo : public packet_component {
@@ -735,6 +824,15 @@ public:
         ip_gateway_addr.s_addr = 0;
         field1 = 0;
         ivset[0] = ivset[1] = ivset[2] = 0;
+
+        // Pooled copies come back through here; don't hand one packet's strings to the next
+        cdp_dev_id.clear();
+        cdp_port_id.clear();
+        discover_host.clear();
+        discover_vendor.clear();
+        discover_name.clear();
+        auxstring.clear();
+        dhcp_chaddr = mac_addr();
     }
 
     kis_protocol_info_type proto;
@@ -754,8 +852,12 @@ public:
     std::string cdp_dev_id;
     std::string cdp_port_id;
 
-    // DHCP Discover data
-    std::string discover_host, discover_vendor;
+    // DHCP Discover data; discover_name is the hostname as a device name (dhcp_name::pick),
+    // empty when it isn't usable as one
+    std::string discover_host, discover_vendor, discover_name;
+
+    // DHCP Discover / Offer / ACK client hardware address; the frame may be broadcast
+    mac_addr dhcp_chaddr;
 
     // IV
     uint8_t ivset[3];

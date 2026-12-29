@@ -26,6 +26,7 @@
 
 #include <string>
 #include <stdexcept>
+#include <type_traits>
 
 #include <vector>
 #include <map>
@@ -84,20 +85,24 @@ class tracker_component : public tracker_element_map {
         set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     }
 
+// The type of the mutex given to a proxy macro; readers lock it with kis_read_lock, which
+// is shared on a kis_recursive_shared_mutex
+#define __ProxyMutexType(m) std::remove_reference_t<decltype(m)>
+
 // Ugly macro for standard proxy access but with an additional mutex; this should
-// be a kis_mutex
+// be a kis_mutex or a kis_recursive_shared_mutex
 #define __ProxyM(name, ptype, itype, rtype, cvar, mvar) \
     inline shared_tracker_element get_tracker_##name() { \
-        kis_lock_guard<kis_mutex> lk(mvar, __func__); \
+        kis_read_lock<__ProxyMutexType(mvar)> lk(mvar, __func__); \
         return (std::shared_ptr<tracker_element>) cvar; \
     } \
     inline rtype get_##name() { \
-        kis_lock_guard<kis_mutex> lk(mvar, __func__); \
+        kis_read_lock<__ProxyMutexType(mvar)> lk(mvar, __func__); \
         auto r = get_tracker_value<ptype>(cvar); \
         return (rtype) r; \
     } \
     inline void set_##name(const itype& in) { \
-        kis_lock_guard<kis_mutex> lk(mvar, __func__); \
+        kis_lock_guard<__ProxyMutexType(mvar)> lk(mvar, __func__); \
         set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     }
 
@@ -118,31 +123,31 @@ class tracker_component : public tracker_element_map {
         return (rtype) get_tracker_value<ptype>(cvar); \
     } \
     inline bool set_##name(const itype& in) { \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
         return lambda(in); \
     } \
     inline void set_only_##name(const itype& in) { \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     }
 
 #define __ProxyLM(name, ptype, itype, rtype, cvar, mvar, lambda) \
     inline shared_tracker_element get_tracker_##name() { \
-        kis_lock_guard<kis_mutex> lk(mvar, __func__); \
+        kis_read_lock<__ProxyMutexType(mvar)> lk(mvar, __func__); \
         return (std::shared_ptr<tracker_element>) cvar; \
     } \
     inline rtype get_##name() { \
-        kis_lock_guard<kis_mutex> lk(mvar, __func__); \
+        kis_read_lock<__ProxyMutexType(mvar)> lk(mvar, __func__); \
         auto r = get_tracker_value<ptype>(cvar); \
         return (rtype) r; \
     } \
     inline bool set_##name(const itype& in) { \
-        kis_lock_guard<kis_mutex> lk(mvar, __func__); \
-        cvar->set((ptype) in); \
+        kis_lock_guard<__ProxyMutexType(mvar)> lk(mvar, __func__); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
         return lambda(in); \
     } \
     inline void set_only_##name(const itype& in) { \
-        kis_lock_guard<kis_mutex> lk(mvar, __func__); \
-        cvar->set((ptype) in); \
+        kis_lock_guard<__ProxyMutexType(mvar)> lk(mvar, __func__); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     }
 
 // Newer dynamic proxy model which doesn't use an instance pointer, only the
@@ -170,14 +175,14 @@ class tracker_component : public tracker_element_map {
             } \
             return (rtype){}; \
         } \
-        return (rtype) get_tracker_value<ptype>(ci->second); \
+        return (rtype) get_tracker_value<ptype>(std::static_pointer_cast<ctype>(ci->second)); \
     } \
     inline const rtype get_only_##name() const { \
         const auto ci = this->find(id); \
         if (ci == this->cend()) { \
             return (rtype){}; \
         } \
-        return (rtype) get_tracker_value<ptype>(ci->second); \
+        return (rtype) get_tracker_value<ptype>(std::static_pointer_cast<ctype>(ci->second)); \
     } \
     inline void set_##name(const itype& in) { \
         const auto ci = this->find(id); \
@@ -185,12 +190,12 @@ class tracker_component : public tracker_element_map {
             auto cvar = Globalreg::globalreg->entrytracker->get_shared_instance_as<ctype>(id); \
             if (cvar != nullptr) {\
                 insert(cvar); \
-                cvar->set(in); \
+                set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
                 return; \
             } \
             return; \
         } \
-        std::static_pointer_cast<ctype>(ci->second)->set(in); \
+        set_tracker_value<ptype>(std::static_pointer_cast<ctype>(ci->second), static_cast<ptype>(in)); \
     } \
     inline bool has_##name() const { \
         return this->find(id) != this->cend(); \
@@ -230,7 +235,7 @@ class tracker_component : public tracker_element_map {
             if (cvar != nullptr) \
                 insert(cvar); \
         } \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     } \
     inline void set_only_##name(const itype& in) { \
         if (cvar == nullptr) { \
@@ -239,7 +244,7 @@ class tracker_component : public tracker_element_map {
             if (cvar != nullptr) \
                 insert(cvar); \
         } \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     } \
     inline bool has_##name() const { \
         return cvar != nullptr; \
@@ -275,7 +280,7 @@ class tracker_component : public tracker_element_map {
             if (cvar != nullptr) \
                 insert(cvar); \
         } \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     } \
     inline void set_only_##name(const itype& in) { \
         kis_lock_guard<kis_mutex> lk(mutex, __func__); \
@@ -285,7 +290,7 @@ class tracker_component : public tracker_element_map {
             if (cvar != nullptr) \
                 insert(cvar); \
         } \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     } \
     inline bool has_##name() { \
         kis_lock_guard<kis_mutex> lk(mutex); \
@@ -320,7 +325,7 @@ class tracker_component : public tracker_element_map {
             if (cvar != nullptr) \
                 insert(cvar); \
         } \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
         return lambda(in); \
     } \
     inline void set_only_##name(const itype& in) { \
@@ -330,7 +335,7 @@ class tracker_component : public tracker_element_map {
             if (cvar != nullptr) \
                 insert(cvar); \
         } \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     } \
     inline bool has_##name() const { \
         return cvar != nullptr; \
@@ -353,12 +358,12 @@ class tracker_component : public tracker_element_map {
 // Get and set only, protected with mutex
 #define __ProxyGetM(name, ptype, rtype, cvar, mutex) \
     inline rtype get_##name() { \
-        kis_lock_guard<kis_mutex> lk(mutex); \
+        kis_read_lock<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         return (rtype) get_tracker_value<ptype>(cvar); \
     }
 #define __ProxySetM(name, ptype, stype, cvar, mutex) \
     inline void set_##name(const stype& in) { \
-        kis_lock_guard<kis_mutex> lk(mutex, __func__); \
+        kis_lock_guard<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         set_tracker_value<ptype>(cvar, in); \
     }
 
@@ -383,7 +388,7 @@ class tracker_component : public tracker_element_map {
     } \
     protected: \
     inline void set_int_##name(const itype& in) { \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     } \
     public:
 
@@ -399,7 +404,7 @@ class tracker_component : public tracker_element_map {
     protected: \
     inline void set_int_##name(const itype& in) { \
         kis_lock_guard<kis_mutex> lk(mutex, __func__); \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     } \
     public:
 
@@ -415,7 +420,7 @@ class tracker_component : public tracker_element_map {
     protected: \
     virtual void set_int_##name(const itype& in) { \
         kis_lock_guard<kis_mutex> lk(mutex, __func__); \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     } \
     public:
 
@@ -431,7 +436,7 @@ class tracker_component : public tracker_element_map {
     protected: \
     inline void set_int_##name(const itype& in) { \
         kis_lock_guard<kis_mutex> lk(mutex); \
-        cvar->set((ptype) in); \
+        set_tracker_value<ptype>(cvar, static_cast<ptype>(in)); \
     } \
     public:
 
@@ -472,22 +477,31 @@ class tracker_component : public tracker_element_map {
         } \
     }
 
+// Keeps the earliest nonzero time, for first-seen fields when packets are handled out of order
+#define __ProxySetIfEarlier(name, ptype, rtype, cvar) \
+    inline void set_if_earlier_##name(rtype i) { \
+        const auto cur = cvar->get(); \
+        if (i != 0 && (cur == 0 || i < cur)) { \
+            cvar->set(i); \
+        } \
+    }
+
 // Proxy increment and decrement functions, with mutex
 #define __ProxyIncDecM(name, ptype, rtype, cvar, mutex) \
     inline void inc_##name() { \
-        kis_lock_guard<kis_mutex> lk(mutex, __func__); \
+        kis_lock_guard<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         (*cvar) += 1; \
     } \
     inline void inc_##name(rtype i) { \
-        kis_lock_guard<kis_mutex> lk(mutex, __func__); \
+        kis_lock_guard<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         (*cvar) += (ptype) i; \
     } \
     inline void dec_##name() { \
-        kis_lock_guard<kis_mutex> lk(mutex, __func__); \
+        kis_lock_guard<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         (*cvar) -= 1; \
     } \
     inline void dec_##name(rtype i) { \
-        kis_lock_guard<kis_mutex> lk(mutex, __func__); \
+        kis_lock_guard<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         (*cvar) -= (ptype) i; \
     }
 
@@ -569,11 +583,11 @@ class tracker_component : public tracker_element_map {
 // Proxy sub-trackable (name, trackable type, class variable), with mutex
 #define __ProxyTrackableM(name, ttype, cvar, mutex) \
     inline std::shared_ptr<ttype> get_##name() { \
-        kis_lock_guard<kis_mutex> lk(mutex); \
+        kis_read_lock<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         return cvar; \
     } \
     inline void set_##name(const std::shared_ptr<ttype>& in) { \
-        kis_lock_guard<kis_mutex> lk(mutex, __func__); \
+        kis_lock_guard<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         if (cvar != NULL) \
             erase(cvar); \
         cvar = in; \
@@ -581,7 +595,7 @@ class tracker_component : public tracker_element_map {
             insert(cvar); \
     }  \
     inline shared_tracker_element get_tracker_##name() { \
-        kis_lock_guard<kis_mutex> lk(mutex); \
+        kis_read_lock<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         return std::static_pointer_cast<tracker_element>(cvar); \
     }
 
@@ -746,7 +760,7 @@ class tracker_component : public tracker_element_map {
 // built), with mutex
 #define __ProxyDynamicTrackableM(name, ttype, cvar, id, mutex) \
     inline std::shared_ptr<ttype> get_##name() { \
-        kis_lock_guard<kis_mutex> lk(mutex, __func__); \
+        kis_lock_guard<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         if (cvar == NULL) { \
             cvar = Globalreg::globalreg->entrytracker->get_shared_instance_as<ttype>(id); \
             if (cvar != NULL) \
@@ -755,7 +769,7 @@ class tracker_component : public tracker_element_map {
         return cvar; \
     } \
     inline void set_tracker_##name(const std::shared_ptr<ttype>& in) { \
-        kis_lock_guard<kis_mutex> lk(mutex, __func__); \
+        kis_lock_guard<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         if (cvar != nullptr) \
             erase(cvar); \
         cvar = in; \
@@ -765,11 +779,11 @@ class tracker_component : public tracker_element_map {
         } \
     } \
     inline std::shared_ptr<ttype> get_tracker_##name() { \
-        kis_lock_guard<kis_mutex> lk(mutex); \
+        kis_read_lock<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         return cvar; \
     } \
     inline bool has_##name() { \
-        kis_lock_guard<kis_mutex> lk(mutex); \
+        kis_read_lock<__ProxyMutexType(mutex)> lk(mutex, __func__); \
         return cvar != NULL; \
     } \
     inline void clear_##name() { \
@@ -814,6 +828,8 @@ class tracker_component : public tracker_element_map {
             return cvar; \
         } \
         inline void set_tracker_##name(const std::shared_ptr<ttype>& in) { \
+            if (cvar == in) \
+                return; \
             if (cvar != nullptr) { \
                 /* in may be shared between objects; only write the id if it differs */ \
                 if (in->get_id() != cvar->get_id()) \
@@ -926,9 +942,6 @@ public:
 
 	virtual ~tracker_component() {
         Globalreg::n_tracked_components.fetch_sub(1, std::memory_order_relaxed);
-
-        if (registered_fields != nullptr)
-            delete registered_fields;
     }
 
     virtual std::shared_ptr<tracker_element> clone_type() noexcept override {
@@ -938,7 +951,7 @@ public:
         return std::move(dup);
     }
 
-    tracker_component(tracker_component&&) = default;
+    tracker_component(tracker_component&&) = delete;
     tracker_component(tracker_component&) = delete;
     tracker_component& operator=(tracker_component&) = delete;
 
@@ -997,7 +1010,7 @@ protected:
                     tracker_element_factory<build_type>(), in_desc);
 
         if (registered_fields == nullptr)
-            registered_fields = new std::vector<std::unique_ptr<registered_field>>();
+            registered_fields = std::make_unique<std::vector<std::unique_ptr<registered_field>>>();
 
         auto rf = std::unique_ptr<registered_field>(new registered_field(id,
                     reinterpret_cast<shared_tracker_element *>(in_dest),
@@ -1017,7 +1030,7 @@ protected:
                     tracker_element_factory<build_type>(), in_desc);
 
         if (registered_fields == nullptr)
-            registered_fields = new std::vector<std::unique_ptr<registered_field>>();
+            registered_fields = std::make_unique<std::vector<std::unique_ptr<registered_field>>>();
 
         auto rf = std::unique_ptr<registered_field>(new registered_field(id, nullptr, true));
 
@@ -1042,7 +1055,7 @@ protected:
     // Add imported or new field to our map for use tracking.
     virtual shared_tracker_element import_or_new(std::shared_ptr<tracker_element_map> e, int i);
 
-    std::vector<std::unique_ptr<registered_field>> *registered_fields;
+    std::unique_ptr<std::vector<std::unique_ptr<registered_field>>> registered_fields;
 };
 
 

@@ -39,6 +39,7 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 
+#include "dhcp_name.h"
 #include "globalregistry.h"
 #include "trackedelement.h"
 #include "entrytracker.h"
@@ -107,7 +108,7 @@ public:
     void append_signal(const kis_layer1_packinfo& lay1, bool update_rrd, time_t rrd_ts);
     void append_signal(const packinfo_sig_combo& in, bool update_rrd, time_t rrd_ts);
 
-    // update_range also records the weakest and strongest signal over time; only the
+    // update_range also records the strongest signal over time; only the
     // device's own signal keeps that, not the per-datasource records
     void append_signal(const kis_layer1_packinfo *lay1, const kis_gps_packinfo *gps,
             bool update_rrd, time_t rrd_ts, bool update_range = false);
@@ -129,8 +130,6 @@ public:
     __ProxyFullyDynamicTrackable(signal_min_rrd, kis_tracked_minute_rrd<kis_tracked_rrd_peak_signal_aggregator>,
                                  signal_min_rrd_id);
 
-    __ProxyFullyDynamicTrackable(range_min_rrd, kis_tracked_rrd<kis_tracked_rrd_min_signal_aggregator>,
-                                 range_min_rrd_id);
     __ProxyFullyDynamicTrackable(range_max_rrd, kis_tracked_rrd<kis_tracked_rrd_max_signal_aggregator>,
                                  range_max_rrd_id);
 
@@ -160,8 +159,7 @@ protected:
     // should not mix rssi and dbm signal reporting.
     uint16_t signal_min_rrd_id;
 
-    // Weakest and strongest signal per second, minute, and hour, over the past day
-    uint16_t range_min_rrd_id;
+    // Strongest signal per second, minute, and hour, over the past day
     uint16_t range_max_rrd_id;
 
     void add_range_sample(double signal, time_t rrd_ts);
@@ -186,7 +184,9 @@ public:
 	void set_datasource_alias(std::shared_ptr<kis_datasource> src);
 
     __Proxy(first_time, uint64_t, time_t, time_t, first_time);
+    __ProxySetIfEarlier(first_time, uint64_t, uint64_t, first_time);
     __Proxy(last_time, uint64_t, time_t, time_t, last_time);
+    __ProxySetIfLess(last_time, uint64_t, uint64_t, last_time);
     __Proxy(num_packets, uint64_t, uint64_t, uint64_t, num_packets);
     __ProxyIncDec(num_packets, uint64_t, uint64_t, num_packets);
 
@@ -212,92 +212,6 @@ protected:
     uint16_t frequency_val_id;
 
     uint16_t signal_data_id;
-};
-
-class kis_tracked_data_bins : public tracker_component {
-public:
-    kis_tracked_data_bins() :
-        tracker_component() {
-        register_fields();
-        reserve_fields(NULL);
-    }
-
-    kis_tracked_data_bins(int in_id) :
-        tracker_component(in_id) {
-            register_fields();
-            reserve_fields(NULL);
-        }
-
-    kis_tracked_data_bins(int in_id, std::shared_ptr<tracker_element_map> e) :
-        tracker_component(in_id) {
-        register_fields();
-        reserve_fields(e);
-    }
-
-    kis_tracked_data_bins(const kis_tracked_data_bins *p) :
-    tracker_component{p} {
-
-        __ImportId(packet_rrd_bin_250_id, p);
-        __ImportId(packet_rrd_bin_500_id, p);
-        __ImportId(packet_rrd_bin_1000_id, p);
-        __ImportId(packet_rrd_bin_1500_id, p);
-        __ImportId(packet_rrd_bin_jumbo_id, p);
-
-        reserve_fields(nullptr);
-    }
-
-    virtual uint32_t get_signature() const override {
-        return adler32_checksum("kis_tracked_data_bins");
-    }
-
-    virtual std::shared_ptr<tracker_element> clone_type() noexcept override {
-        using this_t = typename std::remove_pointer<decltype(this)>::type;
-        auto r = std::make_shared<this_t>(this);
-        r->set_id(this->get_id());
-        return r;
-    }
-
-    __ProxyFullyDynamicTrackable(packet_rrd_bin_250, kis_tracked_minute_rrd<>, packet_rrd_bin_250_id);
-    __ProxyFullyDynamicTrackable(packet_rrd_bin_500, kis_tracked_minute_rrd<>, packet_rrd_bin_500_id);
-    __ProxyFullyDynamicTrackable(packet_rrd_bin_1000, kis_tracked_minute_rrd<>, packet_rrd_bin_1000_id);
-    __ProxyFullyDynamicTrackable(packet_rrd_bin_1500, kis_tracked_minute_rrd<>, packet_rrd_bin_1500_id);
-    __ProxyFullyDynamicTrackable(packet_rrd_bin_jumbo, kis_tracked_minute_rrd<>, packet_rrd_bin_jumbo_id);
-
-    void add_sample(size_t size, time_t ts) {
-        if (size <= 250)
-            get_packet_rrd_bin_250()->add_sample(1, ts);
-        else if (size <= 500)
-            get_packet_rrd_bin_500()->add_sample(1, ts);
-        else if (size <= 1000)
-            get_packet_rrd_bin_1000()->add_sample(1, ts);
-        else if (size <= 1500)
-            get_packet_rrd_bin_1500()->add_sample(1, ts);
-        else
-            get_packet_rrd_bin_jumbo()->add_sample(1, ts);
-    }
-
-protected:
-    virtual void register_fields() override {
-        tracker_component::register_fields();
-
-        packet_rrd_bin_250_id =
-            register_dynamic_field<kis_tracked_minute_rrd<>>("kismet.device.packet.bin.250", "RRD of packets up to 250 bytes");
-        packet_rrd_bin_500_id =
-            register_dynamic_field<kis_tracked_minute_rrd<>>("kismet.device.packet.bin.500", "RRD of packets up to 500 bytes");
-        packet_rrd_bin_1000_id =
-            register_dynamic_field<kis_tracked_minute_rrd<>>("kismet.device.packet.bin.1000", "RRD of packets up to 1000 bytes");
-        packet_rrd_bin_1500_id =
-            register_dynamic_field<kis_tracked_minute_rrd<>>("kismet.device.packet.bin.1500", "RRD of packets up to 1500 bytes");
-        packet_rrd_bin_jumbo_id =
-            register_dynamic_field<kis_tracked_minute_rrd<>>("kismet.device.packet.bin.jumbo", "RRD of packets over 1500 bytes");
-    }
-
-    // Data bins divided by size we track, named by max size
-    uint16_t packet_rrd_bin_250_id;
-    uint16_t packet_rrd_bin_500_id;
-    uint16_t packet_rrd_bin_1000_id;
-    uint16_t packet_rrd_bin_1500_id;
-    uint16_t packet_rrd_bin_jumbo_id;
 };
 
 
@@ -356,6 +270,13 @@ inline bool kis_devicelist_owned() {
     return kis_devicelist_mutex != nullptr && kis_devicelist_mutex->owned_by_this_thread();
 }
 
+class kis_tracked_device_base;
+
+// Each consumer clears its own bit when it takes a snapshot. Repeated packets
+// for an already queued device don't need the queue lock.
+inline std::atomic<uint8_t> kis_device_mod_mask{0};
+inline std::atomic<void (*)(kis_tracked_device_base *)> kis_device_mod_hook{nullptr};
+
 inline void kis_lock_order_violation(const char *what, std::atomic<bool>& reported) {
     static const bool abort_on_violation = getenv("KISMET_LOCK_ORDER_ABORT") != nullptr;
 
@@ -376,6 +297,28 @@ inline void kis_lock_order_violation(const char *what, std::atomic<bool>& report
                     kis_lock_order_reported); \
         } \
     } while (0)
+
+// A simple type from device_tracker::get_cached_devicetype, such as "Wi-Fi" or "BTLE": the
+// simple type field, and the same name as the shown type for devices without a more
+// specific one.  Both are shared per name.
+struct device_simple_type {
+    std::shared_ptr<tracker_element_string> simple;
+    std::shared_ptr<tracker_element_string> shown;
+};
+
+// A shown type from device_tracker::get_cached_display_type, such as "Wi-Fi AP" or
+// "Apple Watch"
+struct device_display_type {
+    std::shared_ptr<tracker_element_string> type;
+
+    explicit operator bool() const {
+        return type != nullptr;
+    }
+
+    bool operator==(const device_display_type& o) const {
+        return type == o.type;
+    }
+};
 
 // Base of all device tracking under the new trackerentry system
 class kis_tracked_device_base : public tracker_component {
@@ -413,6 +356,7 @@ public:
 
             __ImportField(commonname, p);
             __ImportField(type_string, p);
+            __ImportField(simple_type, p);
             __ImportField(basic_type_set,p );
             __ImportField(crypt_string, p);
             __ImportField(basic_crypt_set, p);
@@ -507,34 +451,89 @@ public:
 
     void set_phyid(int id) {
         phy_id = id;
+        view_membership_changed.store(true, std::memory_order_release);
     }
 
-    __ProxyL(devicename, std::string, std::string, std::string, devicename,
-            [this](std::string i) -> bool {
+    // Written out rather than __ProxyL, which stores the value before its lambda runs
+    inline shared_tracker_element get_tracker_devicename() {
+        return (std::shared_ptr<tracker_element>) devicename;
+    }
 
-            if (i == "")
+    inline std::string get_devicename() const {
+        return get_tracker_value<std::string>(devicename);
+    }
+
+    // Any name a phy sets replaces a DHCP name, except a blank one (a hidden SSID), which
+    // isn't a name and leaves the DHCP name in place
+    inline bool set_devicename(const std::string& in) {
+        if (dhcp_name_src != dhcp_name::source::none) {
+            if (dhcp_name::blank(in))
                 return true;
 
-            // Override the common name if there's no username
-            if (has_username()) {
-                if (get_username() == "")
-                    set_commonname(i);
-            } else {
-                set_commonname(i);
-            }
+            drop_dhcp_name();
+        }
 
+        set_tracker_value<std::string>(devicename, in);
+
+        if (in == "")
             return true;
-            });
 
+        // Override the common name if there's no username
+        if (has_username()) {
+            if (get_username() == "")
+                set_commonname(in);
+        } else {
+            set_commonname(in);
+        }
+
+        return true;
+    }
+
+    inline void set_only_devicename(const std::string& in) {
+        set_tracker_value<std::string>(devicename, in);
+    }
+
+    // A cleared user name puts the device or MAC name back
     __ProxyDynamicL(username, std::string, std::string, std::string, username, username_id,
-            [this](std::string i) -> bool {
-
-            // Always override the common name
-            set_commonname(i);
+            [this](const std::string&) -> bool {
+            reset_commonname();
             return true;
             });
 
     __Proxy(commonname, std::string, std::string, std::string, commonname);
+
+    // Names from the device's own DHCP messages.  One is shown only while the device has no
+    // real name (none, blank, or its own MAC address); any non-blank name set with
+    // set_devicename replaces it.  While shown, the device carries
+    // kismet.device.base.name_source ("dhcp") and kismet.device.base.name_time (the message's
+    // packet time).  Called under the device lock.
+    // True when the name or its time changed.
+    bool update_dhcp_name(const dhcp_name::candidate& c);
+
+    // The DHCP name of the Ethernet record linked to this Wi-Fi record (entity linking), with
+    // that record's name time; name_source is then "linked_dhcp".  The caller decides with
+    // dhcp_name::decide_inherit under the device lock.
+    void set_linked_dhcp_name(std::string_view name, int64_t ts);
+
+    // Drop an inherited name: no name, and the common name back to the user name or the MAC
+    void clear_linked_dhcp_name();
+
+    // The common name from the current user name, device name and MAC (dhcp_name::common_name)
+    void reset_commonname();
+
+    // A name the device gives itself (SSID, Bluetooth name...) or a phy set, as opposed to
+    // none, a blank name, a DHCP name, or its own MAC address
+    bool has_real_name() const;
+
+    dhcp_name::source get_dhcp_name_source() const {
+        return dhcp_name_src;
+    }
+
+    // Packet time of the DHCP name, 0 without one
+    int64_t get_dhcp_name_time() const;
+
+    // The name source and time fields, registered once at startup by the device tracker
+    static void register_name_fields(entry_tracker *et);
 
     // try to return the "most appropriate" name for printing that a message came from this
     // device.  user attached names are the most likely, then descend down the list
@@ -552,9 +551,6 @@ public:
         return commonname->get();
     }
 
-    // __Proxy(type_string, std::string, std::string, std::string, type_string);
-    __ProxySwappingTrackable(type_string, tracker_element_string, type_string);
-
     __Proxy(basic_type_set, uint64_t, uint64_t, uint64_t, basic_type_set);
     __ProxyBitset(basic_type_set, uint64_t, basic_type_set);
 
@@ -571,37 +567,71 @@ public:
             bitset_basic_type_set(KIS_DEVICE_BASICTYPE_WIRED);
     }
 
+    // The type the device is shown as, such as "Wi-Fi AP" or "Apple Watch", or its simple
+    // type when nothing more specific is known
     __ProxyGet(type_string, std::string, std::string, type_string);
 
-    // Use a function on the following so that we don't force a lookup / cache cycle unless we need the data
+    // The phy's basic classification, such as "Wi-Fi" or "BTLE", which logs, filters and
+    // phy views work on
+    __ProxyGet(simple_type, std::string, std::string, simple_type);
 
-    // Set the type string if any of the matching set are found
-    void set_type_string_if(std::function<std::shared_ptr<tracker_element_string> ()> in_type, uint64_t if_set) {
+    void set_simple_type(const device_simple_type& in) {
+        if (simple_type == in.simple)
+            return;
+
+        const bool shown_simple = !has_display_type();
+
+        swap_type_element(simple_type, in.simple);
+
+        if (shown_simple)
+            swap_type_element(type_string, in.shown);
+    }
+
+    bool has_display_type() const {
+        return type_string->get() != simple_type->get();
+    }
+
+    // The shown type, when it is more specific than the simple type
+    device_display_type get_display_type() const {
+        if (!has_display_type())
+            return {};
+        return device_display_type{type_string};
+    }
+
+    // Show a more specific type; an empty one shows the simple type again
+    void set_display_type(const device_display_type& in) {
+        if (in.type == nullptr) {
+            if (has_display_type())
+                swap_type_element(type_string, shown_simple_type());
+            return;
+        }
+
+        swap_type_element(type_string, in.type);
+    }
+
+    std::string get_display_type_string() const {
+        return type_string->get();
+    }
+
+    // Display types set by the basic type, as the type string helpers below
+    void set_display_type_if(const device_display_type& in, uint64_t if_set) {
         if (get_basic_type_set() & if_set)
-            set_tracker_type_string(in_type());
+            set_display_type(in);
     }
 
-    // Set the type string if only the matching set is found
-    void set_type_string_ifonly(std::function<std::shared_ptr<tracker_element_string> ()> in_type, uint64_t if_set) {
+    void set_display_type_ifonly(const device_display_type& in, uint64_t if_set) {
         if (get_basic_type_set() == if_set)
-            set_tracker_type_string(in_type());
+            set_display_type(in);
     }
 
-    // Set the type string if the matching set is NOT found
-    void set_type_string_ifnot(std::function<std::shared_ptr<tracker_element_string> ()> in_type, uint64_t if_set) {
+    void set_display_type_ifnot(const device_display_type& in, uint64_t if_set) {
         if ((get_basic_type_set() & if_set) != if_set)
-            set_tracker_type_string(in_type());
+            set_display_type(in);
     }
 
-    // Set the type string if the matching set is NOT found
-    void set_type_string_ifnotany(std::function<std::shared_ptr<tracker_element_string> ()> in_type, uint64_t if_set) {
+    void set_display_type_ifnotany(const device_display_type& in, uint64_t if_set) {
         if (!(get_basic_type_set() & if_set))
-            set_tracker_type_string(in_type());
-    }
-
-    void set_type_string_ifany(std::function<std::shared_ptr<tracker_element_string> ()> in_type, uint64_t if_set) {
-        if ((get_basic_type_set() & if_set))
-            set_tracker_type_string(in_type());
+            set_display_type(in);
     }
 
     void set_crypt_string(const std::string& string) {
@@ -616,7 +646,7 @@ public:
     void add_basic_crypt(uint64_t in) { (*basic_crypt_set) |= in; }
 
     __Proxy(first_time, uint64_t, time_t, time_t, first_time);
-    __ProxySetIfLess(first_time, uint64_t, uint64_t, first_time);
+    __ProxySetIfEarlier(first_time, uint64_t, uint64_t, first_time);
     __Proxy(last_time, uint64_t, time_t, time_t, last_time);
     __ProxySetIfLess(last_time, uint64_t, uint64_t, last_time);
 
@@ -624,6 +654,12 @@ public:
     __Proxy(mod_time, uint64_t, time_t, time_t, mod_time);
     void update_modtime() {
         set_mod_time(Globalreg::globalreg->last_tv_sec);
+
+        const auto mask = kis_device_mod_mask.load(std::memory_order_acquire);
+        if ((mod_queued.load(std::memory_order_relaxed) & mask) != mask) {
+            if (auto hook = kis_device_mod_hook.load(std::memory_order_acquire))
+                hook(this);
+        }
     }
 
     __Proxy(packets, uint64_t, uint64_t, uint64_t, packets);
@@ -662,6 +698,7 @@ public:
     __ProxyFullyDynamicTrackable(data_rrd, rrdt, data_rrd_id);
 
     __Proxy(channel, std::string, std::string, std::string, channel);
+    bool has_channel() const { return !channel->get().empty(); }
     __Proxy(frequency, double, double, double, frequency);
 
     __ProxyTrackable(manuf, tracker_element_string, manuf);
@@ -693,6 +730,8 @@ public:
 
     __ProxyTrackable(related_devices_map, tracker_element_string_map, related_devices_map);
     void add_related_device(const std::string& in_relationship, const device_key in_key);
+    // Removes the relationship too once its last device goes; false when it wasn't there
+    bool remove_related_device(const std::string& in_relationship, const device_key in_key);
 
     // Non-exported internal counter used for structured sorting
     uint64_t get_kis_internal_id() {
@@ -723,9 +762,20 @@ public:
     // Safe default until the owning phy says otherwise
     bool requires_list_lock{true};
 
+    // Set while devicename holds a DHCP name and the name source and time fields are present;
+    // read with get_dhcp_name_source.  In the padding after requires_list_lock, so no other
+    // member moves and the record doesn't grow.
+    dhcp_name::source dhcp_name_src{dhcp_name::source::none};
+
     std::array<std::atomic<uint64_t>, view_membership_capacity / 64> view_membership{};
 
     std::atomic<bool> removed{false};
+
+    std::atomic<uint8_t> mod_queued{0};
+
+    // Recheck all, phy and source views on the first packet, when the phy or
+    // sources change, and after a direct membership edit.
+    std::atomic<bool> view_membership_changed{true};
 
     // Lock the device, or nest inside a lock this thread already holds.  An exclusive
     // request while this thread holds only a shared lock can't be satisfied and throws.
@@ -860,10 +910,23 @@ protected:
     // Common name connected via preserialize
     std::shared_ptr<tracker_element_string> commonname;
 
-    // Printable basic type relevant to the phy, ie "Wired", "AP", "Bluetooth", etc.
-    // This can be set per-phy and is treated as a printable interpretation.
-    // This should be empty if the phy layer is unable to add something intelligent
+    // Shown type ("Wi-Fi AP", "Apple Watch") and simple type ("Wi-Fi", "BTLE"); both are
+    // shared per name, so they're swapped, never written
     std::shared_ptr<tracker_element_string> type_string;
+    std::shared_ptr<tracker_element_string> simple_type;
+
+    void swap_type_element(std::shared_ptr<tracker_element_string>& cvar,
+            const std::shared_ptr<tracker_element_string>& in) {
+        if (cvar == in || in == nullptr)
+            return;
+        if (cvar != nullptr)
+            erase(cvar);
+        insert(in);
+        cvar = in;
+    }
+
+    // The shown type element for the current simple type
+    std::shared_ptr<tracker_element_string> shown_simple_type() const;
 
     // Basic phy-neutral type for sorting and classification
     std::shared_ptr<tracker_element_uint64> basic_type_set;
@@ -947,6 +1010,20 @@ protected:
     // Device-reported position; see the proxies above, major change in 2026-10-R1
     uint16_t reported_location_id;
     uint16_t reported_location_cloud_id;
+
+    // Erase the name source and time, before a real name replaces the DHCP name
+    void drop_dhcp_name();
+
+    // Show name as the device name and common name (unless a user name is set), not as a real name
+    void show_dhcp_name(const std::string& name);
+
+    // Set the name source and time fields for a DHCP name from src
+    void set_dhcp_name_fields(dhcp_name::source src, int64_t ts);
+
+    static inline int name_time_id = -1;
+    // Shared, never written "dhcp" and "linked_dhcp" elements for every device's name source
+    static inline std::shared_ptr<tracker_element_string> name_source_dhcp;
+    static inline std::shared_ptr<tracker_element_string> name_source_linked;
 };
 
 // Scoped device lock that tolerates nesting within the same thread
