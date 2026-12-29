@@ -1781,6 +1781,15 @@ bool device_tracker::update_common_device_locked(const std::shared_ptr<kis_track
                     device->get_data_rrd()->add_sample(in_pack->common_info.datasize, Globalreg::globalreg->last_tv_sec);
                 }
 
+                // Counted by who was on the air: a packet to the device, or one of its own
+                // that an access point passes on, doesn't show that the device is there
+                if (in_pack->common_info.retry_valid && in_pack->common_info.link_tx == in_mac) {
+                    device->inc_tx_data_packets();
+
+                    if (!ram_no_rrd)
+                        device->get_tx_data_rrd()->add_sample(1, Globalreg::globalreg->last_tv_sec);
+                }
+
             } else if (in_pack->common_info.type == packet_basic_mgmt ||
                     in_pack->common_info.type == packet_basic_phy) {
                 device->inc_llc_packets();
