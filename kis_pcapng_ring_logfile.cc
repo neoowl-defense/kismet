@@ -170,10 +170,22 @@ uint64_t dir_size_bytes(const std::string& path) {
 
 } // anonymous namespace
 
+uint64_t kis_pcapng_ring_logfile::configured_file_size_bytes() {
+    auto file_size_mb = Globalreg::globalreg->kismet_config->fetch_opt_ulong("logging.pcapng_ring.file_size_mb", 8L);
+    // a 0 MB slot would rotate on every write
+    return static_cast<uint64_t>(std::max(file_size_mb, 1UL)) * 1024UL * 1024UL;
+}
+
+unsigned int kis_pcapng_ring_logfile::configured_file_count() {
+    auto count = static_cast<unsigned int>(
+            Globalreg::globalreg->kismet_config->fetch_opt_ulong("logging.pcapng_ring.file_count", 8L));
+    // a one-file "ring" is just rotation; need >=2
+    return std::max(count, 2U);
+}
+
 kis_pcapng_ring_logfile::kis_pcapng_ring_logfile(shared_log_builder in_builder) :
     kis_logfile(in_builder),
     pcapng{nullptr},
-    ring_file{nullptr},
     shutting_down{false},
     active_slot{0},
     active_slot_bytes{0},
@@ -183,88 +195,81 @@ kis_pcapng_ring_logfile::kis_pcapng_ring_logfile(shared_log_builder in_builder) 
 
     auto cfg = Globalreg::globalreg->kismet_config;
 
-    ring_dir = cfg->fetch_opt_dfl("pcapng_ring_dir", "/run/kismet/ring");
-    persist_dir = cfg->fetch_opt_dfl("pcapng_ring_persist_dir",
+    ring_dir = cfg->fetch_opt_dfl("logging.pcapng_ring.dir", "/run/kismet/ring");
+    persist_dir = cfg->fetch_opt_dfl("logging.pcapng_ring.persist.dir",
             "/var/lib/kismet/captures");
 
     // 64 MB total (8 files * 8 MB) by default — chosen conservatively so
     // the ring fits comfortably on small/embedded targets. Bump on larger
-    // sensors via the pcapng_ring_file_size_mb / _file_count config keys.
-    auto file_size_mb = cfg->fetch_opt_ulong("pcapng_ring_file_size_mb", 8L);
-    if (file_size_mb < 1)
-        file_size_mb = 1; // a 0 MB slot would rotate on every write
-    ring_file_size_bytes = static_cast<uint64_t>(file_size_mb) * 1024UL * 1024UL;
-
-    ring_file_count = static_cast<unsigned int>(
-            cfg->fetch_opt_ulong("pcapng_ring_file_count", 8L));
-    if (ring_file_count < 2)
-        ring_file_count = 2; // a one-file "ring" is just rotation; need >=2
+    // sensors via the logging.pcapng_ring.file_size_mb / file_count config keys.
+    ring_file_size_bytes = configured_file_size_bytes();
+    ring_file_count = configured_file_count();
 
     default_post_seconds = static_cast<unsigned int>(
-            cfg->fetch_opt_ulong("pcapng_ring_default_post_seconds", 30L));
+            cfg->fetch_opt_ulong("logging.pcapng_ring.default_post_seconds", 30L));
 
-    auto persist_max_mb = cfg->fetch_opt_ulong("pcapng_ring_persist_max_total_mb",
+    auto persist_max_mb = cfg->fetch_opt_ulong("logging.pcapng_ring.persist.max_total_mb",
             2048L);
     persist_max_total_bytes =
         static_cast<uint64_t>(persist_max_mb) * 1024UL * 1024UL;
 
     persist_max_age_days = static_cast<unsigned int>(
-            cfg->fetch_opt_ulong("pcapng_ring_persist_max_age_days", 14L));
+            cfg->fetch_opt_ulong("logging.pcapng_ring.persist.max_age_days", 14L));
 
     auto persist_min_free_mb = cfg->fetch_opt_ulong(
-            "pcapng_ring_persist_min_free_mb", 256L);
+            "logging.pcapng_ring.persist.min_free_mb", 256L);
     persist_min_free_bytes =
         static_cast<uint64_t>(persist_min_free_mb) * 1024UL * 1024UL;
 
     persist_prune_interval = static_cast<unsigned int>(
-            cfg->fetch_opt_ulong("pcapng_ring_persist_prune_interval", 60L));
+            cfg->fetch_opt_ulong("logging.pcapng_ring.persist.prune_interval", 60L));
     if (persist_prune_interval < 5)
         persist_prune_interval = 5;
 
     log_duplicate_packets = cfg->fetch_opt_bool(
-            "pcapng_ring_log_duplicate_packets",
-            cfg->fetch_opt_bool("pcapng_log_duplicate_packets", true));
+            "logging.pcapng_ring.duplicate_packets",
+            cfg->fetch_opt_bool("logging.pcapng.duplicate_packets", true));
     truncate_duplicate_packets = cfg->fetch_opt_bool(
-            "pcapng_ring_truncate_duplicate_packets",
-            cfg->fetch_opt_bool("pcapng_truncate_duplicate_packets", false));
+            "logging.pcapng_ring.truncate_duplicate_packets",
+            cfg->fetch_opt_bool("logging.pcapng.truncate_duplicate_packets", false));
     log_data_packets = cfg->fetch_opt_bool(
-            "pcapng_ring_log_data_packets",
-            cfg->fetch_opt_bool("pcapng_log_data_packets", true));
+            "logging.pcapng_ring.data_packets",
+            cfg->fetch_opt_bool("logging.pcapng.data_packets", true));
 
     // How far the writer may fall behind before packets are dropped from the ring; at least
     // 1MB, and no more than a slot: a rotation drains the whole backlog into the slot it
     // closes, so a slot can grow by up to the backlog.  The ring never blocks packet
-    // processing, unlike pcapng_log_blocking: it's for evidence around an event, and stalling
+    // processing, unlike logging.pcapng.blocking: it's for evidence around an event, and stalling
     // device tracking for it would cost more than it keeps.
     buffer_backlog =
-        cfg->fetch_opt_ulong("pcapng_ring_buffer_mb", PCAPNG_RING_DEFAULT_BUFFER_MB);
+        cfg->fetch_opt_ulong("logging.pcapng_ring.buffer_mb", PCAPNG_RING_DEFAULT_BUFFER_MB);
     buffer_backlog = std::max<size_t>(buffer_backlog, 1) * 1024 * 1024;
     if (buffer_backlog > ring_file_size_bytes) {
         // Only worth a word when it was asked for; the default is capped quietly on small slots
-        if (cfg->fetch_opt("pcapng_ring_buffer_mb") != "")
-            _MSG_INFO("pcapng_ring: pcapng_ring_buffer_mb is larger than a ring slot; using {} MB, "
-                    "the pcapng_ring_file_size_mb", ring_file_size_bytes / (1024 * 1024));
+        if (cfg->fetch_opt("logging.pcapng_ring.buffer_mb") != "")
+            _MSG_INFO("pcapng_ring: logging.pcapng_ring.buffer_mb is larger than a ring slot; using {} MB, "
+                    "the logging.pcapng_ring.file_size_mb", ring_file_size_bytes / (1024 * 1024));
         buffer_backlog = ring_file_size_bytes;
     }
 
     auto packetchain = Globalreg::fetch_mandatory_global_as<packet_chain>("PACKETCHAIN");
     pack_comp_l1data = packetchain->register_packet_component("L1RAW");
     pack_comp_linkframe = packetchain->register_packet_component("LINKFRAME");
+}
 
-    // Register the snapshot HTTP route here (logfile ctor), mirroring the
-    // pattern used by kis_databaselogfile / wiglecsv. `this` capture is safe
-    // because pcapng_ring_logfile_builder declares this log as a singleton —
-    // exactly one instance lives for the duration of the Kismet process.
-    // Kismet's beast HTTPD requires every route to have a `.<ext>` suffix
-    // even when the extensions list is empty — the route-match regex always
-    // appends \.([A-Za-z0-9]+). Declaring `cmd` here keeps the URL contract
-    // explicit and matches the pattern used by every other POST command
-    // endpoint in Kismet (see kis_databaselogfile.cc).
+// Registered while the log is open and removed on close, so a failed open, a
+// restart or a destroyed log never leaves the server calling into a stale instance.
+// Kismet's beast HTTPD requires every route to have a `.<ext>` suffix, hence `cmd`.
+void kis_pcapng_ring_logfile::register_snapshot_route() {
     auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
-    httpd->register_route("/logging/pcapng_ring/snapshot/:label",
-            {"POST"}, httpd->LOGON_ROLE, {"cmd"},
-            std::make_shared<kis_net_web_function_endpoint>(
-                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+    snapshot_route = std::make_shared<kis_net_web_function_endpoint>(
+                [this, weak = weak_from_this()](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                    auto self = weak.lock();
+                    if (self == nullptr) {
+                        con->set_status(503);
+                        return;
+                    }
+
                     std::ostream ostream(&con->response_stream());
 
                     auto label = con->uri_params()[":label"];
@@ -311,7 +316,10 @@ kis_pcapng_ring_logfile::kis_pcapng_ring_logfile(shared_log_builder in_builder) 
                         out["error"] = what;
                         ostream << out.dump();
                     }
-                }));
+                });
+
+    httpd->register_route("/logging/pcapng_ring/snapshot/:label",
+            {"POST"}, httpd->LOGON_ROLE, {"cmd"}, snapshot_route);
 }
 
 kis_pcapng_ring_logfile::~kis_pcapng_ring_logfile() {
@@ -333,7 +341,7 @@ bool kis_pcapng_ring_logfile::open_log(const std::string& /*in_template*/,
     // The ring directory MUST exist and be writable. Kismet (per docs) does
     // not create log directories implicitly — operators are expected to
     // provision /run/kismet/ring (tmpfs) at boot via systemd-tmpfiles or
-    // equivalent. Same convention as log_prefix.
+    // equivalent. Same convention as logging.prefix.
     if (mkdir_p(ring_dir, 0700) != 0) {
         _MSG_ERROR("pcapng_ring: failed to create ring directory '{}' - {}",
                 ring_dir, kis_strerror_r(errno));
@@ -354,7 +362,7 @@ bool kis_pcapng_ring_logfile::open_log(const std::string& /*in_template*/,
     set_int_log_path(first_path);
     set_int_log_template("");
 
-    ring_file = fopen(first_path.c_str(), "w");
+    ring_file.reset(fopen(first_path.c_str(), "w"));
     if (ring_file == nullptr) {
         _MSG_ERROR("pcapng_ring: failed to open ring slot '{}' - {}",
                 first_path, kis_strerror_r(errno));
@@ -412,9 +420,9 @@ bool kis_pcapng_ring_logfile::open_log(const std::string& /*in_template*/,
             auto sz = buf->get(&data);
 
             if (sz > 0) {
-                if (fwrite(data, sz, 1, ring_file) != 1) {
+                if (fwrite(data, sz, 1, ring_file.get()) != 1) {
                     int e = errno;
-                    bool ferr = ferror(ring_file);
+                    bool ferr = ferror(ring_file.get());
                     _MSG_ERROR("pcapng_ring: error writing to ring slot '{}' - {}",
                             ring_slot_path(active_slot),
                             ferr ? kis_strerror_r(e) : "short write");
@@ -472,6 +480,8 @@ bool kis_pcapng_ring_logfile::open_log(const std::string& /*in_template*/,
 
     prune_t = std::thread([this]() { prune_loop(); });
 
+    register_snapshot_route();
+
     return true;
 }
 
@@ -492,7 +502,7 @@ void kis_pcapng_ring_logfile::report_drops(bool final) {
 
     const auto msg = fmt::format("pcapng_ring: dropped {} packets ({} total) because writing "
             "the ring could not keep up; snapshots may be missing packets.  Increase "
-            "pcapng_ring_buffer_mb (at most pcapng_ring_file_size_mb)",
+            "logging.pcapng_ring.buffer_mb (at most logging.pcapng_ring.file_size_mb)",
             dropped - reported_drops, dropped);
 
     // Logs are closed after the message bus stops printing during shutdown
@@ -540,7 +550,7 @@ bool kis_pcapng_ring_logfile::rotate_ring() {
     // Open (truncating) the next slot before swapping anything, so a failure leaves the
     // current slot running instead of losing packets; the caller retries later.  Once the
     // ring has cycled this discards the oldest data.
-    FILE *new_file = fopen(new_path.c_str(), "w");
+    auto new_file = pcapng_unique_file(fopen(new_path.c_str(), "w"));
     if (new_file == nullptr) {
         _MSG_ERROR("pcapng_ring: failed to open next ring slot '{}' - {}; continuing to write "
                 "'{}'", new_path, kis_strerror_r(errno), ring_slot_path(active_slot));
@@ -553,7 +563,7 @@ bool kis_pcapng_ring_logfile::rotate_ring() {
         old_buffer = buffer;
     }
 
-    auto old_file = ring_file;
+    auto old_file = std::move(ring_file);
     auto old_path = ring_slot_path(active_slot);
 
     // Swap to a new buffer; the new SHB lands in the new buffer immediately
@@ -577,7 +587,7 @@ bool kis_pcapng_ring_logfile::rotate_ring() {
     rotate_at_bytes = ring_file_size_bytes;
 
     set_int_log_path(new_path);
-    ring_file = new_file;
+    ring_file = std::move(new_file);
 
     // Drain the tail of the old buffer (anything still in flight before the
     // restart_stream swap) into the closing slot. pcapng has moved off the
@@ -586,13 +596,12 @@ bool kis_pcapng_ring_logfile::rotate_ring() {
         char *data;
         auto sz = old_buffer->get(&data);
         if (sz > 0) {
-            if (fwrite(data, sz, 1, old_file) != 1) {
+            if (fwrite(data, sz, 1, old_file.get()) != 1) {
                 int e = errno;
                 _MSG_ERROR("pcapng_ring: error draining ring slot '{}' - {}",
                         old_path,
-                        ferror(old_file) ? kis_strerror_r(e) : "short write");
+                        ferror(old_file.get()) ? kis_strerror_r(e) : "short write");
                 // Don't call close_log() from the writer thread; it joins it
-                fclose(old_file);
                 writer_failed();
                 return true;
             }
@@ -600,7 +609,7 @@ bool kis_pcapng_ring_logfile::rotate_ring() {
         old_buffer->consume(sz);
     }
 
-    fclose(old_file);
+    old_file.reset();
     // old_buffer's shared_ptr drops here; the buffer object lives until any
     // outstanding snapshot-thread copy (via force_rotate_now) also drops.
     return true;
@@ -616,6 +625,14 @@ void kis_pcapng_ring_logfile::close_log() {
 
     set_int_log_open(false);
     shutting_down = true;
+
+    if (snapshot_route != nullptr) {
+        auto httpd = Globalreg::fetch_global_as<kis_net_beast_httpd>();
+        if (httpd != nullptr)
+            httpd->remove_route(snapshot_route);
+        snapshot_route.reset();
+    }
+
     // Wake any snapshot thread blocked in force_rotate_now() so it
     // returns false promptly instead of waiting the full 5s timeout.
     rotation_cv.notify_all();
@@ -634,10 +651,7 @@ void kis_pcapng_ring_logfile::close_log() {
     if (prune_t.joinable())
         prune_t.join();
 
-    if (ring_file != nullptr) {
-        fclose(ring_file);
-        ring_file = nullptr;
-    }
+    ring_file.reset();
 
     if (pcapng != nullptr) {
         report_drops(true);
@@ -692,7 +706,7 @@ void kis_pcapng_ring_logfile::concat_files(const std::vector<std::string>& sourc
     if (sources.empty())
         return;
 
-    FILE *out = fopen(dest.c_str(), "w");
+    auto out = pcapng_unique_file(fopen(dest.c_str(), "w"));
     if (out == nullptr) {
         int e = errno;
         throw std::runtime_error(fmt::format("failed to open '{}' for write: {}",
@@ -702,7 +716,7 @@ void kis_pcapng_ring_logfile::concat_files(const std::vector<std::string>& sourc
     std::vector<char> buf(SNAPSHOT_COPY_BUFFER_BYTES);
 
     for (const auto& src : sources) {
-        FILE *in = fopen(src.c_str(), "r");
+        auto in = pcapng_unique_file(fopen(src.c_str(), "r"));
         if (in == nullptr) {
             // A ring slot we listed a moment ago may have been overwritten by
             // a rotation in the interim — skip it rather than aborting the
@@ -713,31 +727,33 @@ void kis_pcapng_ring_logfile::concat_files(const std::vector<std::string>& sourc
         }
 
         while (true) {
-            size_t n = fread(buf.data(), 1, buf.size(), in);
+            size_t n = fread(buf.data(), 1, buf.size(), in.get());
             if (n == 0) {
-                if (ferror(in)) {
+                if (ferror(in.get())) {
                     int e = errno;
                     _MSG_ERROR("pcapng_ring: read error on '{}': {}",
                             src, kis_strerror_r(e));
                 }
                 break;
             }
-            size_t w = fwrite(buf.data(), 1, n, out);
+            size_t w = fwrite(buf.data(), 1, n, out.get());
             if (w != n) {
                 int e = errno;
-                bool ferr = ferror(out);
-                fclose(in);
-                fclose(out);
+                bool ferr = ferror(out.get());
                 throw std::runtime_error(fmt::format(
                         "short write to '{}' ({}/{} bytes): {}", dest, w, n,
                         ferr ? kis_strerror_r(e) : "no errno"));
             }
             *out_bytes += n;
         }
-        fclose(in);
     }
 
-    fclose(out);
+    // The last buffered bytes are written on close
+    if (fclose(out.release()) != 0) {
+        int e = errno;
+        throw std::runtime_error(fmt::format("failed to finish '{}': {}", dest,
+                    kis_strerror_r(e)));
+    }
 }
 
 bool kis_pcapng_ring_logfile::force_rotate_now(std::chrono::seconds timeout) {

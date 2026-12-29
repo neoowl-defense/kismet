@@ -35,7 +35,7 @@
 #include "logtracker.h"
 #include "pcapng_stream_futurebuf.h"
 
-// Default pcapng_ring_buffer_mb
+// Default logging.pcapng_ring.buffer_mb
 constexpr unsigned long PCAPNG_RING_DEFAULT_BUFFER_MB = 4;
 
 // Continuous wifi capture written to a multi-slot file ring on tmpfs. Steady
@@ -51,11 +51,20 @@ public:
     kis_pcapng_ring_logfile(shared_log_builder in_builder);
     virtual ~kis_pcapng_ring_logfile();
 
+    // logging.pcapng_ring.file_size_mb in bytes, and logging.pcapng_ring.file_count
+    static uint64_t configured_file_size_bytes();
+    static unsigned int configured_file_count();
+
     // in_template is unused — ring slots have fixed names inside ring_dir —
     // but the signature is fixed by kis_logfile.
     virtual bool open_log(const std::string& in_template,
             const std::string& in_path) override;
     virtual void close_log() override;
+
+    // The ring is a fixed size on tmpfs; only snapshots in persist_dir use disk space
+    virtual log_disk_footprint get_disk_footprint() override {
+        return {{}, {persist_dir}};
+    }
 
     // Atomically copy the current ring contents to
     //   <persist_dir>/<label>/pre.pcapng
@@ -69,6 +78,9 @@ public:
             uint64_t *out_dropped_window = nullptr);
 
 protected:
+    void register_snapshot_route();
+    std::shared_ptr<kis_net_web_endpoint> snapshot_route;
+
     // Rotate the active ring file: open (truncating) the next slot, swap to a
     // new buffer, then drain the old buffer into the current slot and close
     // it. Called from inside the writer thread loop only. Returns false,
@@ -121,12 +133,12 @@ protected:
     std::shared_ptr<future_chainbuf> buffer;
     std::mutex buffer_mutex;
 
-    FILE *ring_file;
+    pcapng_unique_file ring_file;
     std::thread stream_t;
     std::thread prune_t;
 
     // Atomic stop signal for the prune thread; checked between sleeps.
-    std::atomic<bool> shutting_down;
+    std::atomic<bool> shutting_down{false};
 
     // Active ring slot index (writer thread only).
     unsigned int active_slot;
@@ -140,7 +152,7 @@ protected:
     // rotation_cv so the snapshot can proceed. This indirection keeps all
     // rotate_ring() calls on the writer thread (avoids races with the
     // writer's fwrite + buffer access).
-    std::atomic<bool> force_rotate_pending;
+    std::atomic<bool> force_rotate_pending{false};
     std::mutex rotation_mutex;
     std::condition_variable rotation_cv;
     uint64_t rotation_count;  // monotonic; protected by rotation_mutex

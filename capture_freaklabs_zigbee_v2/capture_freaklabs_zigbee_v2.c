@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,28 +12,19 @@
 
 #include "../capture_framework.h"
 #include "../config.h"
+#include "../device_open.h"
 #include "capture_freaklabs_zigbee_v2.h"
 
 #define BUFFER_SIZE 256
-
-#if defined(SYS_OPENBSD)
-#define MODEMDEVICE "/dev/cuaU0"
-#else
-#define MODEMDEVICE "/dev/ttyUSB0"
-#endif
 
 #ifndef CRTSCTS
 #define CRTSCTS 020000000000 /*should be defined but isn't with the C99*/
 #endif
 
-#define LINKTYPE_IEEE802_15_4_NOFCS     230
-#define LINKTYPE_IEEE802_15_4           195
-
 #define FZ_CMD_FRAME        0x00
 #define FZ_CMD_CHANNEL      0x01
 #define FZ_CMD_GET_CHANNEL  0x81
 #define FZ_CMD_SET_CHANNEL  0x82
-#define FZ_PROTO_VERSION    1
 
 const uint8_t magic_legacy[] = {0x53, 0x6E, 0x69, 0x66};
 const uint8_t magic[] = {0xC1, 0x1F, 0xFE, 0x72};
@@ -99,6 +91,55 @@ int get_baud(int baud) {
     }
 }
 
+/* A decimal baudrate= value up to the highest rate get_baud() knows; signs,
+ * trailing junk and values that would wrap are -1; spaces around it are
+ * skipped */
+static int parse_baud(const char *str) {
+    char *end;
+    long v;
+
+    if (str == NULL)
+        return -1;
+
+    str += strspn(str, " \t\r\n");
+
+    if (str[0] < '0' || str[0] > '9')
+        return -1;
+
+    errno = 0;
+    v = strtol(str, &end, 10);
+    end += strspn(end, " \t\r\n");
+
+    if (errno != 0 || *end != '\0' || v <= 0 || v > 4000000)
+        return -1;
+
+    return (int) v;
+}
+
+/* A decimal channel from min to max, as in the catsniffer helper, with spaces
+ * around it skipped (as in "11, 15, 20" lists); anything else is -1 */
+static int parse_channel(const char *str, int min, int max) {
+    char *end;
+    long v;
+
+    if (str == NULL)
+        return -1;
+
+    str += strspn(str, " \t\r\n");
+
+    if (str[0] < '0' || str[0] > '9')
+        return -1;
+
+    errno = 0;
+    v = strtol(str, &end, 10);
+    end += strspn(end, " \t\r\n");
+
+    if (errno != 0 || *end != '\0' || v < min || v > max)
+        return -1;
+
+    return (int) v;
+}
+
 int write_command(kis_capture_handler_t *caph, local_freaklabs_t *freak, uint8_t *cmd,
                   size_t len) {
     char errstr[STATUS_MAX];
@@ -115,6 +156,9 @@ int write_command(kis_capture_handler_t *caph, local_freaklabs_t *freak, uint8_t
     fz_cmd_len = sizeof(fz_cmd) + len;
 
     zcmd = (fz_cmd *) malloc(fz_cmd_len);
+    if (zcmd == NULL)
+        return -1;
+
     memcpy(zcmd->cmd_magic, magic, sizeof(magic));
     zcmd->version = 1;
     memcpy(zcmd->cmd, cmd, len);
@@ -124,9 +168,11 @@ int write_command(kis_capture_handler_t *caph, local_freaklabs_t *freak, uint8_t
                  freak->name, strerror(errno));
         cf_send_error(caph, 0, errstr);
         cf_handler_spindown(caph);
+        free(zcmd);
         return -1;
     }
 
+    free(zcmd);
     return 1;
 }
 
@@ -168,17 +214,26 @@ uint8_t get_channel(kis_capture_handler_t *caph, local_freaklabs_t *freak) {
 void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
     local_channel_t *ret_localchan;
     unsigned int parsechan;
+    int parsed;
     char errstr[STATUS_MAX];
 
-    printf("translate %s\n", chanstr);
-
-    if (sscanf(chanstr, "%u", &parsechan) != 1) {
-        snprintf(errstr, STATUS_MAX, "unable to parse channel; freaklabs channels are integers");
+    /* Strict apart from surrounding spaces: no signs, trailing junk or
+     * wrapped values; the band
+     * range is checked when the channel is set */
+    if ((parsed = parse_channel(chanstr, 0, 26)) < 0) {
+        snprintf(errstr, STATUS_MAX, "unable to parse channel; freaklabs channels are integers from 0 to 26");
         cf_send_message(caph, errstr, MSGFLAG_INFO);
         return NULL;
     }
 
+    parsechan = (unsigned int) parsed;
+
     ret_localchan = (local_channel_t *) malloc(sizeof(local_channel_t));
+    if (ret_localchan == NULL) {
+        cf_send_message(caph, "out of memory creating channel object", MSGFLAG_ERROR);
+        return NULL;
+    }
+
     ret_localchan->channel = parsechan;
 
     return ret_localchan;
@@ -195,7 +250,7 @@ int chancontrol_callback(kis_capture_handler_t *caph, uint32_t seqno, void *priv
     }
 
     if ((localfreak->band == 0 && channel->channel != 0) ||
-            (localfreak->band == 1 && (channel == 0 || channel->channel >= 11)) ||
+            (localfreak->band == 1 && (channel->channel == 0 || channel->channel >= 11)) ||
             (localfreak->band == 2 && (channel->channel < 11 || channel->channel > 26))) {
         snprintf(errstr, STATUS_MAX, "invalid channel for this freaklabs device (%u not in band %u)", channel->channel, localfreak->band);
         cf_send_warning(caph, errstr);
@@ -238,6 +293,10 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
     }
 
     interface = strndup(placeholder, placeholder_len);
+    if (interface == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
 
     /* Look for the interface type */
     if (strstr(interface, "freaklabs") != interface) {
@@ -246,8 +305,14 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
         return 0;
     }
 
+    free(interface);
+
     if ((placeholder_len = cf_find_flag(&placeholder, "device", definition)) > 0) {
         device = strndup(placeholder, placeholder_len);
+        if (device == NULL) {
+            snprintf(msg, STATUS_MAX, "Out of memory");
+            return -1;
+        }
     } else {
         snprintf(msg, STATUS_MAX, "Expected device= path to serial device in definition");
         return 0;
@@ -273,6 +338,13 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
         *uuid = strdup(errstr);
     }
 
+    free(device);
+
+    if (*uuid == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
+
     int n_chans = 0;
     int s_chan = 0;
 
@@ -287,14 +359,21 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
         s_chan = 11;
     }
 
-    (*ret_interface)->channels = (char **) malloc(sizeof(char *) * n_chans);
-    for (int i = s_chan; i < n_chans - s_chan; i++) {
-        char chstr[3];
-        snprintf(chstr, 3, "%d", i);
-        (*ret_interface)->channels[i - s_chan] = strdup(chstr);
+    /* The framework frees the list after the probe, as far as channels_len */
+    if (((*ret_interface)->channels = (char **) calloc(n_chans, sizeof(char *))) == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
     }
 
-    (*ret_interface)->channels_len = n_chans;
+    for (int i = s_chan; i < s_chan + n_chans; i++) {
+        char chstr[3];
+        snprintf(chstr, 3, "%d", i);
+        if (((*ret_interface)->channels[i - s_chan] = strdup(chstr)) == NULL) {
+            snprintf(msg, STATUS_MAX, "Out of memory");
+            return -1;
+        }
+        (*ret_interface)->channels_len++;
+    }
 
     return 1;
 }
@@ -311,7 +390,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     char errstr[STATUS_MAX];
 
     char *localbaudratestr = NULL;
-    unsigned int *localbaudrate = NULL;
+    int localbaudrate;
+    int b;
 
     /* 0: 800mhz
      * 1: 900mhz (0-11)
@@ -327,7 +407,10 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return -1;
     }
 
-    localfreak->interface = strndup(placeholder, placeholder_len);
+    if ((localfreak->interface = strndup(placeholder, placeholder_len)) == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
 
     if ((placeholder_len = cf_find_flag(&placeholder, "name", definition)) > 0) {
         localfreak->name = strndup(placeholder, placeholder_len);
@@ -335,8 +418,18 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         localfreak->name = strdup(localfreak->interface);
     }
 
+    if (localfreak->name == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
+
     if ((placeholder_len = cf_find_flag(&placeholder, "device", definition)) > 0) {
         device = strndup(placeholder, placeholder_len);
+
+        if (device == NULL) {
+            snprintf(msg, STATUS_MAX, "%s out of memory", localfreak->name);
+            return -1;
+        }
     } else {
         snprintf(msg, STATUS_MAX, "%s expected device= path to serial device in definition", localfreak->name);
         return -1;
@@ -344,19 +437,34 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     if ((placeholder_len = cf_find_flag(&placeholder, "baudrate", definition)) > 0) {
         localbaudratestr = strndup(placeholder, placeholder_len);
-        localbaudrate = (unsigned int *) malloc(sizeof(unsigned int));
-        *localbaudrate = atoi(localbaudratestr);
-        free(localbaudratestr);
 
-        if (localbaudrate == NULL) {
+        if (localbaudratestr == NULL) {
             snprintf(msg, STATUS_MAX, "%s could not parse baudrate option "
                                       "provided in source definition", localfreak->name);
+            free(device);
             return -1;
         }
 
-        localfreak->baudrate = get_baud(*localbaudrate);
+        localbaudrate = parse_baud(localbaudratestr);
+        free(localbaudratestr);
 
-        free(localbaudrate);
+        if (localbaudrate < 0) {
+            snprintf(msg, STATUS_MAX, "%s invalid baudrate= value in source definition",
+                    localfreak->name);
+            free(device);
+            return -1;
+        }
+
+        b = get_baud(localbaudrate);
+
+        if (b < 0) {
+            snprintf(msg, STATUS_MAX, "%s unsupported baudrate=%d in source definition",
+                    localfreak->name, localbaudrate);
+            free(device);
+            return -1;
+        }
+
+        localfreak->baudrate = (speed_t) b;
     } else {
         localfreak->baudrate = D_BAUDRATE;
     }
@@ -381,12 +489,26 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         *uuid = strdup(errstr);
     }
 
-    /* open for r/w but no tty */
-    localfreak->fd = open(device, O_RDWR | O_NOCTTY);
+    if (*uuid == NULL) {
+        snprintf(msg, STATUS_MAX, "%s out of memory", localfreak->name);
+        free(device);
+        return -1;
+    }
+
+    localfreak->fd = cf_open_device(device, O_RDWR, CF_DEVICE_TTY, errstr, STATUS_MAX);
 
     if (localfreak->fd < 0) {
-        snprintf(msg, STATUS_MAX, "%s failed to open serial device - %s", localfreak->name, strerror(errno));
+        snprintf(msg, STATUS_MAX, "%s failed to open serial device - %s", localfreak->name, errstr);
+        free(device);
         return -1;
+    }
+
+    free(device);
+
+    /* Root was needed only for the open */
+    if (cf_drop_to_real_ids() < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not drop root privileges", localfreak->name);
+        goto close_fail;
     }
 
     tcgetattr(localfreak->fd, &localfreak->oldtio);
@@ -415,13 +537,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     if (tcsetattr(localfreak->fd, TCSANOW, &localfreak->newtio)) {
         snprintf(msg, STATUS_MAX, "%s failed to set serial device options - %s",
                  localfreak->name, strerror(errno));
-        return -1;
+        goto close_fail;
     }
 
     if (tcflush(localfreak->fd, TCIOFLUSH)) {
         snprintf(msg, STATUS_MAX, "%s failed to flush serial device - %s",
                  localfreak->name, strerror(errno));
-        return -1;
+        goto close_fail;
     }
 
     int n_chans = 0;
@@ -438,33 +560,81 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         s_chan = 11;
     }
 
-    (*ret_interface)->channels = (char **) malloc(sizeof(char *) * n_chans);
+    /* The framework frees the list after the open, as far as channels_len */
+    if (((*ret_interface)->channels = (char **) calloc(n_chans, sizeof(char *))) == NULL) {
+        snprintf(msg, STATUS_MAX, "%s out of memory", localfreak->name);
+        goto close_fail;
+    }
+
     for (int i = s_chan; i < s_chan + n_chans; i++) {
         char chstr[3];
         snprintf(chstr, 3, "%d", i);
-        (*ret_interface)->channels[i - s_chan] = strdup(chstr);
+        if (((*ret_interface)->channels[i - s_chan] = strdup(chstr)) == NULL) {
+            snprintf(msg, STATUS_MAX, "%s out of memory", localfreak->name);
+            goto close_fail;
+        }
+        (*ret_interface)->channels_len++;
     }
-
-    (*ret_interface)->channels_len = n_chans;
 
     localfreak->band = band;
 
     return 1;
+
+close_fail:
+    close(localfreak->fd);
+    localfreak->fd = -1;
+    return -1;
 }
 
 /* Work around serial port oddness and keep spinning reading from the serial 
- * device until we get the amount of data we want or until it errors out. */
-int spin_read(int fd, uint8_t *buf, size_t len) {
+ * device until we get the amount of data we want or until it errors out.  An idle
+ * device waits until spindown; a frame that stalls part way is returned short. */
+int spin_read(kis_capture_handler_t *caph, int fd, uint8_t *buf, size_t len) {
     size_t read_so_far = 0;
+    int stalled = 0;
     int r;
 
     while (read_so_far < len) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+
+        if (caph->spindown)
+            break;
+
+        r = poll(&pfd, 1, 1000);
+
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+
+        if (r == 0) {
+            if (read_so_far > 0 && ++stalled >= 5)
+                break;
+            continue;
+        }
+
+        /* unplugged */
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            errno = EIO;
+            return -1;
+        }
+
         r = read(fd, buf + read_so_far, len - read_so_far);
 
         if (r < 0) {
+            if (errno == EINTR || errno == EAGAIN)
+                continue;
             return r;
         }
 
+        /* readable but no data is a hangup */
+        if (r == 0) {
+            errno = EIO;
+            return -1;
+        }
+
+        stalled = 0;
         read_so_far += r;
     }
   
@@ -501,7 +671,7 @@ void capture_thread(kis_capture_handler_t *caph) {
             break;
         }
 
-        r = spin_read(localfreak->fd, buf, sizeof(fz_hdr));
+        r = spin_read(caph, localfreak->fd, buf, sizeof(fz_hdr));
 
         if (r < 0) {
             snprintf(errstr, BUFFER_SIZE, "%s - error reading from serial: %s",
@@ -511,19 +681,9 @@ void capture_thread(kis_capture_handler_t *caph) {
             break;
         }
 
-        if (r == 0) {
-            snprintf(errstr, BUFFER_SIZE, "%s - serial connection closed", localfreak->name);
-            cf_send_error(caph, 0, errstr);
-            cf_handler_spindown(caph);
-            break;
-        }
-
-        if (r < sizeof(fz_hdr)) {
-            snprintf(errstr, BUFFER_SIZE, "%s - serial connection failed to read full header", localfreak->name);
-            cf_send_error(caph, 0, errstr);
-            cf_handler_spindown(caph);
-            break;
-        }
+        /* idle, spindown, or a stalled partial header */
+        if (r < sizeof(fz_hdr))
+            continue;
 
         /* Silently skip ahead if there's no magic */
         if (memcmp(hdr->magic, magic, 4) != 0 && memcmp(hdr->magic, magic_legacy, 4) != 0) {
@@ -535,7 +695,7 @@ void capture_thread(kis_capture_handler_t *caph) {
             pkt_len = hdr->version;
         } else {
             /* two-byte header of command and length */
-            r = spin_read(localfreak->fd, buf, sizeof(fz_cmd_hdr));
+            r = spin_read(caph, localfreak->fd, buf, sizeof(fz_cmd_hdr));
 
             if (r < 0) {
                 snprintf(errstr, BUFFER_SIZE, "%s - error reading from serial: %s",
@@ -545,19 +705,8 @@ void capture_thread(kis_capture_handler_t *caph) {
                 break;
             }
 
-            if (r == 0) {
-                snprintf(errstr, BUFFER_SIZE, "%s - serial connection closed", localfreak->name);
-                cf_send_error(caph, 0, errstr);
-                cf_handler_spindown(caph);
-                break;
-            }
-
-            if (r < sizeof(fz_hdr)) {
-                snprintf(errstr, BUFFER_SIZE, "%s - serial connection failed to read full header", localfreak->name);
-                cf_send_error(caph, 0, errstr);
-                cf_handler_spindown(caph);
-                break;
-            }
+            if (r < sizeof(fz_cmd_hdr))
+                continue;
 
             if (cmd_hdr->cmd == FZ_CMD_CHANNEL) {
                 localfreak->channel = cmd_hdr->val;
@@ -573,7 +722,7 @@ void capture_thread(kis_capture_handler_t *caph) {
         }
 
         /* Read into packet buffer; buffer is always big enough to hold a uint8 length so no extra checks */
-        r = spin_read(localfreak->fd, buf, pkt_len);
+        r = spin_read(caph, localfreak->fd, buf, pkt_len);
 
         if (r < 0) {
             snprintf(errstr, BUFFER_SIZE, "%s - error reading from serial: %s",
@@ -583,19 +732,8 @@ void capture_thread(kis_capture_handler_t *caph) {
             break;
         }
 
-        if (r == 0) {
-            snprintf(errstr, BUFFER_SIZE, "%s - serial connection closed", localfreak->name);
-            cf_send_error(caph, 0, errstr);
-            cf_handler_spindown(caph);
-            break;
-        }
-
-        if (r < pkt_len) {
-            snprintf(errstr, BUFFER_SIZE, "%s - serial connection failed to read full header", localfreak->name);
-            cf_send_error(caph, 0, errstr);
-            cf_handler_spindown(caph);
-            break;
-        }
+        if (r < pkt_len)
+            continue;
 
 
         while (1) {
@@ -608,6 +746,7 @@ void capture_thread(kis_capture_handler_t *caph) {
                 snprintf(errstr, BUFFER_SIZE, "%s - unable to send packet to Kismet server", localfreak->name);
                 cf_send_error(caph, 0, errstr);
                 cf_handler_spindown(caph);
+                break;
             } else if (r == 0) {
                 cf_handler_wait_ringbuffer(caph);
                 continue;
@@ -670,6 +809,12 @@ int main(int argc, char *argv[]) {
 
     /* Strip our privs */
     cf_drop_most_caps(caph);
+
+    /* So the capture threads lose their capabilities too when the open drops root */
+    if (cf_clear_keepcaps() < 0) {
+        fprintf(stderr, "FATAL: could not clear keep-caps: %s\n", strerror(errno));
+        return -1;
+    }
 
     cf_handler_loop(caph);
 

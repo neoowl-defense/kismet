@@ -18,10 +18,13 @@
 
 #include "config.h"
 #include "kis_gps.h"
+#include "config_definition.h"
 
 #include "messagebus.h"
 #include "timetracker.h"
 #include "gpstracker.h"
+
+#include <cctype>
 
 namespace {
     template<typename T>
@@ -57,6 +60,48 @@ kis_gps::~kis_gps() {
 
 }
 
+void kis_gps::set_int_gps_definition(const std::string& in_definition) {
+    auto redacted = config_definition_redacted(in_definition);
+    kis_lock_guard<kis_mutex> lk(data_mutex, __func__);
+    gps_definition_raw = in_definition;
+    set_tracker_value<std::string>(gps_definition, redacted);
+}
+
+std::optional<uuid> kis_gps::definition_uuid(const std::string& in_definition, const std::string& in_uuid_opt) {
+    if (!in_uuid_opt.empty()) {
+        uuid u(in_uuid_opt);
+
+        if (u.error)
+            return std::nullopt;
+
+        return u;
+    }
+
+    // Combine the server name and the definition, checksum it, and munge it into a UUID like
+    // we do for datasources.  The API serves it, so the checksum never covers a secret;
+    // definitions without one keep their UUID.
+    const auto id = Globalreg::globalreg->servername + config_definition_secrets_redacted(in_definition);
+    char ubuf[40];
+
+    snprintf(ubuf, 40, "%08X-0000-0000-0000-0000%08X",
+            adler32_checksum("kismet_gps", strlen("kismet_gps")) & 0xFFFFFFFF,
+            adler32_checksum(id.c_str(), id.length()) & 0xFFFFFFFF);
+
+    return uuid(ubuf);
+}
+
+bool kis_gps::valid_name(const std::string& in_name) {
+    if (in_name.empty() || in_name.length() > 64)
+        return false;
+
+    for (auto c : in_name) {
+        if (!(isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.'))
+            return false;
+    }
+
+    return true;
+}
+
 bool kis_gps::open_gps(std::string in_definition) {
     kis_lock_guard<kis_mutex> lk(gps_mutex, "kis_gps open_gps");
 
@@ -67,36 +112,26 @@ bool kis_gps::open_gps(std::string in_definition) {
     // We already had to extract the type= option in the gps tracker to get to
     // here but it's easier to just do it again and happens very very rarely
 
-    // gps=type:name=whatever,etc=something
-   
-    size_t cpos = in_definition.find(":");
-
-    // Turn the rest into an opt vector
-    std::vector<opt_pair> options;
-
-    std::string types;
+    // kismet.gps=type:name=whatever,etc=something
+    const auto def = config_definition::from_line(in_definition);
 
     // If there's no ':' then there are no options
-    if (cpos == std::string::npos) {
-        types = in_definition;
-    } else {
-        types = in_definition.substr(0, cpos);
-
+    if (def.has_options()) {
         // Blow up if we fail parsing
-        if (string_to_opts(in_definition.substr(cpos + 1, 
-                        in_definition.size() - cpos - 1), ",", &options) < 0) {
+        if (!def.options_split())
             return false;
-        }
 
-        for (auto i = options.begin(); i != options.end(); ++i) {
-            source_definition_opts[str_lower((*i).opt)] = (*i).val;
-        }
+        // Lowercased names, the last of a repeated option wins, and options from an
+        // earlier definition stay
+        for (const auto& [k, v] : def.last_wins_map())
+            source_definition_opts[k] = v;
     }
 
     // A reconnect reopens with the same definition; keep the name instead of finding
     // our own name in use and picking a new one
     if (get_gps_name().empty()) {
-        std::string sname = fetch_opt("name", source_definition_opts);
+        // As the API and messages show it, so the name in use is the one found free
+        std::string sname = config_definition_display(fetch_opt("name", source_definition_opts));
         if (sname != "") {
             set_int_gps_name(gpstracker->find_next_name(sname));
         } else {
@@ -104,31 +139,15 @@ bool kis_gps::open_gps(std::string in_definition) {
         }
     }
 
-    std::string suuid = fetch_opt("uuid", source_definition_opts);
-    if (suuid != "") {
-        // Use the static UUID from the definition
-        uuid u(suuid);
+    const auto u = definition_uuid(in_definition, fetch_opt("uuid", source_definition_opts));
 
-        if (u.error) {
-            _MSG("Invalid UUID passed in GPS definition as uuid=... for " + 
-                    get_gps_name(), MSGFLAG_FATAL);
-            return false;
-        }
-
-        set_int_gps_uuid(u);
-    } else {
-        // Otherwise combine the server name and the definition, checksum it, and 
-        // munge it into a UUID like we do for datasources
-        std::string id = Globalreg::globalreg->servername + in_definition;
-        char ubuf[40];
-
-        snprintf(ubuf, 40, "%08X-0000-0000-0000-0000%08X",
-                adler32_checksum("kismet_gps", strlen("kismet_gps")) & 0xFFFFFFFF,
-                adler32_checksum(id.c_str(), id.length()) & 0xFFFFFFFF);
-        uuid u(ubuf);
-
-        set_int_gps_uuid(u);
+    if (!u.has_value()) {
+        _MSG("Invalid UUID passed in GPS definition as uuid=... for " +
+                get_gps_name(), MSGFLAG_FATAL);
+        return false;
     }
+
+    set_int_gps_uuid(*u);
 
     std::string sprio = fetch_opt("priority", source_definition_opts);
     if (sprio != "") {
@@ -145,7 +164,7 @@ bool kis_gps::open_gps(std::string in_definition) {
         set_int_gps_priority(gps_prototype->get_gps_priority());
     }
 
-    set_int_gps_data_only(fetch_opt_bool("dataonly", source_definition_opts, false));
+    set_int_gps_data_only(forced_data_only() || fetch_opt_bool("dataonly", source_definition_opts, false));
 
     set_int_gps_reconnect(fetch_opt_bool("reconnect", source_definition_opts, true));
 
@@ -201,12 +220,29 @@ double kis_gps::gps_calc_heading(double in_lat, double in_lon, double in_lat2,
     return (double) gps_rad_to_deg(angle);
 }
 
+void kis_gps::calc_heading_from(const std::shared_ptr<kis_gps_packinfo>& loc,
+        const std::shared_ptr<kis_gps_packinfo>& prev, time_t& last_calc) {
+    if (loc == nullptr || prev == nullptr || prev->fix < 2)
+        return;
+
+    loc->heading = prev->heading;
+    loc->heading_valid = prev->heading_valid;
+
+    if (loc->tv.tv_sec - last_calc <= 5 || (loc->lat == prev->lat && loc->lon == prev->lon))
+        return;
+
+    // Heading from the previous position to the new one
+    loc->heading = gps_calc_heading(prev->lat, prev->lon, loc->lat, loc->lon);
+    loc->heading_valid = true;
+    last_calc = loc->tv.tv_sec;
+}
+
 double kis_gps::gps_rad_to_deg(double x) {
     return (x/M_PI) * 180.0;
 }
 
 double kis_gps::gps_deg_to_rad(double x) {
-    return 180/(x*M_PI);
+    return x * M_PI / 180.0;
 }
 
 double kis_gps::gps_earth_distance(double in_lat, double in_lon, 
@@ -285,6 +321,7 @@ void kis_gps::apply_fix(const gps_fix_update& update) {
 
     if (update.has_heading) {
         loc->heading = update.heading;
+        loc->heading_valid = true;
         fix_heading_time = now.tv_sec;
     }
 
@@ -306,8 +343,9 @@ void kis_gps::apply_fix(const gps_fix_update& update) {
     }
 
     if (update.has_position && !update.has_heading && prev->fix >= 2 &&
-            now.tv_sec - fix_heading_time > 5) {
-        loc->heading = gps_calc_heading(loc->lat, loc->lon, prev->lat, prev->lon);
+            now.tv_sec - fix_heading_time > 5 && (loc->lat != prev->lat || loc->lon != prev->lon)) {
+        loc->heading = gps_calc_heading(prev->lat, prev->lon, loc->lat, loc->lon);
+        loc->heading_valid = true;
         fix_heading_time = now.tv_sec;
     }
 
@@ -570,7 +608,7 @@ void kis_gps::update_locations() {
     tracked_last_location->set_location(gps_last_location->lat, gps_last_location->lon);
     tracked_last_location->set_alt(gps_last_location->alt);
     tracked_last_location->set_speed(gps_last_location->speed);
-    tracked_last_location->set_heading(gps_last_location->heading);
+    tracked_last_location->set_heading_known(gps_last_location->heading_if_valid());
     tracked_last_location->set_fix(gps_last_location->fix);
     tracked_last_location->set_time_sec(gps_last_location->tv.tv_sec);
     tracked_last_location->set_time_usec(gps_last_location->tv.tv_usec);
@@ -578,7 +616,7 @@ void kis_gps::update_locations() {
     tracked_location->set_location(gps_location->lat, gps_location->lon);
     tracked_location->set_alt(gps_location->alt);
     tracked_location->set_speed(gps_location->speed);
-    tracked_location->set_heading(gps_location->heading);
+    tracked_location->set_heading_known(gps_location->heading_if_valid());
     tracked_location->set_fix(gps_location->fix);
     tracked_location->set_time_sec(gps_location->tv.tv_sec);
     tracked_location->set_time_usec(gps_location->tv.tv_usec);

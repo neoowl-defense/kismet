@@ -627,6 +627,12 @@ ac_header_cxx_list=
 : ${enable_year2038:=no}
 ac_subst_vars='LTLIBOBJS
 LIBOBJS
+CELL_USBSERIAL
+CELL_SELFTEST
+CELL_LOGTOOL_BINS
+BUILD_CAPTURE_CELL_QMI
+BUILD_CAPTURE_CELL_DIAG
+BUILD_CAPTURE_CELL_AT
 BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO
 BUILD_CAPTURE_ANTSDR_DRONEID
 BUILD_CAPTURE_USB_RADIACODE
@@ -646,17 +652,15 @@ BUILD_CAPTURE_TI_CC_2531
 BUILD_CAPTURE_TI_CC_2540
 BUILD_CAPTURE_NRF_MOUSEJACK
 BUILD_CAPTURE_FREAKLABS_ZIGBEEV2
+BUILD_CAPTURE_SDR_RTLAISADSB
 BUILD_CAPTURE_SDR_RTLAIS
+BUILD_CAPTURE_SDR_ZIGBEE900
 BUILD_CAPTURE_SDR_RTLADSBV2
 BUILD_CAPTURE_SDR_RTL433V2
-BUILD_CAPTURE_BT_GEIGER
-BUILD_CAPTURE_SDR_RTLADSB
-BUILD_CAPTURE_SDR_RTLAMR
-BUILD_CAPTURE_SDR_RTL433
 BUILD_CAPTURE_OSX_COREWLAN
 BUILD_CAPTURE_OPENBSD_WIFI
+BUILD_CAPTURE_WIRED
 BUILD_CAPTURE_LINUX_BLUETOOTH
-BUILD_CAPTURE_HACKRF_SWEEP
 BUILD_CAPTURE_LINUX_WIFI
 BUILD_CAPTURE_KISMETDB
 BUILD_CAPTURE_PCAPFILE
@@ -674,6 +678,9 @@ LIBBTBBCFLAGS
 LIBBTBBLIBS
 LIBUBERTOOTHCFLAGS
 LIBUBERTOOTHLIBS
+USBSERIAL_LIBS
+USBSERIAL_BINS
+BUILD_USBSERIAL
 FIRMWARECFLAGS
 FIRMWARELIBS
 liblzma_LIBS
@@ -743,6 +750,9 @@ BIN_DIR
 LOCALSTATE_DIR
 CONFFILE_DIR
 PLUGINLDFLAGS
+USBWIFI_WNOCFLAGS
+WNOCFLAGS
+WNOCXXFLAGS
 HAVE_CXX17
 HAVE_CXX20
 GCC_VERSION
@@ -812,13 +822,13 @@ SHELL'
 ac_subst_files=''
 ac_user_opts='
 enable_option_checking
+enable_optimization
 enable_homebrew
 enable_mutex_name_debug
 enable_capture_tools_only
 enable_element_typesafety
 enable_protobuf
 enable_protobuflite
-enable_python_tools
 with_python_interpreter
 enable_debuglibs
 enable_largefile
@@ -831,8 +841,8 @@ enable_pcre
 enable_require_pcre2
 with_openssl
 enable_libwebsockets
+enable_wired
 with_protoc
-enable_btgeiger
 enable_bladerf
 enable_libnm
 with_netlink_tiny
@@ -841,12 +851,14 @@ enable_wifi_coconut
 enable_firmware_compression
 enable_usbwifi
 enable_mm8108
+enable_usbserial
 enable_ubertooth
 enable_librtlsdr
+enable_cell
+enable_cell_selftest
 enable_mosquitto
 enable_lmsensors
 with_suidgroup
-enable_optimization
 enable_asan
 enable_tsan
 enable_year2038
@@ -1515,6 +1527,7 @@ Optional Features:
   --disable-option-checking  ignore unrecognized --enable/--with options
   --disable-FEATURE       do not include FEATURE (same as --enable-FEATURE=no)
   --enable-FEATURE[=ARG]  include FEATURE [ARG=yes]
+  --disable-optimization        disable -Ox gcc optimization
   --enable-homebrew       Automatically enable detecting libraries from
                           homebrew on macOS
   --disable-mutex-name-debug
@@ -1527,8 +1540,6 @@ Optional Features:
   --enable-protobuf       Enable protobuf support for older remote datasources
   --enable-protobuflite   Force building with protobuf-lite instead of full
                           protobuf
-  --enable-python-tools   Enable building (legacy) Python modules and
-                          Python-only data sources
   --disable-debuglibs     Disable libdw and bfd libs which aid in debugging
   --disable-largefile     omit support for large files
   --disable-mutextimeout  Disable failsafe thread mutex timer, use with
@@ -1540,7 +1551,8 @@ Optional Features:
   --disable-libwebsockets Disable C-based libwebsockets, this will only impact
                           building remote capture sources. The Kismet server
                           will still have websockets support.
-  --enable-btgeiger       Enable custom BTLE connected geiger counter input
+  --disable-wired         Disable the wired (Ethernet) capture source; built
+                          by default on Linux with libcap
   --enable-bladerf        Enable bladeRF2-wiphy support
   --disable-libnm         Disable libnm networkmanager support
   --disable-libusb        Disable libUSB support and any libUSB based data
@@ -1555,12 +1567,18 @@ Optional Features:
   --disable-mm8108        Disable Morse Micro MM8108 USB HaLow (userspace via
                           libusb); built by default on Linux and macOS when
                           libusb is available
+  --disable-usbserial     Disable libusb serial ports for USB modems with no
+                          host driver: kismet_usbserial, and the cell capture
+                          sources reaching such modems over libusb; built by
+                          default when libusb is available
   --disable-ubertooth     Disable Ubertooth One support
   --disable-librtlsdr     Disable librtlsdr support and any librtlsdr based
                           data sources
+  --disable-cell          Disable the cellular modem AT, DIAG and QMI capture
+                          tools and their log converters
+  --enable-cell-selftest  Build the cellular capture selftests
   --disable-mosquitto     Disable MQTT support
   --disable-lmsensors     Disable lmsensors support
-  --disable-optimization        disable -Ox gcc optimization
   --enable-asan           enable ASAN address debugging
   --enable-tsan           enable thread-sanitizer debugging
   --enable-year2038       support timestamps after 2038
@@ -3102,6 +3120,10 @@ IFS=$ac_save_IFS
 case $host_os in *\ *) host_os=`printf '%s\n' "$host_os" | sed 's/ /-/g'`;; esac
 
 
+
+# The user's own flags, before AC_PROG_CC/AC_PROG_CXX add their "-g -O2" default
+kis_user_cflags="$CFLAGS"
+kis_user_cxxflags="$CXXFLAGS"
 
 # Checks for programs.
 
@@ -4747,7 +4769,6 @@ BUILD_CAPTURE_LINUX_BLUETOOTH=0
 BUILD_CAPTURE_OPENBSD_WIFI=0
 BUILD_CAPTURE_PCAPFILE=0
 BUILD_CAPTURE_KISMETDB=1
-BUILD_CAPTURE_HACKRF_SWEEP=0
 BUILD_CAPTURE_OSX_COREWLAN=0
 BUILD_CAPTURE_NRF_MOUSEJACK=0
 BUILD_CAPTURE_TI_CC_2540=0
@@ -4755,7 +4776,9 @@ BUILD_CAPTURE_TI_CC_2531=1
 BUILD_CAPTURE_UBERTOOTH_ONE=0
 BUILD_CAPTURE_SDR_RTL433V2=0
 BUILD_CAPTURE_SDR_RTLADSBV2=0
+BUILD_CAPTURE_SDR_ZIGBEE900=0
 BUILD_CAPTURE_SDR_RTLAIS=0
+BUILD_CAPTURE_SDR_RTLAISADSB=0
 BUILD_CATPURE_FREAKLABS_ZIGBEEV2=1
 BUILD_CAPTURE_NRF_51822=0
 BUILD_CAPTURE_NXP_KW41Z=0
@@ -4766,22 +4789,19 @@ BUILD_CAPTURE_HAK5_COCONUT=0
 BUILD_CAPTURE_USBWIFI=0
 BUILD_CAPTURE_MM8108=0
 BUILD_CAPTURE_CATSNIFFER_ZIGBEE=1
-BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO=1
+BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO=0
 BUILD_CAPTURE_USB_RADIACODE=0
 BUILD_CAPTURE_ANTSDR_DRONEID=1
 BUILD_CAPTURE_SNIFFLE_BLE=1
 BUILD_CAPTURE_LORAPIPE=1
-
-# deprecated
-BUILD_CAPTURE_SDR_RTL433=0
-BUILD_CAPTURE_SDR_RTLAMR=0
-BUILD_CAPTURE_SDR_RTLADSB=0
-BUILD_CAPTURE_BT_GEIGER=0
-BUILD_CAPTURE_FREAKLABS_ZIGBEE=0
+BUILD_CAPTURE_CELL_AT=0
+CELL_SELFTEST=0
+CELL_USBSERIAL=0
+BUILD_CAPTURE_CELL_DIAG=0
+BUILD_CAPTURE_CELL_QMI=0
+CELL_LOGTOOL_BINS=""
 
 DATASOURCE_BINS="\$(CAPTURE_KISMETDB)"
-
-BUILD_PYTHON_MODULES=0
 
 # Liberated from ethereal's configure.in
 #
@@ -4997,9 +5017,8 @@ printf '%s\n' "#define GCC_VERSION_PATCH $GCC_PATCH" >>confdefs.h
 
 fi
 
-# Start at the newest C++ and define our way back
-
-  ax_cxx_compile_alternatives="20"    ax_cxx_compile_cxx20_required=false
+# Kismet requires C++20; formatting stays on the bundled libfmt, not std::format
+  ax_cxx_compile_alternatives="20"    ax_cxx_compile_cxx20_required=true
   ac_ext=cpp
 ac_cpp='$CXXCPP $CPPFLAGS'
 ac_compile='$CXX -c $CXXFLAGS $CPPFLAGS conftest.$ac_ext >&5'
@@ -7591,7 +7610,6 @@ printf '%s\n' "#define HAVE_CXX20 1" >>confdefs.h
   fi
 
 
-if test "$HAVE_CXX20" = "1"; then
 
 printf '%s\n' "#define HAVE_CXX20 1" >>confdefs.h
 
@@ -7604,2537 +7622,6 @@ printf '%s\n' "#define HAVE_CXX14 1" >>confdefs.h
 
 printf '%s\n' "#define HAVE_CXX11 1" >>confdefs.h
 
-else
-      ax_cxx_compile_alternatives="17 1z"    ax_cxx_compile_cxx17_required=true
-  ac_ext=cpp
-ac_cpp='$CXXCPP $CPPFLAGS'
-ac_compile='$CXX -c $CXXFLAGS $CPPFLAGS conftest.$ac_ext >&5'
-ac_link='$CXX -o conftest$ac_exeext $CXXFLAGS $CPPFLAGS $LDFLAGS conftest.$ac_ext $LIBS >&5'
-ac_compiler_gnu=$ac_cv_cxx_compiler_gnu
-  ac_success=no
-
-      { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether $CXX supports C++17 features by default" >&5
-printf %s "checking whether $CXX supports C++17 features by default... " >&6; }
-if test ${ax_cv_cxx_compile_cxx17+y}
-then :
-  printf %s "(cached) " >&6
-else case e in #(
-  e) cat confdefs.h - <<_ACEOF >conftest.$ac_ext
-/* end confdefs.h.  */
-
-
-// If the compiler admits that it is not ready for C++11, why torture it?
-// Hopefully, this will speed up the test.
-
-#ifndef __cplusplus
-
-#error "This is not a C++ compiler"
-
-// MSVC always sets __cplusplus to 199711L in older versions; newer versions
-// only set it correctly if /Zc:__cplusplus is specified as well as a
-// /std:c++NN switch:
-// https://devblogs.microsoft.com/cppblog/msvc-now-correctly-reports-__cplusplus/
-#elif __cplusplus < 201103L && !defined _MSC_VER
-
-#error "This is not a C++11 compiler"
-
-#else
-
-namespace cxx11
-{
-
-  namespace test_static_assert
-  {
-
-    template <typename T>
-    struct check
-    {
-      static_assert(sizeof(int) <= sizeof(T), "not big enough");
-    };
-
-  }
-
-  namespace test_final_override
-  {
-
-    struct Base
-    {
-      virtual ~Base() {}
-      virtual void f() {}
-    };
-
-    struct Derived : public Base
-    {
-      virtual ~Derived() override {}
-      virtual void f() override {}
-    };
-
-  }
-
-  namespace test_double_right_angle_brackets
-  {
-
-    template < typename T >
-    struct check {};
-
-    typedef check<void> single_type;
-    typedef check<check<void>> double_type;
-    typedef check<check<check<void>>> triple_type;
-    typedef check<check<check<check<void>>>> quadruple_type;
-
-  }
-
-  namespace test_decltype
-  {
-
-    int
-    f()
-    {
-      int a = 1;
-      decltype(a) b = 2;
-      return a + b;
-    }
-
-  }
-
-  namespace test_type_deduction
-  {
-
-    template < typename T1, typename T2 >
-    struct is_same
-    {
-      static const bool value = false;
-    };
-
-    template < typename T >
-    struct is_same<T, T>
-    {
-      static const bool value = true;
-    };
-
-    template < typename T1, typename T2 >
-    auto
-    add(T1 a1, T2 a2) -> decltype(a1 + a2)
-    {
-      return a1 + a2;
-    }
-
-    int
-    test(const int c, volatile int v)
-    {
-      static_assert(is_same<int, decltype(0)>::value == true, "");
-      static_assert(is_same<int, decltype(c)>::value == false, "");
-      static_assert(is_same<int, decltype(v)>::value == false, "");
-      auto ac = c;
-      auto av = v;
-      auto sumi = ac + av + 'x';
-      auto sumf = ac + av + 1.0;
-      static_assert(is_same<int, decltype(ac)>::value == true, "");
-      static_assert(is_same<int, decltype(av)>::value == true, "");
-      static_assert(is_same<int, decltype(sumi)>::value == true, "");
-      static_assert(is_same<int, decltype(sumf)>::value == false, "");
-      static_assert(is_same<int, decltype(add(c, v))>::value == true, "");
-      return (sumf > 0.0) ? sumi : add(c, v);
-    }
-
-  }
-
-  namespace test_noexcept
-  {
-
-    int f() { return 0; }
-    int g() noexcept { return 0; }
-
-    static_assert(noexcept(f()) == false, "");
-    static_assert(noexcept(g()) == true, "");
-
-  }
-
-  namespace test_constexpr
-  {
-
-    template < typename CharT >
-    unsigned long constexpr
-    strlen_c_r(const CharT *const s, const unsigned long acc) noexcept
-    {
-      return *s ? strlen_c_r(s + 1, acc + 1) : acc;
-    }
-
-    template < typename CharT >
-    unsigned long constexpr
-    strlen_c(const CharT *const s) noexcept
-    {
-      return strlen_c_r(s, 0UL);
-    }
-
-    static_assert(strlen_c("") == 0UL, "");
-    static_assert(strlen_c("1") == 1UL, "");
-    static_assert(strlen_c("example") == 7UL, "");
-    static_assert(strlen_c("another\0example") == 7UL, "");
-
-  }
-
-  namespace test_rvalue_references
-  {
-
-    template < int N >
-    struct answer
-    {
-      static constexpr int value = N;
-    };
-
-    answer<1> f(int&)       { return answer<1>(); }
-    answer<2> f(const int&) { return answer<2>(); }
-    answer<3> f(int&&)      { return answer<3>(); }
-
-    void
-    test()
-    {
-      int i = 0;
-      const int c = 0;
-      static_assert(decltype(f(i))::value == 1, "");
-      static_assert(decltype(f(c))::value == 2, "");
-      static_assert(decltype(f(0))::value == 3, "");
-    }
-
-  }
-
-  namespace test_uniform_initialization
-  {
-
-    struct test
-    {
-      static const int zero {};
-      static const int one {1};
-    };
-
-    static_assert(test::zero == 0, "");
-    static_assert(test::one == 1, "");
-
-  }
-
-  namespace test_lambdas
-  {
-
-    void
-    test1()
-    {
-      auto lambda1 = [](){};
-      auto lambda2 = lambda1;
-      lambda1();
-      lambda2();
-    }
-
-    int
-    test2()
-    {
-      auto a = [](int i, int j){ return i + j; }(1, 2);
-      auto b = []() -> int { return '0'; }();
-      auto c = [=](){ return a + b; }();
-      auto d = [&](){ return c; }();
-      auto e = [a, &b](int x) mutable {
-        const auto identity = [](int y){ return y; };
-        for (auto i = 0; i < a; ++i)
-          a += b--;
-        return x + identity(a + b);
-      }(0);
-      return a + b + c + d + e;
-    }
-
-    int
-    test3()
-    {
-      const auto nullary = [](){ return 0; };
-      const auto unary = [](int x){ return x; };
-      using nullary_t = decltype(nullary);
-      using unary_t = decltype(unary);
-      const auto higher1st = [](nullary_t f){ return f(); };
-      const auto higher2nd = [unary](nullary_t f1){
-        return [unary, f1](unary_t f2){ return f2(unary(f1())); };
-      };
-      return higher1st(nullary) + higher2nd(nullary)(unary);
-    }
-
-  }
-
-  namespace test_variadic_templates
-  {
-
-    template <int...>
-    struct sum;
-
-    template <int N0, int... N1toN>
-    struct sum<N0, N1toN...>
-    {
-      static constexpr auto value = N0 + sum<N1toN...>::value;
-    };
-
-    template <>
-    struct sum<>
-    {
-      static constexpr auto value = 0;
-    };
-
-    static_assert(sum<>::value == 0, "");
-    static_assert(sum<1>::value == 1, "");
-    static_assert(sum<23>::value == 23, "");
-    static_assert(sum<1, 2>::value == 3, "");
-    static_assert(sum<5, 5, 11>::value == 21, "");
-    static_assert(sum<2, 3, 5, 7, 11, 13>::value == 41, "");
-
-  }
-
-  // http://stackoverflow.com/questions/13728184/template-aliases-and-sfinae
-  // Clang 3.1 fails with headers of libstd++ 4.8.3 when using std::function
-  // because of this.
-  namespace test_template_alias_sfinae
-  {
-
-    struct foo {};
-
-    template<typename T>
-    using member = typename T::member_type;
-
-    template<typename T>
-    void func(...) {}
-
-    template<typename T>
-    void func(member<T>*) {}
-
-    void test();
-
-    void test() { func<foo>(0); }
-
-  }
-
-}  // namespace cxx11
-
-#endif  // __cplusplus >= 201103L
-
-
-
-
-// If the compiler admits that it is not ready for C++14, why torture it?
-// Hopefully, this will speed up the test.
-
-#ifndef __cplusplus
-
-#error "This is not a C++ compiler"
-
-#elif __cplusplus < 201402L && !defined _MSC_VER
-
-#error "This is not a C++14 compiler"
-
-#else
-
-namespace cxx14
-{
-
-  namespace test_polymorphic_lambdas
-  {
-
-    int
-    test()
-    {
-      const auto lambda = [](auto&&... args){
-        const auto istiny = [](auto x){
-          return (sizeof(x) == 1UL) ? 1 : 0;
-        };
-        const int aretiny[] = { istiny(args)... };
-        return aretiny[0];
-      };
-      return lambda(1, 1L, 1.0f, '1');
-    }
-
-  }
-
-  namespace test_binary_literals
-  {
-
-    constexpr auto ivii = 0b0000000000101010;
-    static_assert(ivii == 42, "wrong value");
-
-  }
-
-  namespace test_generalized_constexpr
-  {
-
-    template < typename CharT >
-    constexpr unsigned long
-    strlen_c(const CharT *const s) noexcept
-    {
-      auto length = 0UL;
-      for (auto p = s; *p; ++p)
-        ++length;
-      return length;
-    }
-
-    static_assert(strlen_c("") == 0UL, "");
-    static_assert(strlen_c("x") == 1UL, "");
-    static_assert(strlen_c("test") == 4UL, "");
-    static_assert(strlen_c("another\0test") == 7UL, "");
-
-  }
-
-  namespace test_lambda_init_capture
-  {
-
-    int
-    test()
-    {
-      auto x = 0;
-      const auto lambda1 = [a = x](int b){ return a + b; };
-      const auto lambda2 = [a = lambda1(x)](){ return a; };
-      return lambda2();
-    }
-
-  }
-
-  namespace test_digit_separators
-  {
-
-    constexpr auto ten_million = 100'000'000;
-    static_assert(ten_million == 100000000, "");
-
-  }
-
-  namespace test_return_type_deduction
-  {
-
-    auto f(int& x) { return x; }
-    decltype(auto) g(int& x) { return x; }
-
-    template < typename T1, typename T2 >
-    struct is_same
-    {
-      static constexpr auto value = false;
-    };
-
-    template < typename T >
-    struct is_same<T, T>
-    {
-      static constexpr auto value = true;
-    };
-
-    int
-    test()
-    {
-      auto x = 0;
-      static_assert(is_same<int, decltype(f(x))>::value, "");
-      static_assert(is_same<int&, decltype(g(x))>::value, "");
-      return x;
-    }
-
-  }
-
-}  // namespace cxx14
-
-#endif  // __cplusplus >= 201402L
-
-
-
-
-// If the compiler admits that it is not ready for C++17, why torture it?
-// Hopefully, this will speed up the test.
-
-#ifndef __cplusplus
-
-#error "This is not a C++ compiler"
-
-#elif __cplusplus < 201703L && !defined _MSC_VER
-
-#error "This is not a C++17 compiler"
-
-#else
-
-#include <initializer_list>
-#include <utility>
-#include <type_traits>
-
-namespace cxx17
-{
-
-  namespace test_constexpr_lambdas
-  {
-
-    constexpr int foo = [](){return 42;}();
-
-  }
-
-  namespace test::nested_namespace::definitions
-  {
-
-  }
-
-  namespace test_fold_expression
-  {
-
-    template<typename... Args>
-    int multiply(Args... args)
-    {
-      return (args * ... * 1);
-    }
-
-    template<typename... Args>
-    bool all(Args... args)
-    {
-      return (args && ...);
-    }
-
-  }
-
-  namespace test_extended_static_assert
-  {
-
-    static_assert (true);
-
-  }
-
-  namespace test_auto_brace_init_list
-  {
-
-    auto foo = {5};
-    auto bar {5};
-
-    static_assert(std::is_same<std::initializer_list<int>, decltype(foo)>::value);
-    static_assert(std::is_same<int, decltype(bar)>::value);
-  }
-
-  namespace test_typename_in_template_template_parameter
-  {
-
-    template<template<typename> typename X> struct D;
-
-  }
-
-  namespace test_fallthrough_nodiscard_maybe_unused_attributes
-  {
-
-    int f1()
-    {
-      return 42;
-    }
-
-    [[nodiscard]] int f2()
-    {
-      [[maybe_unused]] auto unused = f1();
-
-      switch (f1())
-      {
-      case 17:
-        f1();
-        [[fallthrough]];
-      case 42:
-        f1();
-      }
-      return f1();
-    }
-
-  }
-
-  namespace test_extended_aggregate_initialization
-  {
-
-    struct base1
-    {
-      int b1, b2 = 42;
-    };
-
-    struct base2
-    {
-      base2() {
-        b3 = 42;
-      }
-      int b3;
-    };
-
-    struct derived : base1, base2
-    {
-        int d;
-    };
-
-    derived d1 {{1, 2}, {}, 4};  // full initialization
-    derived d2 {{}, {}, 4};      // value-initialized bases
-
-  }
-
-  namespace test_general_range_based_for_loop
-  {
-
-    struct iter
-    {
-      int i;
-
-      int& operator* ()
-      {
-        return i;
-      }
-
-      const int& operator* () const
-      {
-        return i;
-      }
-
-      iter& operator++()
-      {
-        ++i;
-        return *this;
-      }
-    };
-
-    struct sentinel
-    {
-      int i;
-    };
-
-    bool operator== (const iter& i, const sentinel& s)
-    {
-      return i.i == s.i;
-    }
-
-    bool operator!= (const iter& i, const sentinel& s)
-    {
-      return !(i == s);
-    }
-
-    struct range
-    {
-      iter begin() const
-      {
-        return {0};
-      }
-
-      sentinel end() const
-      {
-        return {5};
-      }
-    };
-
-    void f()
-    {
-      range r {};
-
-      for (auto i : r)
-      {
-        [[maybe_unused]] auto v = i;
-      }
-    }
-
-  }
-
-  namespace test_lambda_capture_asterisk_this_by_value
-  {
-
-    struct t
-    {
-      int i;
-      int foo()
-      {
-        return [*this]()
-        {
-          return i;
-        }();
-      }
-    };
-
-  }
-
-  namespace test_enum_class_construction
-  {
-
-    enum class byte : unsigned char
-    {};
-
-    byte foo {42};
-
-  }
-
-  namespace test_constexpr_if
-  {
-
-    template <bool cond>
-    int f ()
-    {
-      if constexpr(cond)
-      {
-        return 13;
-      }
-      else
-      {
-        return 42;
-      }
-    }
-
-  }
-
-  namespace test_selection_statement_with_initializer
-  {
-
-    int f()
-    {
-      return 13;
-    }
-
-    int f2()
-    {
-      if (auto i = f(); i > 0)
-      {
-        return 3;
-      }
-
-      switch (auto i = f(); i + 4)
-      {
-      case 17:
-        return 2;
-
-      default:
-        return 1;
-      }
-    }
-
-  }
-
-  namespace test_template_argument_deduction_for_class_templates
-  {
-
-    template <typename T1, typename T2>
-    struct pair
-    {
-      pair (T1 p1, T2 p2)
-        : m1 {p1},
-          m2 {p2}
-      {}
-
-      T1 m1;
-      T2 m2;
-    };
-
-    void f()
-    {
-      [[maybe_unused]] auto p = pair{13, 42u};
-    }
-
-  }
-
-  namespace test_non_type_auto_template_parameters
-  {
-
-    template <auto n>
-    struct B
-    {};
-
-    B<5> b1;
-    B<'a'> b2;
-
-  }
-
-  namespace test_structured_bindings
-  {
-
-    int arr[2] = { 1, 2 };
-    std::pair<int, int> pr = { 1, 2 };
-
-    auto f1() -> int(&)[2]
-    {
-      return arr;
-    }
-
-    auto f2() -> std::pair<int, int>&
-    {
-      return pr;
-    }
-
-    struct S
-    {
-      int x1 : 2;
-      volatile double y1;
-    };
-
-    S f3()
-    {
-      return {};
-    }
-
-    auto [ x1, y1 ] = f1();
-    auto& [ xr1, yr1 ] = f1();
-    auto [ x2, y2 ] = f2();
-    auto& [ xr2, yr2 ] = f2();
-    const auto [ x3, y3 ] = f3();
-
-  }
-
-  namespace test_exception_spec_type_system
-  {
-
-    struct Good {};
-    struct Bad {};
-
-    void g1() noexcept;
-    void g2();
-
-    template<typename T>
-    Bad
-    f(T*, T*);
-
-    template<typename T1, typename T2>
-    Good
-    f(T1*, T2*);
-
-    static_assert (std::is_same_v<Good, decltype(f(g1, g2))>);
-
-  }
-
-  namespace test_inline_variables
-  {
-
-    template<class T> void f(T)
-    {}
-
-    template<class T> inline T g(T)
-    {
-      return T{};
-    }
-
-    template<> inline void f<>(int)
-    {}
-
-    template<> int g<>(int)
-    {
-      return 5;
-    }
-
-  }
-
-}  // namespace cxx17
-
-#endif  // __cplusplus < 201703L && !defined _MSC_VER
-
-
-
-_ACEOF
-if ac_fn_cxx_try_compile "$LINENO"
-then :
-  ax_cv_cxx_compile_cxx17=yes
-else case e in #(
-  e) ax_cv_cxx_compile_cxx17=no ;;
-esac
-fi
-rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext ;;
-esac
-fi
-{ printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $ax_cv_cxx_compile_cxx17" >&5
-printf '%s\n' "$ax_cv_cxx_compile_cxx17" >&6; }
-    if test x$ax_cv_cxx_compile_cxx17 = xyes; then
-      ac_success=yes
-    fi
-
-    if test x$ac_success = xno; then
-    for alternative in ${ax_cxx_compile_alternatives}; do
-      switch="-std=gnu++${alternative}"
-      cachevar=`printf '%s\n' "ax_cv_cxx_compile_cxx17_$switch" | sed "$as_sed_sh"`
-      { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether $CXX supports C++17 features with $switch" >&5
-printf %s "checking whether $CXX supports C++17 features with $switch... " >&6; }
-if eval test \${$cachevar+y}
-then :
-  printf %s "(cached) " >&6
-else case e in #(
-  e) ac_save_CXX="$CXX"
-         CXX="$CXX $switch"
-         cat confdefs.h - <<_ACEOF >conftest.$ac_ext
-/* end confdefs.h.  */
-
-
-// If the compiler admits that it is not ready for C++11, why torture it?
-// Hopefully, this will speed up the test.
-
-#ifndef __cplusplus
-
-#error "This is not a C++ compiler"
-
-// MSVC always sets __cplusplus to 199711L in older versions; newer versions
-// only set it correctly if /Zc:__cplusplus is specified as well as a
-// /std:c++NN switch:
-// https://devblogs.microsoft.com/cppblog/msvc-now-correctly-reports-__cplusplus/
-#elif __cplusplus < 201103L && !defined _MSC_VER
-
-#error "This is not a C++11 compiler"
-
-#else
-
-namespace cxx11
-{
-
-  namespace test_static_assert
-  {
-
-    template <typename T>
-    struct check
-    {
-      static_assert(sizeof(int) <= sizeof(T), "not big enough");
-    };
-
-  }
-
-  namespace test_final_override
-  {
-
-    struct Base
-    {
-      virtual ~Base() {}
-      virtual void f() {}
-    };
-
-    struct Derived : public Base
-    {
-      virtual ~Derived() override {}
-      virtual void f() override {}
-    };
-
-  }
-
-  namespace test_double_right_angle_brackets
-  {
-
-    template < typename T >
-    struct check {};
-
-    typedef check<void> single_type;
-    typedef check<check<void>> double_type;
-    typedef check<check<check<void>>> triple_type;
-    typedef check<check<check<check<void>>>> quadruple_type;
-
-  }
-
-  namespace test_decltype
-  {
-
-    int
-    f()
-    {
-      int a = 1;
-      decltype(a) b = 2;
-      return a + b;
-    }
-
-  }
-
-  namespace test_type_deduction
-  {
-
-    template < typename T1, typename T2 >
-    struct is_same
-    {
-      static const bool value = false;
-    };
-
-    template < typename T >
-    struct is_same<T, T>
-    {
-      static const bool value = true;
-    };
-
-    template < typename T1, typename T2 >
-    auto
-    add(T1 a1, T2 a2) -> decltype(a1 + a2)
-    {
-      return a1 + a2;
-    }
-
-    int
-    test(const int c, volatile int v)
-    {
-      static_assert(is_same<int, decltype(0)>::value == true, "");
-      static_assert(is_same<int, decltype(c)>::value == false, "");
-      static_assert(is_same<int, decltype(v)>::value == false, "");
-      auto ac = c;
-      auto av = v;
-      auto sumi = ac + av + 'x';
-      auto sumf = ac + av + 1.0;
-      static_assert(is_same<int, decltype(ac)>::value == true, "");
-      static_assert(is_same<int, decltype(av)>::value == true, "");
-      static_assert(is_same<int, decltype(sumi)>::value == true, "");
-      static_assert(is_same<int, decltype(sumf)>::value == false, "");
-      static_assert(is_same<int, decltype(add(c, v))>::value == true, "");
-      return (sumf > 0.0) ? sumi : add(c, v);
-    }
-
-  }
-
-  namespace test_noexcept
-  {
-
-    int f() { return 0; }
-    int g() noexcept { return 0; }
-
-    static_assert(noexcept(f()) == false, "");
-    static_assert(noexcept(g()) == true, "");
-
-  }
-
-  namespace test_constexpr
-  {
-
-    template < typename CharT >
-    unsigned long constexpr
-    strlen_c_r(const CharT *const s, const unsigned long acc) noexcept
-    {
-      return *s ? strlen_c_r(s + 1, acc + 1) : acc;
-    }
-
-    template < typename CharT >
-    unsigned long constexpr
-    strlen_c(const CharT *const s) noexcept
-    {
-      return strlen_c_r(s, 0UL);
-    }
-
-    static_assert(strlen_c("") == 0UL, "");
-    static_assert(strlen_c("1") == 1UL, "");
-    static_assert(strlen_c("example") == 7UL, "");
-    static_assert(strlen_c("another\0example") == 7UL, "");
-
-  }
-
-  namespace test_rvalue_references
-  {
-
-    template < int N >
-    struct answer
-    {
-      static constexpr int value = N;
-    };
-
-    answer<1> f(int&)       { return answer<1>(); }
-    answer<2> f(const int&) { return answer<2>(); }
-    answer<3> f(int&&)      { return answer<3>(); }
-
-    void
-    test()
-    {
-      int i = 0;
-      const int c = 0;
-      static_assert(decltype(f(i))::value == 1, "");
-      static_assert(decltype(f(c))::value == 2, "");
-      static_assert(decltype(f(0))::value == 3, "");
-    }
-
-  }
-
-  namespace test_uniform_initialization
-  {
-
-    struct test
-    {
-      static const int zero {};
-      static const int one {1};
-    };
-
-    static_assert(test::zero == 0, "");
-    static_assert(test::one == 1, "");
-
-  }
-
-  namespace test_lambdas
-  {
-
-    void
-    test1()
-    {
-      auto lambda1 = [](){};
-      auto lambda2 = lambda1;
-      lambda1();
-      lambda2();
-    }
-
-    int
-    test2()
-    {
-      auto a = [](int i, int j){ return i + j; }(1, 2);
-      auto b = []() -> int { return '0'; }();
-      auto c = [=](){ return a + b; }();
-      auto d = [&](){ return c; }();
-      auto e = [a, &b](int x) mutable {
-        const auto identity = [](int y){ return y; };
-        for (auto i = 0; i < a; ++i)
-          a += b--;
-        return x + identity(a + b);
-      }(0);
-      return a + b + c + d + e;
-    }
-
-    int
-    test3()
-    {
-      const auto nullary = [](){ return 0; };
-      const auto unary = [](int x){ return x; };
-      using nullary_t = decltype(nullary);
-      using unary_t = decltype(unary);
-      const auto higher1st = [](nullary_t f){ return f(); };
-      const auto higher2nd = [unary](nullary_t f1){
-        return [unary, f1](unary_t f2){ return f2(unary(f1())); };
-      };
-      return higher1st(nullary) + higher2nd(nullary)(unary);
-    }
-
-  }
-
-  namespace test_variadic_templates
-  {
-
-    template <int...>
-    struct sum;
-
-    template <int N0, int... N1toN>
-    struct sum<N0, N1toN...>
-    {
-      static constexpr auto value = N0 + sum<N1toN...>::value;
-    };
-
-    template <>
-    struct sum<>
-    {
-      static constexpr auto value = 0;
-    };
-
-    static_assert(sum<>::value == 0, "");
-    static_assert(sum<1>::value == 1, "");
-    static_assert(sum<23>::value == 23, "");
-    static_assert(sum<1, 2>::value == 3, "");
-    static_assert(sum<5, 5, 11>::value == 21, "");
-    static_assert(sum<2, 3, 5, 7, 11, 13>::value == 41, "");
-
-  }
-
-  // http://stackoverflow.com/questions/13728184/template-aliases-and-sfinae
-  // Clang 3.1 fails with headers of libstd++ 4.8.3 when using std::function
-  // because of this.
-  namespace test_template_alias_sfinae
-  {
-
-    struct foo {};
-
-    template<typename T>
-    using member = typename T::member_type;
-
-    template<typename T>
-    void func(...) {}
-
-    template<typename T>
-    void func(member<T>*) {}
-
-    void test();
-
-    void test() { func<foo>(0); }
-
-  }
-
-}  // namespace cxx11
-
-#endif  // __cplusplus >= 201103L
-
-
-
-
-// If the compiler admits that it is not ready for C++14, why torture it?
-// Hopefully, this will speed up the test.
-
-#ifndef __cplusplus
-
-#error "This is not a C++ compiler"
-
-#elif __cplusplus < 201402L && !defined _MSC_VER
-
-#error "This is not a C++14 compiler"
-
-#else
-
-namespace cxx14
-{
-
-  namespace test_polymorphic_lambdas
-  {
-
-    int
-    test()
-    {
-      const auto lambda = [](auto&&... args){
-        const auto istiny = [](auto x){
-          return (sizeof(x) == 1UL) ? 1 : 0;
-        };
-        const int aretiny[] = { istiny(args)... };
-        return aretiny[0];
-      };
-      return lambda(1, 1L, 1.0f, '1');
-    }
-
-  }
-
-  namespace test_binary_literals
-  {
-
-    constexpr auto ivii = 0b0000000000101010;
-    static_assert(ivii == 42, "wrong value");
-
-  }
-
-  namespace test_generalized_constexpr
-  {
-
-    template < typename CharT >
-    constexpr unsigned long
-    strlen_c(const CharT *const s) noexcept
-    {
-      auto length = 0UL;
-      for (auto p = s; *p; ++p)
-        ++length;
-      return length;
-    }
-
-    static_assert(strlen_c("") == 0UL, "");
-    static_assert(strlen_c("x") == 1UL, "");
-    static_assert(strlen_c("test") == 4UL, "");
-    static_assert(strlen_c("another\0test") == 7UL, "");
-
-  }
-
-  namespace test_lambda_init_capture
-  {
-
-    int
-    test()
-    {
-      auto x = 0;
-      const auto lambda1 = [a = x](int b){ return a + b; };
-      const auto lambda2 = [a = lambda1(x)](){ return a; };
-      return lambda2();
-    }
-
-  }
-
-  namespace test_digit_separators
-  {
-
-    constexpr auto ten_million = 100'000'000;
-    static_assert(ten_million == 100000000, "");
-
-  }
-
-  namespace test_return_type_deduction
-  {
-
-    auto f(int& x) { return x; }
-    decltype(auto) g(int& x) { return x; }
-
-    template < typename T1, typename T2 >
-    struct is_same
-    {
-      static constexpr auto value = false;
-    };
-
-    template < typename T >
-    struct is_same<T, T>
-    {
-      static constexpr auto value = true;
-    };
-
-    int
-    test()
-    {
-      auto x = 0;
-      static_assert(is_same<int, decltype(f(x))>::value, "");
-      static_assert(is_same<int&, decltype(g(x))>::value, "");
-      return x;
-    }
-
-  }
-
-}  // namespace cxx14
-
-#endif  // __cplusplus >= 201402L
-
-
-
-
-// If the compiler admits that it is not ready for C++17, why torture it?
-// Hopefully, this will speed up the test.
-
-#ifndef __cplusplus
-
-#error "This is not a C++ compiler"
-
-#elif __cplusplus < 201703L && !defined _MSC_VER
-
-#error "This is not a C++17 compiler"
-
-#else
-
-#include <initializer_list>
-#include <utility>
-#include <type_traits>
-
-namespace cxx17
-{
-
-  namespace test_constexpr_lambdas
-  {
-
-    constexpr int foo = [](){return 42;}();
-
-  }
-
-  namespace test::nested_namespace::definitions
-  {
-
-  }
-
-  namespace test_fold_expression
-  {
-
-    template<typename... Args>
-    int multiply(Args... args)
-    {
-      return (args * ... * 1);
-    }
-
-    template<typename... Args>
-    bool all(Args... args)
-    {
-      return (args && ...);
-    }
-
-  }
-
-  namespace test_extended_static_assert
-  {
-
-    static_assert (true);
-
-  }
-
-  namespace test_auto_brace_init_list
-  {
-
-    auto foo = {5};
-    auto bar {5};
-
-    static_assert(std::is_same<std::initializer_list<int>, decltype(foo)>::value);
-    static_assert(std::is_same<int, decltype(bar)>::value);
-  }
-
-  namespace test_typename_in_template_template_parameter
-  {
-
-    template<template<typename> typename X> struct D;
-
-  }
-
-  namespace test_fallthrough_nodiscard_maybe_unused_attributes
-  {
-
-    int f1()
-    {
-      return 42;
-    }
-
-    [[nodiscard]] int f2()
-    {
-      [[maybe_unused]] auto unused = f1();
-
-      switch (f1())
-      {
-      case 17:
-        f1();
-        [[fallthrough]];
-      case 42:
-        f1();
-      }
-      return f1();
-    }
-
-  }
-
-  namespace test_extended_aggregate_initialization
-  {
-
-    struct base1
-    {
-      int b1, b2 = 42;
-    };
-
-    struct base2
-    {
-      base2() {
-        b3 = 42;
-      }
-      int b3;
-    };
-
-    struct derived : base1, base2
-    {
-        int d;
-    };
-
-    derived d1 {{1, 2}, {}, 4};  // full initialization
-    derived d2 {{}, {}, 4};      // value-initialized bases
-
-  }
-
-  namespace test_general_range_based_for_loop
-  {
-
-    struct iter
-    {
-      int i;
-
-      int& operator* ()
-      {
-        return i;
-      }
-
-      const int& operator* () const
-      {
-        return i;
-      }
-
-      iter& operator++()
-      {
-        ++i;
-        return *this;
-      }
-    };
-
-    struct sentinel
-    {
-      int i;
-    };
-
-    bool operator== (const iter& i, const sentinel& s)
-    {
-      return i.i == s.i;
-    }
-
-    bool operator!= (const iter& i, const sentinel& s)
-    {
-      return !(i == s);
-    }
-
-    struct range
-    {
-      iter begin() const
-      {
-        return {0};
-      }
-
-      sentinel end() const
-      {
-        return {5};
-      }
-    };
-
-    void f()
-    {
-      range r {};
-
-      for (auto i : r)
-      {
-        [[maybe_unused]] auto v = i;
-      }
-    }
-
-  }
-
-  namespace test_lambda_capture_asterisk_this_by_value
-  {
-
-    struct t
-    {
-      int i;
-      int foo()
-      {
-        return [*this]()
-        {
-          return i;
-        }();
-      }
-    };
-
-  }
-
-  namespace test_enum_class_construction
-  {
-
-    enum class byte : unsigned char
-    {};
-
-    byte foo {42};
-
-  }
-
-  namespace test_constexpr_if
-  {
-
-    template <bool cond>
-    int f ()
-    {
-      if constexpr(cond)
-      {
-        return 13;
-      }
-      else
-      {
-        return 42;
-      }
-    }
-
-  }
-
-  namespace test_selection_statement_with_initializer
-  {
-
-    int f()
-    {
-      return 13;
-    }
-
-    int f2()
-    {
-      if (auto i = f(); i > 0)
-      {
-        return 3;
-      }
-
-      switch (auto i = f(); i + 4)
-      {
-      case 17:
-        return 2;
-
-      default:
-        return 1;
-      }
-    }
-
-  }
-
-  namespace test_template_argument_deduction_for_class_templates
-  {
-
-    template <typename T1, typename T2>
-    struct pair
-    {
-      pair (T1 p1, T2 p2)
-        : m1 {p1},
-          m2 {p2}
-      {}
-
-      T1 m1;
-      T2 m2;
-    };
-
-    void f()
-    {
-      [[maybe_unused]] auto p = pair{13, 42u};
-    }
-
-  }
-
-  namespace test_non_type_auto_template_parameters
-  {
-
-    template <auto n>
-    struct B
-    {};
-
-    B<5> b1;
-    B<'a'> b2;
-
-  }
-
-  namespace test_structured_bindings
-  {
-
-    int arr[2] = { 1, 2 };
-    std::pair<int, int> pr = { 1, 2 };
-
-    auto f1() -> int(&)[2]
-    {
-      return arr;
-    }
-
-    auto f2() -> std::pair<int, int>&
-    {
-      return pr;
-    }
-
-    struct S
-    {
-      int x1 : 2;
-      volatile double y1;
-    };
-
-    S f3()
-    {
-      return {};
-    }
-
-    auto [ x1, y1 ] = f1();
-    auto& [ xr1, yr1 ] = f1();
-    auto [ x2, y2 ] = f2();
-    auto& [ xr2, yr2 ] = f2();
-    const auto [ x3, y3 ] = f3();
-
-  }
-
-  namespace test_exception_spec_type_system
-  {
-
-    struct Good {};
-    struct Bad {};
-
-    void g1() noexcept;
-    void g2();
-
-    template<typename T>
-    Bad
-    f(T*, T*);
-
-    template<typename T1, typename T2>
-    Good
-    f(T1*, T2*);
-
-    static_assert (std::is_same_v<Good, decltype(f(g1, g2))>);
-
-  }
-
-  namespace test_inline_variables
-  {
-
-    template<class T> void f(T)
-    {}
-
-    template<class T> inline T g(T)
-    {
-      return T{};
-    }
-
-    template<> inline void f<>(int)
-    {}
-
-    template<> int g<>(int)
-    {
-      return 5;
-    }
-
-  }
-
-}  // namespace cxx17
-
-#endif  // __cplusplus < 201703L && !defined _MSC_VER
-
-
-
-_ACEOF
-if ac_fn_cxx_try_compile "$LINENO"
-then :
-  eval $cachevar=yes
-else case e in #(
-  e) eval $cachevar=no ;;
-esac
-fi
-rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
-         CXX="$ac_save_CXX" ;;
-esac
-fi
-eval ac_res=\$$cachevar
-	       { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $ac_res" >&5
-printf '%s\n' "$ac_res" >&6; }
-      if eval test x\$$cachevar = xyes; then
-        CXX="$CXX $switch"
-        if test -n "$CXXCPP" ; then
-          CXXCPP="$CXXCPP $switch"
-        fi
-        ac_success=yes
-        break
-      fi
-    done
-  fi
-
-    if test x$ac_success = xno; then
-                    for alternative in ${ax_cxx_compile_alternatives}; do
-      for switch in -std=c++${alternative} +std=c++${alternative} "-h std=c++${alternative}" MSVC; do
-        if test x"$switch" = xMSVC; then
-                                        switch=-std:c++${alternative}
-          cachevar=`printf '%s\n' "ax_cv_cxx_compile_cxx17_${switch}_MSVC" | sed "$as_sed_sh"`
-        else
-          cachevar=`printf '%s\n' "ax_cv_cxx_compile_cxx17_$switch" | sed "$as_sed_sh"`
-        fi
-        { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether $CXX supports C++17 features with $switch" >&5
-printf %s "checking whether $CXX supports C++17 features with $switch... " >&6; }
-if eval test \${$cachevar+y}
-then :
-  printf %s "(cached) " >&6
-else case e in #(
-  e) ac_save_CXX="$CXX"
-           CXX="$CXX $switch"
-           cat confdefs.h - <<_ACEOF >conftest.$ac_ext
-/* end confdefs.h.  */
-
-
-// If the compiler admits that it is not ready for C++11, why torture it?
-// Hopefully, this will speed up the test.
-
-#ifndef __cplusplus
-
-#error "This is not a C++ compiler"
-
-// MSVC always sets __cplusplus to 199711L in older versions; newer versions
-// only set it correctly if /Zc:__cplusplus is specified as well as a
-// /std:c++NN switch:
-// https://devblogs.microsoft.com/cppblog/msvc-now-correctly-reports-__cplusplus/
-#elif __cplusplus < 201103L && !defined _MSC_VER
-
-#error "This is not a C++11 compiler"
-
-#else
-
-namespace cxx11
-{
-
-  namespace test_static_assert
-  {
-
-    template <typename T>
-    struct check
-    {
-      static_assert(sizeof(int) <= sizeof(T), "not big enough");
-    };
-
-  }
-
-  namespace test_final_override
-  {
-
-    struct Base
-    {
-      virtual ~Base() {}
-      virtual void f() {}
-    };
-
-    struct Derived : public Base
-    {
-      virtual ~Derived() override {}
-      virtual void f() override {}
-    };
-
-  }
-
-  namespace test_double_right_angle_brackets
-  {
-
-    template < typename T >
-    struct check {};
-
-    typedef check<void> single_type;
-    typedef check<check<void>> double_type;
-    typedef check<check<check<void>>> triple_type;
-    typedef check<check<check<check<void>>>> quadruple_type;
-
-  }
-
-  namespace test_decltype
-  {
-
-    int
-    f()
-    {
-      int a = 1;
-      decltype(a) b = 2;
-      return a + b;
-    }
-
-  }
-
-  namespace test_type_deduction
-  {
-
-    template < typename T1, typename T2 >
-    struct is_same
-    {
-      static const bool value = false;
-    };
-
-    template < typename T >
-    struct is_same<T, T>
-    {
-      static const bool value = true;
-    };
-
-    template < typename T1, typename T2 >
-    auto
-    add(T1 a1, T2 a2) -> decltype(a1 + a2)
-    {
-      return a1 + a2;
-    }
-
-    int
-    test(const int c, volatile int v)
-    {
-      static_assert(is_same<int, decltype(0)>::value == true, "");
-      static_assert(is_same<int, decltype(c)>::value == false, "");
-      static_assert(is_same<int, decltype(v)>::value == false, "");
-      auto ac = c;
-      auto av = v;
-      auto sumi = ac + av + 'x';
-      auto sumf = ac + av + 1.0;
-      static_assert(is_same<int, decltype(ac)>::value == true, "");
-      static_assert(is_same<int, decltype(av)>::value == true, "");
-      static_assert(is_same<int, decltype(sumi)>::value == true, "");
-      static_assert(is_same<int, decltype(sumf)>::value == false, "");
-      static_assert(is_same<int, decltype(add(c, v))>::value == true, "");
-      return (sumf > 0.0) ? sumi : add(c, v);
-    }
-
-  }
-
-  namespace test_noexcept
-  {
-
-    int f() { return 0; }
-    int g() noexcept { return 0; }
-
-    static_assert(noexcept(f()) == false, "");
-    static_assert(noexcept(g()) == true, "");
-
-  }
-
-  namespace test_constexpr
-  {
-
-    template < typename CharT >
-    unsigned long constexpr
-    strlen_c_r(const CharT *const s, const unsigned long acc) noexcept
-    {
-      return *s ? strlen_c_r(s + 1, acc + 1) : acc;
-    }
-
-    template < typename CharT >
-    unsigned long constexpr
-    strlen_c(const CharT *const s) noexcept
-    {
-      return strlen_c_r(s, 0UL);
-    }
-
-    static_assert(strlen_c("") == 0UL, "");
-    static_assert(strlen_c("1") == 1UL, "");
-    static_assert(strlen_c("example") == 7UL, "");
-    static_assert(strlen_c("another\0example") == 7UL, "");
-
-  }
-
-  namespace test_rvalue_references
-  {
-
-    template < int N >
-    struct answer
-    {
-      static constexpr int value = N;
-    };
-
-    answer<1> f(int&)       { return answer<1>(); }
-    answer<2> f(const int&) { return answer<2>(); }
-    answer<3> f(int&&)      { return answer<3>(); }
-
-    void
-    test()
-    {
-      int i = 0;
-      const int c = 0;
-      static_assert(decltype(f(i))::value == 1, "");
-      static_assert(decltype(f(c))::value == 2, "");
-      static_assert(decltype(f(0))::value == 3, "");
-    }
-
-  }
-
-  namespace test_uniform_initialization
-  {
-
-    struct test
-    {
-      static const int zero {};
-      static const int one {1};
-    };
-
-    static_assert(test::zero == 0, "");
-    static_assert(test::one == 1, "");
-
-  }
-
-  namespace test_lambdas
-  {
-
-    void
-    test1()
-    {
-      auto lambda1 = [](){};
-      auto lambda2 = lambda1;
-      lambda1();
-      lambda2();
-    }
-
-    int
-    test2()
-    {
-      auto a = [](int i, int j){ return i + j; }(1, 2);
-      auto b = []() -> int { return '0'; }();
-      auto c = [=](){ return a + b; }();
-      auto d = [&](){ return c; }();
-      auto e = [a, &b](int x) mutable {
-        const auto identity = [](int y){ return y; };
-        for (auto i = 0; i < a; ++i)
-          a += b--;
-        return x + identity(a + b);
-      }(0);
-      return a + b + c + d + e;
-    }
-
-    int
-    test3()
-    {
-      const auto nullary = [](){ return 0; };
-      const auto unary = [](int x){ return x; };
-      using nullary_t = decltype(nullary);
-      using unary_t = decltype(unary);
-      const auto higher1st = [](nullary_t f){ return f(); };
-      const auto higher2nd = [unary](nullary_t f1){
-        return [unary, f1](unary_t f2){ return f2(unary(f1())); };
-      };
-      return higher1st(nullary) + higher2nd(nullary)(unary);
-    }
-
-  }
-
-  namespace test_variadic_templates
-  {
-
-    template <int...>
-    struct sum;
-
-    template <int N0, int... N1toN>
-    struct sum<N0, N1toN...>
-    {
-      static constexpr auto value = N0 + sum<N1toN...>::value;
-    };
-
-    template <>
-    struct sum<>
-    {
-      static constexpr auto value = 0;
-    };
-
-    static_assert(sum<>::value == 0, "");
-    static_assert(sum<1>::value == 1, "");
-    static_assert(sum<23>::value == 23, "");
-    static_assert(sum<1, 2>::value == 3, "");
-    static_assert(sum<5, 5, 11>::value == 21, "");
-    static_assert(sum<2, 3, 5, 7, 11, 13>::value == 41, "");
-
-  }
-
-  // http://stackoverflow.com/questions/13728184/template-aliases-and-sfinae
-  // Clang 3.1 fails with headers of libstd++ 4.8.3 when using std::function
-  // because of this.
-  namespace test_template_alias_sfinae
-  {
-
-    struct foo {};
-
-    template<typename T>
-    using member = typename T::member_type;
-
-    template<typename T>
-    void func(...) {}
-
-    template<typename T>
-    void func(member<T>*) {}
-
-    void test();
-
-    void test() { func<foo>(0); }
-
-  }
-
-}  // namespace cxx11
-
-#endif  // __cplusplus >= 201103L
-
-
-
-
-// If the compiler admits that it is not ready for C++14, why torture it?
-// Hopefully, this will speed up the test.
-
-#ifndef __cplusplus
-
-#error "This is not a C++ compiler"
-
-#elif __cplusplus < 201402L && !defined _MSC_VER
-
-#error "This is not a C++14 compiler"
-
-#else
-
-namespace cxx14
-{
-
-  namespace test_polymorphic_lambdas
-  {
-
-    int
-    test()
-    {
-      const auto lambda = [](auto&&... args){
-        const auto istiny = [](auto x){
-          return (sizeof(x) == 1UL) ? 1 : 0;
-        };
-        const int aretiny[] = { istiny(args)... };
-        return aretiny[0];
-      };
-      return lambda(1, 1L, 1.0f, '1');
-    }
-
-  }
-
-  namespace test_binary_literals
-  {
-
-    constexpr auto ivii = 0b0000000000101010;
-    static_assert(ivii == 42, "wrong value");
-
-  }
-
-  namespace test_generalized_constexpr
-  {
-
-    template < typename CharT >
-    constexpr unsigned long
-    strlen_c(const CharT *const s) noexcept
-    {
-      auto length = 0UL;
-      for (auto p = s; *p; ++p)
-        ++length;
-      return length;
-    }
-
-    static_assert(strlen_c("") == 0UL, "");
-    static_assert(strlen_c("x") == 1UL, "");
-    static_assert(strlen_c("test") == 4UL, "");
-    static_assert(strlen_c("another\0test") == 7UL, "");
-
-  }
-
-  namespace test_lambda_init_capture
-  {
-
-    int
-    test()
-    {
-      auto x = 0;
-      const auto lambda1 = [a = x](int b){ return a + b; };
-      const auto lambda2 = [a = lambda1(x)](){ return a; };
-      return lambda2();
-    }
-
-  }
-
-  namespace test_digit_separators
-  {
-
-    constexpr auto ten_million = 100'000'000;
-    static_assert(ten_million == 100000000, "");
-
-  }
-
-  namespace test_return_type_deduction
-  {
-
-    auto f(int& x) { return x; }
-    decltype(auto) g(int& x) { return x; }
-
-    template < typename T1, typename T2 >
-    struct is_same
-    {
-      static constexpr auto value = false;
-    };
-
-    template < typename T >
-    struct is_same<T, T>
-    {
-      static constexpr auto value = true;
-    };
-
-    int
-    test()
-    {
-      auto x = 0;
-      static_assert(is_same<int, decltype(f(x))>::value, "");
-      static_assert(is_same<int&, decltype(g(x))>::value, "");
-      return x;
-    }
-
-  }
-
-}  // namespace cxx14
-
-#endif  // __cplusplus >= 201402L
-
-
-
-
-// If the compiler admits that it is not ready for C++17, why torture it?
-// Hopefully, this will speed up the test.
-
-#ifndef __cplusplus
-
-#error "This is not a C++ compiler"
-
-#elif __cplusplus < 201703L && !defined _MSC_VER
-
-#error "This is not a C++17 compiler"
-
-#else
-
-#include <initializer_list>
-#include <utility>
-#include <type_traits>
-
-namespace cxx17
-{
-
-  namespace test_constexpr_lambdas
-  {
-
-    constexpr int foo = [](){return 42;}();
-
-  }
-
-  namespace test::nested_namespace::definitions
-  {
-
-  }
-
-  namespace test_fold_expression
-  {
-
-    template<typename... Args>
-    int multiply(Args... args)
-    {
-      return (args * ... * 1);
-    }
-
-    template<typename... Args>
-    bool all(Args... args)
-    {
-      return (args && ...);
-    }
-
-  }
-
-  namespace test_extended_static_assert
-  {
-
-    static_assert (true);
-
-  }
-
-  namespace test_auto_brace_init_list
-  {
-
-    auto foo = {5};
-    auto bar {5};
-
-    static_assert(std::is_same<std::initializer_list<int>, decltype(foo)>::value);
-    static_assert(std::is_same<int, decltype(bar)>::value);
-  }
-
-  namespace test_typename_in_template_template_parameter
-  {
-
-    template<template<typename> typename X> struct D;
-
-  }
-
-  namespace test_fallthrough_nodiscard_maybe_unused_attributes
-  {
-
-    int f1()
-    {
-      return 42;
-    }
-
-    [[nodiscard]] int f2()
-    {
-      [[maybe_unused]] auto unused = f1();
-
-      switch (f1())
-      {
-      case 17:
-        f1();
-        [[fallthrough]];
-      case 42:
-        f1();
-      }
-      return f1();
-    }
-
-  }
-
-  namespace test_extended_aggregate_initialization
-  {
-
-    struct base1
-    {
-      int b1, b2 = 42;
-    };
-
-    struct base2
-    {
-      base2() {
-        b3 = 42;
-      }
-      int b3;
-    };
-
-    struct derived : base1, base2
-    {
-        int d;
-    };
-
-    derived d1 {{1, 2}, {}, 4};  // full initialization
-    derived d2 {{}, {}, 4};      // value-initialized bases
-
-  }
-
-  namespace test_general_range_based_for_loop
-  {
-
-    struct iter
-    {
-      int i;
-
-      int& operator* ()
-      {
-        return i;
-      }
-
-      const int& operator* () const
-      {
-        return i;
-      }
-
-      iter& operator++()
-      {
-        ++i;
-        return *this;
-      }
-    };
-
-    struct sentinel
-    {
-      int i;
-    };
-
-    bool operator== (const iter& i, const sentinel& s)
-    {
-      return i.i == s.i;
-    }
-
-    bool operator!= (const iter& i, const sentinel& s)
-    {
-      return !(i == s);
-    }
-
-    struct range
-    {
-      iter begin() const
-      {
-        return {0};
-      }
-
-      sentinel end() const
-      {
-        return {5};
-      }
-    };
-
-    void f()
-    {
-      range r {};
-
-      for (auto i : r)
-      {
-        [[maybe_unused]] auto v = i;
-      }
-    }
-
-  }
-
-  namespace test_lambda_capture_asterisk_this_by_value
-  {
-
-    struct t
-    {
-      int i;
-      int foo()
-      {
-        return [*this]()
-        {
-          return i;
-        }();
-      }
-    };
-
-  }
-
-  namespace test_enum_class_construction
-  {
-
-    enum class byte : unsigned char
-    {};
-
-    byte foo {42};
-
-  }
-
-  namespace test_constexpr_if
-  {
-
-    template <bool cond>
-    int f ()
-    {
-      if constexpr(cond)
-      {
-        return 13;
-      }
-      else
-      {
-        return 42;
-      }
-    }
-
-  }
-
-  namespace test_selection_statement_with_initializer
-  {
-
-    int f()
-    {
-      return 13;
-    }
-
-    int f2()
-    {
-      if (auto i = f(); i > 0)
-      {
-        return 3;
-      }
-
-      switch (auto i = f(); i + 4)
-      {
-      case 17:
-        return 2;
-
-      default:
-        return 1;
-      }
-    }
-
-  }
-
-  namespace test_template_argument_deduction_for_class_templates
-  {
-
-    template <typename T1, typename T2>
-    struct pair
-    {
-      pair (T1 p1, T2 p2)
-        : m1 {p1},
-          m2 {p2}
-      {}
-
-      T1 m1;
-      T2 m2;
-    };
-
-    void f()
-    {
-      [[maybe_unused]] auto p = pair{13, 42u};
-    }
-
-  }
-
-  namespace test_non_type_auto_template_parameters
-  {
-
-    template <auto n>
-    struct B
-    {};
-
-    B<5> b1;
-    B<'a'> b2;
-
-  }
-
-  namespace test_structured_bindings
-  {
-
-    int arr[2] = { 1, 2 };
-    std::pair<int, int> pr = { 1, 2 };
-
-    auto f1() -> int(&)[2]
-    {
-      return arr;
-    }
-
-    auto f2() -> std::pair<int, int>&
-    {
-      return pr;
-    }
-
-    struct S
-    {
-      int x1 : 2;
-      volatile double y1;
-    };
-
-    S f3()
-    {
-      return {};
-    }
-
-    auto [ x1, y1 ] = f1();
-    auto& [ xr1, yr1 ] = f1();
-    auto [ x2, y2 ] = f2();
-    auto& [ xr2, yr2 ] = f2();
-    const auto [ x3, y3 ] = f3();
-
-  }
-
-  namespace test_exception_spec_type_system
-  {
-
-    struct Good {};
-    struct Bad {};
-
-    void g1() noexcept;
-    void g2();
-
-    template<typename T>
-    Bad
-    f(T*, T*);
-
-    template<typename T1, typename T2>
-    Good
-    f(T1*, T2*);
-
-    static_assert (std::is_same_v<Good, decltype(f(g1, g2))>);
-
-  }
-
-  namespace test_inline_variables
-  {
-
-    template<class T> void f(T)
-    {}
-
-    template<class T> inline T g(T)
-    {
-      return T{};
-    }
-
-    template<> inline void f<>(int)
-    {}
-
-    template<> int g<>(int)
-    {
-      return 5;
-    }
-
-  }
-
-}  // namespace cxx17
-
-#endif  // __cplusplus < 201703L && !defined _MSC_VER
-
-
-
-_ACEOF
-if ac_fn_cxx_try_compile "$LINENO"
-then :
-  eval $cachevar=yes
-else case e in #(
-  e) eval $cachevar=no ;;
-esac
-fi
-rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
-           CXX="$ac_save_CXX" ;;
-esac
-fi
-eval ac_res=\$$cachevar
-	       { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $ac_res" >&5
-printf '%s\n' "$ac_res" >&6; }
-        if eval test x\$$cachevar = xyes; then
-          CXX="$CXX $switch"
-          if test -n "$CXXCPP" ; then
-            CXXCPP="$CXXCPP $switch"
-          fi
-          ac_success=yes
-          break
-        fi
-      done
-      if test x$ac_success = xyes; then
-        break
-      fi
-    done
-  fi
-  ac_ext=cpp
-ac_cpp='$CXXCPP $CPPFLAGS'
-ac_compile='$CXX -c $CXXFLAGS $CPPFLAGS conftest.$ac_ext >&5'
-ac_link='$CXX -o conftest$ac_exeext $CXXFLAGS $CPPFLAGS $LDFLAGS conftest.$ac_ext $LIBS >&5'
-ac_compiler_gnu=$ac_cv_cxx_compiler_gnu
-
-  if test x$ax_cxx_compile_cxx17_required = xtrue; then
-    if test x$ac_success = xno; then
-      as_fn_error $? "*** A compiler with support for C++17 language features is required." "$LINENO" 5
-    fi
-  fi
-  if test x$ac_success = xno; then
-    HAVE_CXX17=0
-    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: No compiler with C++17 support was found" >&5
-printf '%s\n' "$as_me: No compiler with C++17 support was found" >&6;}
-  else
-    HAVE_CXX17=1
-
-printf '%s\n' "#define HAVE_CXX17 1" >>confdefs.h
-
-  fi
-
-
-
-printf '%s\n' "#define HAVE_CXX17 1" >>confdefs.h
-
-
-printf '%s\n' "#define HAVE_CXX14 1" >>confdefs.h
-
-
-printf '%s\n' "#define HAVE_CXX11 1" >>confdefs.h
-
-# else
-#     AX_CXX_COMPILE_STDCXX(14, ,[mandatory])
-#     if test "$HAVE_CXX14" = "1"; then
-#         AC_DEFINE(HAVE_CXX14, 1, [cpp14 available])
-#         AC_DEFINE(HAVE_CXX11, 1, [cpp11 available])
-#     fi
-fi
 
 # GCC13/14 seem to have over-aggressive/known bad dangling reference detection.
 # This gets SUPER noisy in libfmt.
@@ -10143,15 +7630,226 @@ then :
 
         { printf '%s\n' "$as_me:${as_lineno-$LINENO}: WARNING: setting -Wno-dangling-reference for gcc${GCC_MAJOR}" >&5
 printf '%s\n' "$as_me: WARNING: setting -Wno-dangling-reference for gcc${GCC_MAJOR}" >&2;}
-        CPPFLAGS="${CPPFLAGS} -Wno-dangling-reference"
+        CXXFLAGS="${CXXFLAGS} -Wno-dangling-reference"
 
 fi
 
+# Only pass the -Wno-foo options the compiler knows.  gcc ignores unknown ones
+# until something else warns, then lists each of them; it does reject an unknown
+# -Wfoo, so test that form.  An option is known when it adds no diagnostics to
+# an empty program; the user's own flags may already warn there (gcc 12 with
+# CPPFLAGS=-D_FORTIFY_SOURCE=3 redefines its built-in value), so compare against
+# that baseline instead of using -Werror.
 
 
 
-CXXFLAGS="$CXXFLAGS -O3"
-CFLAGS="$CFLAGS -O3"
+    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking which warnings can be disabled for WNOCXXFLAGS" >&5
+printf %s "checking which warnings can be disabled for WNOCXXFLAGS... " >&6; }
+    kis_wno_save="$CXXFLAGS"
+    WNOCXXFLAGS=""
+    kis_wno_base=""
+    cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_cxx_try_compile "$LINENO"
+then :
+  kis_wno_base=`cat conftest.err`
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+    for kis_wno in unknown-warning-option deprecated-declarations format-truncation unused-local-typedefs unused-function infinite-recursion; do
+        CXXFLAGS="$kis_wno_save -W$kis_wno"
+        cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_cxx_try_compile "$LINENO"
+then :
+  if test "x`cat conftest.err`" = "x$kis_wno_base"
+then :
+  WNOCXXFLAGS="$WNOCXXFLAGS -Wno-$kis_wno"
+fi
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+    done
+    CXXFLAGS="$kis_wno_save"
+    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $WNOCXXFLAGS" >&5
+printf '%s\n' "$WNOCXXFLAGS" >&6; }
+
+
+ac_ext=c
+ac_cpp='$CPP $CPPFLAGS'
+ac_compile='$CC -c $CFLAGS $CPPFLAGS conftest.$ac_ext >&5'
+ac_link='$CC -o conftest$ac_exeext $CFLAGS $CPPFLAGS $LDFLAGS conftest.$ac_ext $LIBS >&5'
+ac_compiler_gnu=$ac_cv_c_compiler_gnu
+
+
+
+    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking which warnings can be disabled for WNOCFLAGS" >&5
+printf %s "checking which warnings can be disabled for WNOCFLAGS... " >&6; }
+    kis_wno_save="$CFLAGS"
+    WNOCFLAGS=""
+    kis_wno_base=""
+    cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  kis_wno_base=`cat conftest.err`
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+    for kis_wno in unknown-warning-option format-truncation unused-function; do
+        CFLAGS="$kis_wno_save -W$kis_wno"
+        cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  if test "x`cat conftest.err`" = "x$kis_wno_base"
+then :
+  WNOCFLAGS="$WNOCFLAGS -Wno-$kis_wno"
+fi
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+    done
+    CFLAGS="$kis_wno_save"
+    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $WNOCFLAGS" >&5
+printf '%s\n' "$WNOCFLAGS" >&6; }
+
+
+
+    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking which warnings can be disabled for USBWIFI_WNOCFLAGS" >&5
+printf %s "checking which warnings can be disabled for USBWIFI_WNOCFLAGS... " >&6; }
+    kis_wno_save="$CFLAGS"
+    USBWIFI_WNOCFLAGS=""
+    kis_wno_base=""
+    cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  kis_wno_base=`cat conftest.err`
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+    for kis_wno in unused-parameter sign-compare missing-field-initializers address-of-packed-member format-truncation unknown-warning-option; do
+        CFLAGS="$kis_wno_save -W$kis_wno"
+        cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  if test "x`cat conftest.err`" = "x$kis_wno_base"
+then :
+  USBWIFI_WNOCFLAGS="$USBWIFI_WNOCFLAGS -Wno-$kis_wno"
+fi
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+    done
+    CFLAGS="$kis_wno_save"
+    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $USBWIFI_WNOCFLAGS" >&5
+printf '%s\n' "$USBWIFI_WNOCFLAGS" >&6; }
+
+
+ac_ext=cpp
+ac_cpp='$CXXCPP $CPPFLAGS'
+ac_compile='$CXX -c $CXXFLAGS $CPPFLAGS conftest.$ac_ext >&5'
+ac_link='$CXX -o conftest$ac_exeext $CXXFLAGS $CPPFLAGS $LDFLAGS conftest.$ac_ext $LIBS >&5'
+ac_compiler_gnu=$ac_cv_cxx_compiler_gnu
+
+
+
+
+
+# -O3 by default; an optimization level in the user's own CFLAGS/CXXFLAGS (-O0, -O1, -O2,
+# -Os, -Og, -Oz, -Ofast) is kept as given.  Flags are checked a word at a time, so a
+# linker option such as -Wl,-O1 doesn't count.
+kis_has_olevel() {
+    for kis_flag in $1; do
+        case "$kis_flag" in
+            -O*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+kis_strip_olevel() {
+    kis_flags=""
+    for kis_flag in $1; do
+        case "$kis_flag" in
+            -O*) ;;
+            *) kis_flags="$kis_flags $kis_flag" ;;
+        esac
+    done
+    printf '%s\n' "$kis_flags"
+}
+
+# Check whether --enable-optimization was given.
+if test ${enable_optimization+y}
+then :
+  enableval=$enable_optimization; case "${enableval}" in
+	  no) wantopto=no ;;
+	   *) wantopto=yes ;;
+	 esac
+else case e in #(
+  e) wantopto=yes
+ ;;
+esac
+fi
+
+if test "$wantopto" != "yes"; then
+    CPPFLAGS=`kis_strip_olevel "$CPPFLAGS"`
+    CFLAGS=`kis_strip_olevel "$CFLAGS"`
+    CXXFLAGS=`kis_strip_olevel "$CXXFLAGS"`
+else
+    kis_has_olevel "$kis_user_cxxflags" || CXXFLAGS="$CXXFLAGS -O3"
+    kis_has_olevel "$kis_user_cflags" || CFLAGS="$CFLAGS -O3"
+fi
 
 
 ac_config_headers="$ac_config_headers config.h"
@@ -10518,6 +8216,7 @@ printf '%s\n' "ok" >&6; }
         LDFLAGS="-L`/opt/homebrew/bin/brew --prefix`/lib $LDFLAGS"
         CPPFLAGS="-I`/opt/homebrew/bin/brew --prefix`/include -I`/opt/homebrew/bin/brew --prefix openssl`/include $CPPFLAGS"
         SSL_DIRS=`/opt/homebrew/bin/brew --prefix openssl`
+        brew_sqlite=`/opt/homebrew/bin/brew --prefix sqlite 2>/dev/null`
 
 fi
 
@@ -10631,20 +8330,6 @@ printf '%s\n' "$as_me: WARNING: protobufs disabled when only building capture to
 
 fi
 
-want_python=no
-# Check whether --enable-python-tools was given.
-if test ${enable_python_tools+y}
-then :
-  enableval=$enable_python_tools; case "${enableval}" in
-        yes) want_python=yes ;;
-          *) want_python=no ;;
-        esac
-else case e in #(
-  e) want_python=no
- ;;
-esac
-fi
-
 
 PYTHON=python3
 PYTHON_VERSION=3
@@ -10666,55 +8351,6 @@ fi
 
 
 
-
-# HAVE_LIBHACKRF=0
-# HAVE_LIBFFTW3=0
-# HAVE_HACKRF_H=0
-# HAVE_FFTW3_H=0
-# BUILD_CAPTURE_HACKRF_SWEEP=0
-# HACKRF_MISSING_REASON="Missing required libhack/libfftw3 libraries"
-#
-# AC_CHECK_HEADERS([libhackrf/hackrf.h],
-#     HAVE_HACKRF_H=1,
-#     AC_MSG_WARN("Missing hackrf.h from libhackrf"))
-# AC_CHECK_HEADERS([fftw3.h],
-#     HAVE_FFTW3_H=1,
-#     AC_MSG_WARN("Missing fftw3.h from libfftw"))
-#
-# if test "$HAVE_HACKRF_H" = 1; then
-#     AC_CHECK_LIB([hackrf], [hackrf_init],
-# 			HAVE_LIBHACKRF=1,
-# 			 AC_MSG_WARN([libhackrf not available]))
-# else
-#     HACKRF_MISSING_REASON="Missing libhackrf/hackrf.h"
-# fi
-#
-# if test "$HAVE_FFTW3_H" = 1; then
-#     AC_CHECK_LIB([fftw3], [fftw_malloc],
-#             HAVE_LIBFFTW3=1,
-#             AC_MSG_WARN([libfftw3 not available]))
-# else
-#     HACKRF_MISSING_REASON="missing libfftw3.h"
-# fi
-#
-# if test "$HAVE_LIBHACKRF" = 1 && test "$HAVE_LIBFFTW3" = 1; then
-#     AC_LINK_IFELSE([AC_LANG_PROGRAM([[
-#     		#include <libhackrf/hackrf.h>
-#     		]], [[
-#             int s = SAMPLES_PER_BLOCK;
-#     		return 0;
-#     		]])],[hackrfsweep=1],[hackrfsweep=0])
-#     if test "$hackrfsweep" = 1; then
-#         AC_DEFINE(BUILD_CAPTURE_HACKRF_SWEEP, 1, Able to build hackrf sweep source)
-#         # BUILD_CAPTURE_HACKRF_SWEEP=1
-#         # DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_HACKRF_SWEEP)"
-#     else
-#         AC_MSG_WARN([Old version of libhack does not contain sweep code])
-#         HACKRF_MISSING_REASON="old version of libhackrf found"
-#     fi
-# else
-#     HACKRF_MISSING_REASON="missing libhackrf or libfftw3"
-# fi
 
 HAVE_LIBDW=0
 HAVE_LIBBFD=0
@@ -11379,19 +9015,22 @@ fi
 LIBS="$LIBS -lz"
 
 # Do we need -latomic
-{ printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for libatomic" >&5
-printf %s "checking for libatomic... " >&6; }
-OLIBS="$LIBS"
-LIBS="$LIBS -latomic"
+
+{ printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether -latomic is needed" >&5
+printf %s "checking whether -latomic is needed... " >&6; }
 cat confdefs.h - <<_ACEOF >conftest.$ac_ext
 /* end confdefs.h.  */
 
+    #include <atomic>
+    #include <cstdint>
 
 int
 main (void)
 {
 
-                 return 0;
+    std::atomic<uint64_t> a{0};
+    std::atomic<uint8_t> b{0};
+    return a.fetch_add(1) + b.fetch_add(1);
 
   ;
   return 0;
@@ -11399,21 +9038,61 @@ main (void)
 _ACEOF
 if ac_fn_cxx_try_link "$LINENO"
 then :
-  have_atomic=yes
+  { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf '%s\n' "no" >&6; }
 else case e in #(
-  e) have_atomic=no ;;
+  e)
+     OLIBS="$LIBS"
+     LIBS="$LIBS -latomic"
+     cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+    #include <atomic>
+    #include <cstdint>
+
+int
+main (void)
+{
+
+    std::atomic<uint64_t> a{0};
+    std::atomic<uint8_t> b{0};
+    return a.fetch_add(1) + b.fetch_add(1);
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_cxx_try_link "$LINENO"
+then :
+  { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf '%s\n' "yes" >&6; }
+else case e in #(
+  e)
+         # Capture-only builds may not link C++ at all
+         { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: not available" >&5
+printf '%s\n' "not available" >&6; }
+         LIBS="$OLIBS"
+         if test "$caponly"x = "no"x
+then :
+  { { printf '%s\n' "$as_me:${as_lineno-$LINENO}: error: in '$ac_pwd':" >&5
+printf '%s\n' "$as_me: error: in '$ac_pwd':" >&2;}
+as_fn_error $? "cannot link atomic operations, even with -latomic
+See 'config.log' for more details" "$LINENO" 5; }
+else case e in #(
+  e) { printf '%s\n' "$as_me:${as_lineno-$LINENO}: WARNING: cannot link atomic operations, even with -latomic" >&5
+printf '%s\n' "$as_me: WARNING: cannot link atomic operations, even with -latomic" >&2;} ;;
+esac
+fi
+         ;;
 esac
 fi
 rm -f core conftest.err conftest.$ac_objext conftest.beam \
     conftest$ac_exeext conftest.$ac_ext
-if test "$have_atomic" = "yes"; then
-    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: yes" >&5
-printf '%s\n' "yes" >&6; }
-else
-    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: no" >&5
-printf '%s\n' "no" >&6; }
-    LIBS="$OLIBS"
+     ;;
+esac
 fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
 
 # We need threads
 PTHREAD_CFLAGS="-pthread"
@@ -11548,11 +9227,48 @@ printf '%s\n' "yes" >&6; }
 
 fi
 
-# Do we use libstdc++?
+# Do we use libstdc++?  The C++ compiler normally links its own standard
+# library; adding it again makes clang warn about a duplicate -lc++
+{ printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether the C++ compiler links its standard library" >&5
+printf %s "checking whether the C++ compiler links its standard library... " >&6; }
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+    #include <string>
+
+int
+main (void)
+{
+
+    std::string s("x");
+    return (int) s.size();
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_cxx_try_link "$LINENO"
+then :
+
+     { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf '%s\n' "yes" >&6; }
+     foundcxxl="builtin"
+
+else case e in #(
+  e) { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf '%s\n' "no" >&6; } ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+
 # We need to swap to the g++ compiler here
 oCC="$CC"
 CC="$CXX"
-{ printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for main in -lstdc++" >&5
+if test "$foundcxxl"x = "x"
+then :
+
+    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for main in -lstdc++" >&5
 printf %s "checking for main in -lstdc++... " >&6; }
 if test ${ac_cv_lib_stdcpp_main+y}
 then :
@@ -11593,6 +9309,8 @@ then :
   foundcxxl="stdc++" CXXLIBS="$CXXLIBS -lstdc++"
 fi
 
+
+fi
 
 if test "$foundcxxl"x = "x" -a "$caponly"x != "yes"x
 then :
@@ -12738,7 +10456,7 @@ printf '%s\n' "#define HAVE_LIBPCRE2 1" >>confdefs.h
             LIBS="$LIBS -lpcre2-8"
         elif test "$pcre1" = "yes"; then
 
-printf '%s\n' "#define HAVE_LIBPCRE 1" >>confdefs.h
+printf '%s\n' "#define HAVE_LIBPCRE1 1" >>confdefs.h
 
             LIBS="$LIBS -lpcre"
         else
@@ -12750,6 +10468,30 @@ fi
 
 # Don't check for sqlite3 if we're only building datasources
 if test "$caponly"x = "no"x; then
+    # Homebrew's sqlite is keg-only, so without its prefix macOS links Apple's
+    # /usr/lib/libsqlite3, which loses kismetdb rows while another program reads a log
+    if test "$darwin" = "yes"; then
+        { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for homebrew sqlite" >&5
+printf %s "checking for homebrew sqlite... " >&6; }
+        sqlite_prefix=""
+        for d in "$brew_sqlite" /opt/homebrew/opt/sqlite /usr/local/opt/sqlite; do
+            if test -n "$d" -a -f "$d/include/sqlite3.h" -a -d "$d/lib"; then
+                sqlite_prefix="$d"
+                break
+            fi
+        done
+
+        if test -n "$sqlite_prefix"; then
+            { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $sqlite_prefix" >&5
+printf '%s\n' "$sqlite_prefix" >&6; }
+            CPPFLAGS="-I$sqlite_prefix/include $CPPFLAGS"
+            LDFLAGS="-L$sqlite_prefix/lib $LDFLAGS"
+        else
+            { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf '%s\n' "no" >&6; }
+        fi
+    fi
+
     # Check for sqlite3
     sql3l=no
     { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for sqlite3_libversion in -lsqlite3" >&5
@@ -12825,6 +10567,40 @@ printf '%s\n' "#define HAVE_LIBSQLITE3 1" >>confdefs.h
     else
         as_fn_error $? "Failed to find sqlite3" "$LINENO" 5
     fi # sqlite3
+
+    sqlite_apple=no
+    if test "$darwin" = "yes"; then
+        { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking which libsqlite3 is linked" >&5
+printf %s "checking which libsqlite3 is linked... " >&6; }
+        sqlite_linked=""
+        cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <sqlite3.h>
+int
+main (void)
+{
+return sqlite3_libversion_number() == 0;
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_cxx_try_link "$LINENO"
+then :
+  sqlite_linked=`otool -L conftest$ac_exeext 2>/dev/null | awk '/libsqlite3/ { print $1; exit }'`
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+        { printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: ${sqlite_linked:-unknown}" >&5
+printf '%s\n' "${sqlite_linked:-unknown}" >&6; }
+
+        case "$sqlite_linked" in
+            /usr/lib/*)
+                sqlite_apple=yes
+                { printf '%s\n' "$as_me:${as_lineno-$LINENO}: WARNING: Linking Apple's system $sqlite_linked; install Homebrew's sqlite (brew install sqlite) and re-run configure" >&5
+printf '%s\n' "$as_me: WARNING: Linking Apple's system $sqlite_linked; install Homebrew's sqlite (brew install sqlite) and re-run configure" >&2;}
+                ;;
+        esac
+    fi
 
 fi # caponly
 
@@ -13358,8 +11134,8 @@ printf '%s\n' "$ac_cv_lib_websockets_lws_client_connect_via_info" >&6; }
 if test "x$ac_cv_lib_websockets_lws_client_connect_via_info" = xyes
 then :
 
-                     LIBWSLIBS=`pkg-config --libs libwebsockets`
-                     LIBWSCFLAGS=`pkg-config --cflags libwebsockets`
+                     LIBWSLIBS=`$PKG_CONFIG --libs libwebsockets`
+                     LIBWSCFLAGS=`$PKG_CONFIG --cflags libwebsockets`
 
                      have_libwebsockets="yes"
 
@@ -13460,8 +11236,8 @@ printf '%s\n' "yes" >&6; }
 printf '%s\n' "#define HAVE_LIBPCAP 1" >>confdefs.h
 
 
-    PCAPLIBS=`pkg-config --libs libpcap`
-    PCAPCFLAGS=`pkg-config --cflags libpcap`
+    PCAPLIBS=`$PKG_CONFIG --libs libpcap`
+    PCAPCFLAGS=`$PKG_CONFIG --cflags libpcap`
     pcap=yes
 
 fi
@@ -13571,6 +11347,47 @@ then :
        DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_LINUX_WIFI)"
        BUILD_CAPTURE_LINUX_WIFI=1
 
+fi
+
+# Ethernet capture with libpcap; Linux only for now
+want_wired="auto"
+# Check whether --enable-wired was given.
+if test ${enable_wired+y}
+then :
+  enableval=$enable_wired; case "${enableval}" in
+          no) want_wired=no ;;
+           *) want_wired=yes ;;
+	 esac
+else case e in #(
+  e) want_wired=auto
+ ;;
+esac
+fi
+
+
+BUILD_CAPTURE_WIRED=0
+wired_reason="disabled"
+if test x"$want_wired" = x"auto"; then
+    if test x"$linux" != x"yes"; then
+        want_wired=no
+        wired_reason="only supported on Linux"
+    elif test x"$havecap" != x"yes"; then
+        want_wired=no
+        wired_reason="libcap not found, or --disable-libcap; it drops root to CAP_NET_RAW"
+    else
+        want_wired=yes
+    fi
+fi
+
+if test x"$want_wired" = x"yes"; then
+    if test x"$linux" != x"yes"; then
+        as_fn_error $? "the wired capture source is only supported on Linux" "$LINENO" 5
+    fi
+    if test x"$havecap" != x"yes"; then
+        as_fn_error $? "libcap required for the wired capture source, to drop root to CAP_NET_RAW; configure with --disable-wired to turn it off" "$LINENO" 5
+    fi
+    BUILD_CAPTURE_WIRED=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_WIRED)"
 fi
 
 BUILD_CAPTURE_OPENBSD_WIFI=0
@@ -13737,8 +11554,8 @@ fi
         PROTOCBIN=$with_protoc
     fi
 
-    PROTOLIBS=`pkg-config --libs ${PROTOBUF}`
-    PROTOCFLAGS=`pkg-config --cflags ${PROTOBUF}`
+    PROTOLIBS=`$PKG_CONFIG --libs ${PROTOBUF}`
+    PROTOCFLAGS=`$PKG_CONFIG --cflags ${PROTOBUF}`
 
     # Enable the C++ targets
     PROTOBUF_CPP_O_TARGET='$(PROTOBUF_CPP_O)'
@@ -13755,34 +11572,6 @@ fi
 
 
 
-
-# Check whether --enable-btgeiger was given.
-if test ${enable_btgeiger+y}
-then :
-  enableval=$enable_btgeiger; case "${enableval}" in
-      yes) want_btgeiger=yes ;;
-        *) want_btgeiger=no ;;
-    esac
-else case e in #(
-  e) want_btgeiger=no
- ;;
-esac
-fi
-
-
-if test "x$want_btgeiger" = "xyes"
-then :
-
-       if test "x$want_python" != "xyes"
-then :
-
-              as_fn_error $? "Can not enable btgeiger without enabling python" "$LINENO" 5
-
-fi
-       BUILD_CAPTURE_BT_GEIGER=1
-       DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_BT_GEIGER)"
-
-fi
 
 
 # To use wiphy we need a very recent bladerf, and we need it even when only building for caponly
@@ -13880,8 +11669,8 @@ printf '%s\n' "yes" >&6; }
 
 fi
 
-    BLADERFLIBS=`pkg-config --libs libbladeRF`
-    BLADERFCFLAGS=`pkg-config --cflags libbladeRF`
+    BLADERFLIBS=`$PKG_CONFIG --libs libbladeRF`
+    BLADERFCFLAGS=`$PKG_CONFIG --cflags libbladeRF`
 
     OCFL="$CFLAGS"
 
@@ -14178,8 +11967,8 @@ fi
 if test "x$havelibnm" = "xyes"
 then :
 
-    NMLIBS=`pkg-config --libs libnm`
-    NMCFLAGS=`pkg-config --cflags libnm`
+    NMLIBS=`$PKG_CONFIG --libs libnm`
+    NMCFLAGS=`$PKG_CONFIG --cflags libnm`
 
 else case e in #(
   e)
@@ -14641,8 +12430,8 @@ printf '%s\n' "#define HAVE_LIBNL10 1" >>confdefs.h
         if test "$picked_nl" = "tiny"; then
             NLLIBS="-lnl-tiny"
         else
-		    NLLIBS=`pkg-config --libs $nlname`
-		    NLCFLAGS=`pkg-config --cflags $nlname`
+		    NLLIBS=`$PKG_CONFIG --libs $nlname`
+		    NLCFLAGS=`$PKG_CONFIG --cflags $nlname`
         fi
 	fi
 fi
@@ -14827,8 +12616,8 @@ fi
     if test x"$have_libusb_pkg" != "xyes"; then
         as_fn_error $? "missing libusb-1.0" "$LINENO" 5
     else
-        LIBUSBLIBS=`pkg-config --libs libusb-1.0`
-        LIBUSBCFLAGS=`pkg-config --cflags libusb-1.0`
+        LIBUSBLIBS=`$PKG_CONFIG --libs libusb-1.0`
+        LIBUSBCFLAGS=`$PKG_CONFIG --cflags libusb-1.0`
 
         have_usb="yes"
     fi
@@ -15076,6 +12865,9 @@ if test x"$want_usbwifi" = x"auto"; then
     elif test x"$have_usb" != x"yes"; then
         want_usbwifi=no
         usbwifi_reason="libusb-1.0 not found"
+    elif test x"$ac_cv_c_bigendian" = x"yes"; then
+        want_usbwifi=no
+        usbwifi_reason="kcompat supports little-endian hosts only"
     else
         want_usbwifi=yes
     fi
@@ -15084,6 +12876,9 @@ fi
 if test x"$want_usbwifi" = x"yes"; then
     if test x"$have_usb" != "xyes"; then
         as_fn_error $? "libusb-1.0 required for userspace USB Wi-Fi support" "$LINENO" 5
+    fi
+    if test x"$ac_cv_c_bigendian" = x"yes"; then
+        as_fn_error $? "userspace USB Wi-Fi support needs a little-endian host" "$LINENO" 5
     fi
     BUILD_CAPTURE_USBWIFI=1
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_USBWIFI)"
@@ -15114,6 +12909,9 @@ if test x"$want_mm8108" = x"auto"; then
     elif test x"$have_usb" != x"yes"; then
         want_mm8108=no
         mm8108_reason="libusb-1.0 not found"
+    elif test x"$ac_cv_c_bigendian" = x"yes"; then
+        want_mm8108=no
+        mm8108_reason="kcompat supports little-endian hosts only"
     else
         want_mm8108=yes
     fi
@@ -15123,9 +12921,124 @@ if test x"$want_mm8108" = x"yes"; then
     if test x"$have_usb" != "xyes"; then
         as_fn_error $? "libusb-1.0 required for MM8108 HaLow support" "$LINENO" 5
     fi
+    if test x"$ac_cv_c_bigendian" = x"yes"; then
+        as_fn_error $? "MM8108 HaLow support needs a little-endian host" "$LINENO" 5
+    fi
     BUILD_CAPTURE_MM8108=1
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_MM8108)"
 fi
+
+want_usbserial="auto"
+# Check whether --enable-usbserial was given.
+if test ${enable_usbserial+y}
+then :
+  enableval=$enable_usbserial; case "${enableval}" in
+          no) want_usbserial=no ;;
+           *) want_usbserial=yes ;;
+	 esac
+else case e in #(
+  e) want_usbserial=auto
+ ;;
+esac
+fi
+
+
+BUILD_USBSERIAL=0
+USBSERIAL_BINS=""
+USBSERIAL_LIBS=""
+usbserial_reason="disabled"
+if test x"$want_usbserial" = x"auto"; then
+    if test x"$have_usb" != x"yes"; then
+        want_usbserial=no
+        usbserial_reason="libusb-1.0 not found"
+    else
+        want_usbserial=yes
+    fi
+fi
+
+if test x"$want_usbserial" = x"yes"; then
+    if test x"$have_usb" != "xyes"; then
+        as_fn_error $? "libusb-1.0 required for kismet_usbserial" "$LINENO" 5
+    fi
+
+    # openpty is in libutil on older glibc and the BSDs
+    OLIBS="$LIBS"
+    # setproctitle may already have put -lutil in LIBS on the BSDs
+    LIBS=""
+    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for library containing openpty" >&5
+printf %s "checking for library containing openpty... " >&6; }
+if test ${ac_cv_search_openpty+y}
+then :
+  printf %s "(cached) " >&6
+else case e in #(
+  e) ac_func_search_save_LIBS=$LIBS
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+namespace conftest {
+  extern "C" int openpty ();
+}
+int
+main (void)
+{
+return conftest::openpty ();
+  ;
+  return 0;
+}
+_ACEOF
+for ac_lib in '' util
+do
+  if test -z "$ac_lib"; then
+    ac_res="none required"
+  else
+    ac_res=-l$ac_lib
+    LIBS="-l$ac_lib  $ac_func_search_save_LIBS"
+  fi
+  if ac_fn_cxx_try_link "$LINENO"
+then :
+  ac_cv_search_openpty=$ac_res
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext
+  if test ${ac_cv_search_openpty+y}
+then :
+  break
+fi
+done
+if test ${ac_cv_search_openpty+y}
+then :
+
+else case e in #(
+  e) ac_cv_search_openpty=no ;;
+esac
+fi
+rm conftest.$ac_ext
+LIBS=$ac_func_search_save_LIBS ;;
+esac
+fi
+{ printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $ac_cv_search_openpty" >&5
+printf '%s\n' "$ac_cv_search_openpty" >&6; }
+ac_res=$ac_cv_search_openpty
+if test "$ac_res" != no
+then :
+  test "$ac_res" = "none required" || LIBS="$ac_res $LIBS"
+  if test x"$ac_cv_search_openpty" != x"none required"
+then :
+  USBSERIAL_LIBS="$ac_cv_search_openpty"
+fi
+else case e in #(
+  e) as_fn_error $? "openpty() is required for kismet_usbserial" "$LINENO" 5 ;;
+esac
+fi
+
+    LIBS="$OLIBS"
+
+    BUILD_USBSERIAL=1
+    USBSERIAL_BINS="\$(TOOL_USBSERIAL)"
+fi
+
+
+
 
 
 want_ubertooth="yes"
@@ -15143,7 +13056,7 @@ esac
 fi
 
 
-if test "xwant_ubertooth" != "xno"
+if test "x$want_ubertooth" != "xno"
 then :
 
     OCFL="$CFLAGS"
@@ -15495,8 +13408,8 @@ fi
     if test x"$have_librtlsdr_pkg" != "xyes"; then
         as_fn_error $? "missing librtlsdr" "$LINENO" 5
     else
-        LIBRTLLIBS=`pkg-config --libs librtlsdr`
-        LIBRTLCFLAGS=`pkg-config --cflags librtlsdr`
+        LIBRTLLIBS=`$PKG_CONFIG --libs librtlsdr`
+        LIBRTLCFLAGS=`$PKG_CONFIG --cflags librtlsdr`
 
         have_rtlsdr="yes"
 
@@ -15624,6 +13537,12 @@ if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_SDR_RTL433V2)"
 fi
 
+BUILD_CAPTURE_SDR_ZIGBEE900=0
+if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
+    BUILD_CAPTURE_SDR_ZIGBEE900=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_SDR_ZIGBEE900)"
+fi
+
 BUILD_CAPTURE_SDR_RTLADSBV2=0
 if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
     BUILD_CAPTURE_SDR_RTLADSBV2=1
@@ -15631,9 +13550,15 @@ if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
 fi
 
 BUILD_CAPTURE_SDR_RTLAIS=0
+BUILD_CAPTURE_SDR_RTLAISADSB=0
 if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
     BUILD_CAPTURE_SDR_RTLAIS=1
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_SDR_RTLAIS)"
+fi
+
+if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
+    BUILD_CAPTURE_SDR_RTLAISADSB=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_SDR_RTLAISADSB)"
 fi
 
 BUILD_CAPTURE_LINUX_BLUETOOTH=0
@@ -15674,8 +13599,56 @@ if test "$have_usb" = "yes"; then
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_RZ_KILLERBEE)"
 fi
 
-BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO=1
-DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_WCH_BLE_ANALYZER_PRO)"
+BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO=0
+if test "$have_usb" = "yes"; then
+    BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_WCH_BLE_ANALYZER_PRO)"
+fi
+
+# Check whether --enable-cell was given.
+if test ${enable_cell+y}
+then :
+  enableval=$enable_cell; case "${enableval}" in
+          no) want_cell=no ;;
+           *) want_cell=yes ;;
+	 esac
+else case e in #(
+  e) want_cell=yes
+ ;;
+esac
+fi
+
+
+if test x"$want_cell" = x"yes"; then
+    BUILD_CAPTURE_CELL_AT=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_CELL_AT)"
+    BUILD_CAPTURE_CELL_DIAG=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_CELL_DIAG)"
+    BUILD_CAPTURE_CELL_QMI=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_CELL_QMI)"
+    CELL_LOGTOOL_BINS="\$(LOGTOOL_KISMETDB_CELLNDJSON) \$(LOGTOOL_KISMETDB_ATLOG) \$(LOGTOOL_KISMETDB_CELLLOG) \$(LOGTOOL_KISMETDB_HDLC)"
+    if test "$BUILD_USBSERIAL" = 1; then
+        CELL_USBSERIAL=1
+    fi
+fi
+
+# Check whether --enable-cell-selftest was given.
+if test ${enable_cell_selftest+y}
+then :
+  enableval=$enable_cell_selftest; case "${enableval}" in
+          yes) want_cell_selftest=yes ;;
+            *) want_cell_selftest=no ;;
+	 esac
+else case e in #(
+  e) want_cell_selftest=no
+ ;;
+esac
+fi
+
+
+if test x"$want_cell" = x"yes" -a x"$want_cell_selftest" = x"yes"; then
+    CELL_SELFTEST=1
+fi
 
 if test "$darwin" = "yes"; then
 	suidgroup="staff"
@@ -15837,9 +13810,9 @@ printf '%s\n' "$ac_cv_lib_mosquitto_mosquitto_lib_init" >&6; }
 if test "x$ac_cv_lib_mosquitto_mosquitto_lib_init" = xyes
 then :
 
-                      LIBS="$LIBS `pkg-config --libs libmosquitto`"
-                      CPPFLAGS="$CPPFLAGS `pkg-config --cflags libmosquitto`"
-                      CFLAGS="$CFLAGS `pkg-config --cflags libmosquitto`"
+                      LIBS="$LIBS `$PKG_CONFIG --libs libmosquitto`"
+                      CPPFLAGS="$CPPFLAGS `$PKG_CONFIG --cflags libmosquitto`"
+                      CFLAGS="$CFLAGS `$PKG_CONFIG --cflags libmosquitto`"
 
                       have_mosquitto="yes"
 
@@ -15980,24 +13953,6 @@ fi
 printf '%s\n' "#define HAVE_GPS 1" >>confdefs.h
 
 
-# Check whether --enable-optimization was given.
-if test ${enable_optimization+y}
-then :
-  enableval=$enable_optimization; case "${enableval}" in
-	  no) wantopto=no ;;
-	   *) wantopto=yes ;;
-	 esac
-else case e in #(
-  e) wantopto=yes
- ;;
-esac
-fi
-
-if test "$wantopto" != "yes"; then
-	CPPFLAGS=`echo $CPPFLAGS | sed -e 's/-O.//g'`
-	CXXFLAGS=`echo $CXXFLAGS | sed -e 's/-O.//g'`
-fi
-
 # Check whether --enable-asan was given.
 if test ${enable_asan+y}
 then :
@@ -16080,11 +14035,13 @@ sharedatadir=${sharedatadir}
 
 
 
+
+
 #AC_SUBST(CPPFLAGS)
 #AC_SUBST(CFLAGS)
 #AC_SUBST(CXXFLAGS)
 
-ac_config_files="$ac_config_files Makefile Makefile.inc packaging/kismet.pc packaging/systemd/kismet.service packaging/systemd/debug/kismet-debug.service capture_antsdr_droneid/Makefile capture_bladerf_wiphy/Makefile capture_catsniffer_zigbee/Makefile capture_freaklabs_zigbee_v2/Makefile capture_hak5_wifi_coconut/Makefile capture_userspace_usb_wifi/Makefile capture_morse_mm8108_usb_halow/Makefile capture_linux_bluetooth/Makefile capture_linux_wifi/Makefile capture_nrf_51822/Makefile capture_nrf_52840/Makefile capture_nrf_mousejack/Makefile capture_nxp_kw41z/Makefile capture_openbsd_wifi/Makefile capture_osx_corewlan_wifi/Makefile capture_radiacode/Makefile capture_rz_killerbee/Makefile capture_sdr_rtl433_v2/Makefile capture_sdr_rtladsb_v2/Makefile capture_sdr_rtlais/Makefile capture_sdr_zigbee900/Makefile capture_serial_radview/Makefile capture_sniffle_ble/Makefile capture_ti_cc_2540/Makefile capture_ti_cc_2531/Makefile capture_ubertooth_one/Makefile capture_wch_ble_analyzer_pro/Makefile capture_lorapipe/Makefile"
+ac_config_files="$ac_config_files Makefile Makefile.inc packaging/kismet.pc packaging/systemd/kismet.service packaging/systemd/debug/kismet-debug.service capture_antsdr_droneid/Makefile capture_bladerf_wiphy/Makefile capture_catsniffer_zigbee/Makefile capture_freaklabs_zigbee_v2/Makefile capture_hak5_wifi_coconut/Makefile capture_userspace_usb_wifi/Makefile capture_morse_mm8108_usb_halow/Makefile usbserial/Makefile capture_linux_bluetooth/Makefile capture_linux_wifi/Makefile capture_nrf_51822/Makefile capture_nrf_52840/Makefile capture_nrf_mousejack/Makefile capture_nxp_kw41z/Makefile capture_openbsd_wifi/Makefile capture_osx_corewlan_wifi/Makefile capture_radiacode/Makefile capture_rz_killerbee/Makefile capture_sdr_rtl433_v2/Makefile capture_sdr_rtladsb_v2/Makefile capture_sdr_rtlais/Makefile capture_sdr_rtlaisadsb/Makefile capture_sdr_zigbee900/Makefile capture_serial_radview/Makefile capture_sniffle_ble/Makefile capture_ti_cc_2540/Makefile capture_ti_cc_2531/Makefile capture_ubertooth_one/Makefile capture_wch_ble_analyzer_pro/Makefile capture_wired/Makefile capture_cell_at/Makefile capture_cell_diag/Makefile capture_cell_qmi/Makefile capture_lorapipe/Makefile"
 
 cat >confcache <<\_ACEOF
 # This file is a shell script that caches the results of configure
@@ -16746,6 +14703,7 @@ do
     "capture_hak5_wifi_coconut/Makefile") CONFIG_FILES="$CONFIG_FILES capture_hak5_wifi_coconut/Makefile" ;;
     "capture_userspace_usb_wifi/Makefile") CONFIG_FILES="$CONFIG_FILES capture_userspace_usb_wifi/Makefile" ;;
     "capture_morse_mm8108_usb_halow/Makefile") CONFIG_FILES="$CONFIG_FILES capture_morse_mm8108_usb_halow/Makefile" ;;
+    "usbserial/Makefile") CONFIG_FILES="$CONFIG_FILES usbserial/Makefile" ;;
     "capture_linux_bluetooth/Makefile") CONFIG_FILES="$CONFIG_FILES capture_linux_bluetooth/Makefile" ;;
     "capture_linux_wifi/Makefile") CONFIG_FILES="$CONFIG_FILES capture_linux_wifi/Makefile" ;;
     "capture_nrf_51822/Makefile") CONFIG_FILES="$CONFIG_FILES capture_nrf_51822/Makefile" ;;
@@ -16759,6 +14717,7 @@ do
     "capture_sdr_rtl433_v2/Makefile") CONFIG_FILES="$CONFIG_FILES capture_sdr_rtl433_v2/Makefile" ;;
     "capture_sdr_rtladsb_v2/Makefile") CONFIG_FILES="$CONFIG_FILES capture_sdr_rtladsb_v2/Makefile" ;;
     "capture_sdr_rtlais/Makefile") CONFIG_FILES="$CONFIG_FILES capture_sdr_rtlais/Makefile" ;;
+    "capture_sdr_rtlaisadsb/Makefile") CONFIG_FILES="$CONFIG_FILES capture_sdr_rtlaisadsb/Makefile" ;;
     "capture_sdr_zigbee900/Makefile") CONFIG_FILES="$CONFIG_FILES capture_sdr_zigbee900/Makefile" ;;
     "capture_serial_radview/Makefile") CONFIG_FILES="$CONFIG_FILES capture_serial_radview/Makefile" ;;
     "capture_sniffle_ble/Makefile") CONFIG_FILES="$CONFIG_FILES capture_sniffle_ble/Makefile" ;;
@@ -16766,6 +14725,10 @@ do
     "capture_ti_cc_2531/Makefile") CONFIG_FILES="$CONFIG_FILES capture_ti_cc_2531/Makefile" ;;
     "capture_ubertooth_one/Makefile") CONFIG_FILES="$CONFIG_FILES capture_ubertooth_one/Makefile" ;;
     "capture_wch_ble_analyzer_pro/Makefile") CONFIG_FILES="$CONFIG_FILES capture_wch_ble_analyzer_pro/Makefile" ;;
+    "capture_wired/Makefile") CONFIG_FILES="$CONFIG_FILES capture_wired/Makefile" ;;
+    "capture_cell_at/Makefile") CONFIG_FILES="$CONFIG_FILES capture_cell_at/Makefile" ;;
+    "capture_cell_diag/Makefile") CONFIG_FILES="$CONFIG_FILES capture_cell_diag/Makefile" ;;
+    "capture_cell_qmi/Makefile") CONFIG_FILES="$CONFIG_FILES capture_cell_qmi/Makefile" ;;
     "capture_lorapipe/Makefile") CONFIG_FILES="$CONFIG_FILES capture_lorapipe/Makefile" ;;
 
   *) as_fn_error $? "invalid argument: '$ac_config_target'" "$LINENO" 5;;
@@ -17377,7 +15340,7 @@ else
 fi
 echo "   Installing as group: $instgrp"
 echo "       Installing into: $prefix"
-printf "          Setuid group: $suidgroup"
+printf "          Setuid group: $suidgroup\n"
 
 printf "        Prelude  SIEM : $wantprelude\n"
 
@@ -17414,6 +15377,13 @@ elif test "$linux" != "yes"; then
 	echo "n/a (only Linux)"
 else
 	echo "no"
+fi
+
+printf "      Wired (Ethernet): "
+if test "$BUILD_CAPTURE_WIRED" = 1; then
+	echo "yes"
+else
+	echo "no ($wired_reason)"
 fi
 
 printf "         Linux Netlink: "
@@ -17541,11 +15511,21 @@ else
         echo "no (libUSB not available)";
 fi
 
-printf "        Python Modules: "
-	echo "no (deprecated)";
-
 printf "    RTL-SDR RTL_433 V2: "
 if test "$BUILD_CAPTURE_SDR_RTL433V2" = 1; then
+	echo "yes";
+else
+    if test "$have_usb" != "yes"; then
+	    echo "no (libusb not available)";
+    elif test "$have_rtlsdr" != "yes"; then
+        echo "no (librtlsdr not available)";
+    else
+        echo "no (not available)";
+    fi
+fi
+
+printf "   RTL-SDR Zigbee 900M: "
+if test "$BUILD_CAPTURE_SDR_ZIGBEE900" = 1; then
 	echo "yes";
 else
     if test "$have_usb" != "yes"; then
@@ -17572,6 +15552,19 @@ fi
 
 printf "           RTL-SDR AIS: "
 if test "$BUILD_CAPTURE_SDR_RTLAIS" = 1; then
+	echo "yes";
+else
+    if test "$have_usb" != "yes"; then
+	    echo "no (libusb not available)";
+    elif test "$have_rtlsdr" != "yes"; then
+        echo "no (librtlsdr not available)";
+    else
+        echo "no (not available)";
+    fi
+fi
+
+printf "      RTL-SDR AIS+ADSB: "
+if test "$BUILD_CAPTURE_SDR_RTLAISADSB" = 1; then
 	echo "yes";
 else
     if test "$have_usb" != "yes"; then
@@ -17612,7 +15605,7 @@ printf "  WCH BLE Analyzer Pro: "
 if test "$BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO" = 1; then
 	echo "yes";
 else
-	echo "no";
+	echo "no (libusb-1.0 not available)";
 fi
 printf "     Hak5 WiFi Coconut: "
 if test "$BUILD_CAPTURE_HAK5_COCONUT" = 1; then
@@ -17632,6 +15625,12 @@ if test "$BUILD_CAPTURE_MM8108" = 1; then
 else
 	echo "no ($mm8108_reason)";
 fi
+printf "     USB serial bridge: "
+if test "$BUILD_USBSERIAL" = 1; then
+	echo "yes";
+else
+	echo "no ($usbserial_reason)";
+fi
 printf "   Compressed firmware: "
 if test x"$want_fwcompress" != x"yes"; then
 	echo "no (disabled)";
@@ -17650,6 +15649,20 @@ if test "$BUILD_CAPTURE_LORAPIPE" = 1; then
 else
 	echo "no";
 fi
+printf " Cell modem (AT, DIAG, QMI): "
+if test "$BUILD_CAPTURE_CELL_AT" = 1 -a "$CELL_USBSERIAL" = 1; then
+	echo "yes (and over libusb)";
+elif test "$BUILD_CAPTURE_CELL_AT" = 1; then
+	echo "yes";
+else
+	echo "no (disabled)";
+fi
+printf "  Cell modem selftests: "
+if test "$CELL_SELFTEST" = 1; then
+	echo "yes";
+else
+	echo "no";
+fi
 
 printf " lm-sensors monitoring: "
 if test "x$have_lmsensors" = "xyes"; then
@@ -17659,13 +15672,6 @@ elif test "$linux" != "yes"; then
 else
 	echo "no (will not be able to monitor system temperature, etc)";
 fi
-
-# printf "       HackRF spectrum: "
-# if test "$BUILD_CAPTURE_HACKRF_SWEEP" -eq 1; then
-# 	echo "yes (libhackrf and libfftw3 present)";
-# else
-# 	echo "no ($HACKRF_MISSING_REASON)";
-# fi
 
 printf "        Built-in Debug: "
 echo $BACKTRACE_WARNING
@@ -17727,6 +15733,15 @@ elif test "$want_asan" = "yes" -o "$want_tsan" = "yes"; then
     echo "Compiling with ASAN or TSAN debugging can greatly increase the "
     echo "amount of RAM Kismet needs; you may see degraded performance or "
     echo "increased system load."
+fi
+
+if test "$sqlite_apple" = "yes"; then
+    echo
+    echo "*** WARNING ***"
+    echo "Kismet will be linked with Apple's system sqlite ($sqlite_linked), which loses "
+    echo "kismetdb log rows while another program reads the log.  Install Homebrew's sqlite "
+    echo "(brew install sqlite) and re-run configure; it is found with or without "
+    echo "--enable-homebrew."
 fi
 
 

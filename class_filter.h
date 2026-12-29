@@ -24,6 +24,7 @@
 #include "trackedcomponent.h"
 #include "eventbus.h"
 #include "kis_net_beast_httpd.h"
+#include "mac_filter_request.h"
 
 // Common class-based filter mechanism which can be used in multiple locations;
 // implements basic default behavior and REST endpoints.
@@ -46,8 +47,6 @@ public:
     // Filtering actions are custom per subclass
 
 protected:
-    bool filterstring_to_bool(const std::string& str);
-
     __ProxySet(filter_id, std::string, std::string, filter_id);
     __ProxySet(filter_description, std::string, std::string, filter_description);
     __ProxySet(filter_type, std::string, std::string, filter_type);
@@ -88,8 +87,15 @@ public:
 
     virtual bool filter(mac_addr in_mac, unsigned int in_phy);
 
+    // One-entry wrappers around set_filters/remove_filters, which the REST routes call;
+    // subclasses override those
     virtual void set_filter(mac_addr in_mac, const std::string& in_phy, bool value);
     virtual void remove_filter(mac_addr in_mac, const std::string& in_phy);
+
+    // A whole batch under one hold of mutex, so filter() never sees part of it
+    virtual void set_filters(const std::vector<std::pair<mac_addr, bool>>& in_entries,
+            const std::string& in_phy);
+    virtual void remove_filters(const std::vector<mac_addr>& in_macs, const std::string& in_phy);
 
 protected:
 	std::shared_ptr<device_tracker> devicetracker;
@@ -100,7 +106,8 @@ protected:
 
 	// Filters are stored in integer-indexed local form, but also a constructed tiered
 	// map for presentation out the rest interface:
-	// map[string, phy] -> map[mac, boolean].
+	// map[string, phy] -> map[mac, boolean], and the phy-wide '*' entries as
+	// map[string, phy] -> boolean.
 
     virtual void register_fields() override {
         class_filter::register_fields();
@@ -109,10 +116,14 @@ protected:
         register_field("kismet.classfilter.macaddr.address_by_phy",
                 "MAC address filters", &filter_phy_block);
 
-        // Mac based map filter_sub_mac_id =
-        register_field("kismet.classfilter.macaddr.filter_block",
-                tracker_element_factory<tracker_element_macfilter_map>(),
-                "MAC address filters");
+        register_field("kismet.classfilter.macaddr.phy_wide",
+                "Phy-wide ('*') filters, used when no address filter matches", &filter_phy_wide);
+
+        // Mac based map
+        filter_sub_mac_id =
+            register_field("kismet.classfilter.macaddr.filter_block",
+                    tracker_element_factory<tracker_element_macfilter_map>(),
+                    "MAC address filters");
 
 		// Filter value
         filter_sub_value_id =
@@ -122,15 +133,21 @@ protected:
     }
 
 	std::shared_ptr<tracker_element_string_map> filter_phy_block;
+	std::shared_ptr<tracker_element_string_map> filter_phy_wide;
 
 	// Nested phy types
-    int filter_sub_mac_id, filter_sub_value_id;
+    int filter_sub_mac_id = -1, filter_sub_value_id = -1;
 
-	// Internal fast lookup tables per-phy we use for actual filtering
-	std::map<int, std::map<mac_addr, bool>> phy_mac_filter_map;
+	// Internal fast lookup tables per-phy we use for actual filtering; all under mutex
+	std::map<int, mac_filter_entries> phy_mac_filter_map;
 
 	// Internal unknown phy map for filters registered before we had a phy ID
-	std::map<std::string, std::map<mac_addr, bool>> unknown_phy_mac_filter_map;
+	std::map<std::string, mac_filter_entries> unknown_phy_mac_filter_map;
+
+    // The fast-table entries of a registered phy, with any filters cached under its name before
+    // it registered folded in (entries already there win); nullptr when there are none
+    // and in_create is false.  Needs mutex.
+    mac_filter_entries *known_map(int in_phy_id, const std::string& in_phy_name, bool in_create);
 
     // Address management endpoint keyed on path
     void edit_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con);

@@ -24,6 +24,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <iomanip>
 #include <ctime>
@@ -49,6 +50,7 @@
 #include "packet_ieee80211.h"
 #include "pcapng.h"
 #include "sqlite3_cpp11.h"
+#include "kis_database_journal.h"
 #include "version.h"
 
 extern "C" {
@@ -118,7 +120,7 @@ bool string_case_cmp(const std::string& a, const std::string& b) {
         return false;
 
     for (size_t i = 0; i < a.size(); i++) {
-        if (tolower(a[i]) != tolower(b[i]))
+        if (tolower(static_cast<unsigned char>(a[i])) != tolower(static_cast<unsigned char>(b[i])))
             return false;
     }
 
@@ -780,7 +782,6 @@ int main(int argc, char *argv[]) {
     std::map<std::string, bool> tag_filter_map;
 
     int sql_r = 0;
-    char *sql_errmsg = NULL;
     sqlite3 *db = NULL;
 
     // Derived interfaces
@@ -842,7 +843,7 @@ int main(int argc, char *argv[]) {
             dlt = static_cast<int>(u);
         } else if (r == OPT_FILTER_TAG) {
             auto str = std::string(optarg);
-            std::transform(str.begin(), str.end(), str.begin(), ::toupper);
+            std::transform(str.begin(), str.end(), str.begin(), [](unsigned char c) { return std::toupper(c); });
             tag_filter_map[str] = true;
         } else if (r == OPT_SKIP_GPS) {
             fmt::print(stderr, "Skipping all GPS data\n");
@@ -899,11 +900,15 @@ int main(int argc, char *argv[]) {
         if (verbose)
             fmt::print(stderr, "* Preparing input database '{}'...\n", in_fname);
 
-        sql_r = sqlite3_exec(db, "VACUUM;", NULL, NULL, &sql_errmsg);
+        std::string skipped, vacuum_err;
+        sql_r = kismetdb_journal::vacuum_if_finished(db, skipped, vacuum_err);
+
+        if (!skipped.empty())
+            fmt::print(stderr, "* Not cleaning '{}': {}\n", in_fname, skipped);
 
         if (sql_r != SQLITE_OK) {
-            fmt::print(stderr, "ERROR:  Unable to clean up (vacuum) database before copying: {}\n", 
-                    sql_errmsg);
+            fmt::print(stderr, "ERROR:  Unable to clean up (vacuum) database before copying: {}\n",
+                    vacuum_err);
             sqlite3_close(db);
             exit(1);
         }

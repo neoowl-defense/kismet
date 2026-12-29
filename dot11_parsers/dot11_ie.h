@@ -29,6 +29,7 @@
  */
 
 #include <string>
+#include <string_view>
 #include <memory>
 #include <list>
 #include <unordered_map>
@@ -42,9 +43,12 @@ public:
     dot11_ie() { }
     ~dot11_ie() { }
 
+    // A truncated or malformed tag list throws and leaves no tags, so a partial list is never
+    // mistaken for the frame's tags
     void parse(std::shared_ptr<kaitai::kstream> p_io);
     void parse(kaitai::kstream& p_io);
     void parse(const std::string& data);
+    void parse_bytes(std::string_view data);
 
     const std::list<dot11_ie_tag>& tags() const {
         return m_tags;
@@ -69,6 +73,8 @@ protected:
 
 public:
     class dot11_ie_tag {
+        friend class dot11_ie;
+
     public:
         dot11_ie_tag() { }
 
@@ -101,8 +107,8 @@ public:
         }
 
     protected:
-        uint8_t m_tag_num;
-        uint8_t m_tag_len;
+        uint8_t m_tag_num = 0;
+        uint8_t m_tag_len = 0;
         std::string m_tag_data;
     };
 

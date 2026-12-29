@@ -61,6 +61,7 @@
 
 #include <unistd.h>
 #include <errno.h>
+#include <ctype.h>
 
 #include <net/if.h>
 #include <arpa/inet.h>
@@ -84,10 +85,12 @@
 #endif
 
 #include "../capture_framework.h"
+#include "../capture_hwid.h"
 
 #include "../interface_control.h"
 #include "linux_wireless_control.h"
 #include "linux_netlink_control.h"
+#include "linux_its.h"
 #include "linux_wireless_rfkill.h"
 #include "linux_nexmon_control.h"
 
@@ -128,7 +131,7 @@ ldb [x + 0]
 and #0xF0
 
 ; normal data packets have a 24 byte header, qos have a 26 byte
-; header, and anything else we don't care about
+; header, and anything else we do not care about
 
 jeq #0x80, qos
 jeq #0x00, basic
@@ -241,7 +244,7 @@ ldb [x + 0]
 and #0xF0
 
 ; normal data packets have a 24 byte header, qos have a 26 byte
-; header, and anything else we don't care about
+; header, and anything else we do not care about
 
 jeq #0x80, qos
 jeq #0x00, basic
@@ -373,6 +376,9 @@ typedef struct {
     bool band_5;
     bool band_6;
 
+    /* The its= region, or NULL for normal Wi-Fi capture */
+    const struct linux_its_region *its_region;
+
     /* Number of sequential errors setting channel */
     unsigned int seq_channel_failure;
 
@@ -391,6 +397,12 @@ typedef struct {
     /* Last 100 ns channel set timings */
     unsigned long channel_set_ns_avg;
     unsigned int channel_set_ns_count;
+
+    /* Radio temperature from the phy's hwmon, if it has one, and when to read it
+     * next (monotonic ms) */
+    char radio_temp_path[256];
+    char radio_temp_label[64];
+    uint64_t radio_temp_next_ms;
 
 } local_wifi_t;
 
@@ -416,6 +428,9 @@ typedef struct {
  * XXVHT160-YY  Channel/frequency XX, VHT 160MHz channel, upper pair specified
  *
  * XXW6e 	    Channel XX, WiFi 6e 6GHz band
+ *
+ * With its=, the region's channels can be given as XX or XXW10, by number (180)
+ * or frequency (5900); they are always 10MHz wide and named by frequency.
  *
  * 5, 10, HT and VHT, and 6e channels require mac80211 drivers; the old wireless IOCTLs do
  * not support the needed attributes.
@@ -455,6 +470,39 @@ typedef struct {
     unsigned int center_freq2;
     enum wifi_chan_band chan_band;
 } local_channel_t;
+
+#ifdef HAVE_LIBNM
+/* nm_device_set_managed is deprecated since libnm 1.22; set the device's Managed
+ * property over D-Bus instead, synchronously like the old call */
+int nm_set_managed(NMClient *client, NMDevice *device, gboolean managed, GError **error) {
+#if NM_CHECK_VERSION(1, 22, 0)
+    GDBusConnection *conn = nm_client_get_dbus_connection(client);
+    GVariant *ret;
+
+    if (conn == NULL) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
+                "no D-Bus connection to NetworkManager");
+        return -1;
+    }
+
+    ret = g_dbus_connection_call_sync(conn, NM_DBUS_SERVICE,
+            nm_object_get_path(NM_OBJECT(device)),
+            "org.freedesktop.DBus.Properties", "Set",
+            g_variant_new("(ssv)", NM_DBUS_INTERFACE_DEVICE, "Managed",
+                g_variant_new_boolean(managed)),
+            G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, -1, NULL, error);
+
+    if (ret == NULL)
+        return -1;
+
+    g_variant_unref(ret);
+    return 0;
+#else
+    nm_device_set_managed(device, managed);
+    return 0;
+#endif
+}
+#endif
 
 int acquire_interface_lock(local_wifi_t *local_wifi) {
     local_wifi->lock_fd = open("/tmp/.kismet_cap_linux_wifi_interface_lock", O_CREAT | O_NOFOLLOW | O_WRONLY, S_IWUSR | S_IWGRP);
@@ -602,11 +650,12 @@ enum wifi_chan_band wifi_freq_to_band(unsigned int in_freq) {
         return wifi_band_5ghz;
     }
 
-    if (in_freq >= 5180 && in_freq <= 5865) {
+    /* same 5 GHz edges as the netlink path, so ch 34 and 177 stay in band=5 */
+    if (in_freq >= 5150 && in_freq <= 5925) {
         return wifi_band_5ghz;
     }
 
-    if (in_freq >= 5955 && in_freq <= 7115) {
+    if (in_freq == 5935 || (in_freq >= 5955 && in_freq <= 7115)) {
         return wifi_band_6ghz;
     }
 
@@ -700,6 +749,28 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
     /* Default to raw frequency */
     enum wifi_chan_band band_guess = wifi_band_raw;
 
+    /* ITS channel numbers overlap the 4.9GHz ones, so only with its= */
+    if (local_wifi->its_region != NULL) {
+        unsigned int its_freq = 0;
+
+        r = linux_its_parse_channel(local_wifi->its_region, chanstr, &its_freq, errstr, STATUS_MAX);
+
+        if (r < 0) {
+            cf_send_message(caph, errstr, MSGFLAG_ERROR);
+            return NULL;
+        }
+
+        if (r > 0) {
+            if ((ret_localchan = (local_channel_t *) calloc(1, sizeof(local_channel_t))) == NULL)
+                return NULL;
+
+            ret_localchan->control_freq = its_freq;
+            ret_localchan->chan_width = NL80211_CHAN_WIDTH_10;
+            ret_localchan->chan_band = wifi_band_5ghz;
+            return ret_localchan;
+        }
+    }
+
     /* Match 6e channels */
     if (strcasestr(chanstr, "6e") != NULL) {
         r = sscanf(chanstr, "%uW6e", &parsechan);
@@ -756,8 +827,6 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
         ret_localchan = (local_channel_t *) malloc(sizeof(local_channel_t));
         memset(ret_localchan, 0, sizeof(local_channel_t));
 
-        ret_localchan->chan_band = band_guess;
-
         r = sscanf(chanstr, "%uHT40%c", &parsechan, &mod);
 
         if (r != 2) {
@@ -765,6 +834,7 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
                     "not appear to be a valid HT40 channel",
                     local_wifi->name, chanstr);
             cf_send_message(caph, errstr, MSGFLAG_INFO);
+            free(ret_localchan);
             return NULL;
         }
 
@@ -775,6 +845,8 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
             band_guess = wifi_band_5ghz;
         }
 
+        ret_localchan->chan_band = band_guess;
+
         if (r == 2) {
             (ret_localchan)->control_freq = wifi_chan_to_freq(parsechan, band_guess);
 
@@ -784,7 +856,7 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
                 (ret_localchan)->center_freq1 = (ret_localchan)->control_freq - 10;
 
                 /* Search for the ht channel record */
-                for (ci = 0; ci < MAX_WIFI_HT_CHANNEL; ci++) {
+                for (ci = 0; ci <= MAX_WIFI_HT_CHANNEL; ci++) {
                     if (wifi_ht_channels[ci].chan == parsechan ||
                             wifi_ht_channels[ci].freq == parsechan) {
 
@@ -793,6 +865,7 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
                                     "channel; this does not appear to be a valid channel "
                                     "for 40MHz operation.", local_wifi->name, parsechan);
                             cf_send_message(caph, errstr, MSGFLAG_INFO);
+                            free(ret_localchan);
                             return NULL;
                         }
                     }
@@ -813,6 +886,7 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
                                     "channel; this does not appear to be a valid channel "
                                     "for 40MHz operation.", parsechan);
                             cf_send_message(caph, errstr, MSGFLAG_INFO);
+                            free(ret_localchan);
                             return NULL;
                         }
                     }
@@ -959,7 +1033,7 @@ void *chantranslate_callback(kis_capture_handler_t *caph, const char *chanstr) {
 void local_channel_to_str(local_channel_t *chan, char *chanstr) {
     if (chan->chan_band == wifi_band_6ghz) {
         /* 6ghz */
-        snprintf(chanstr, STATUS_MAX, "%uW6e", chan->control_freq);
+        snprintf(chanstr, STATUS_MAX, "%uW6e", wifi_freq_to_chan(chan->control_freq));
     } else if (chan->chan_type == 0 && chan->chan_width == 0) {
         /* Basic channel with no HT/VHT */
         snprintf(chanstr, STATUS_MAX, "%u", chan->control_freq);
@@ -1002,6 +1076,25 @@ void local_channel_to_str(local_channel_t *chan, char *chanstr) {
     }
 }
 
+/* The band= filter for automatic channel lists.  With bands set, only
+ * channels in an enabled 2.4, 5 or 6GHz band are kept; raw frequencies
+ * outside those bands are dropped. */
+static bool band_filter_keep(const local_wifi_t *local_wifi, enum wifi_chan_band band) {
+    if (local_wifi->band_any)
+        return true;
+
+    switch (band) {
+        case wifi_band_2ghz:
+            return local_wifi->band_2_4;
+        case wifi_band_5ghz:
+            return local_wifi->band_5;
+        case wifi_band_6ghz:
+            return local_wifi->band_6;
+        default:
+            return false;
+    }
+}
+
 int populate_chanlist(kis_capture_handler_t *caph, char *interface, char *msg,
         unsigned int default_ht20, unsigned int expand_ht20,
         char ***chanlist, size_t *chanlist_sz) {
@@ -1028,76 +1121,73 @@ int populate_chanlist(kis_capture_handler_t *caph, char *interface, char *msg,
     /* Prefer mac80211 channel fetch */
     ret = mac80211_get_chanlist(interface, extended_flags, msg, default_ht20, expand_ht20, &chanlist_fetch, &chanlist_fetch_sz);
 
-    if (ret < 0 || chanlist_sz == 0) {
+    if (ret < 0 || chanlist_fetch_sz == 0) {
 #ifdef HAVE_LINUX_WIRELESS
-        snprintf(status, STATUS_MAX, "%s %s/%s could not fetch channels over netlink, falling "
+        snprintf(status, STATUS_MAX, "%s could not fetch channels over netlink (%s), falling "
                 "back to WEXT ioctls.  This interface will not be able to tune to HT channels.",
-                local_wifi->name, local_wifi->interface, local_wifi->cap_interface);
-        cf_send_message(caph, msg, MSGFLAG_ERROR);
+                interface, msg);
+        cf_send_message(caph, status, MSGFLAG_ERROR);
 
         ret = iwconfig_get_chanlist(interface, msg, &iw_chanlist, &chan_sz);
 
         /* We can't seem to get any channels from this interface, either
          * through mac80211 or siocgiwfreq so we can't do anything */
         if (ret < 0 || chan_sz == 0) {
-            snprintf(status, STATUS_MAX, "%s %s/%s could not fetch channels over netlink or "
-                    "via WEXT ioctls.  Can not open device with automatic channels, try "
+            snprintf(status, STATUS_MAX, "%s could not fetch channels over netlink or "
+                    "via WEXT ioctls (%s).  Can not open device with automatic channels, try "
                     "specifying a list of channels in the source definition.",
-                    local_wifi->name, local_wifi->interface, local_wifi->cap_interface);
-            cf_send_message(caph, msg, MSGFLAG_ERROR);
+                    interface, msg);
+            cf_send_message(caph, status, MSGFLAG_ERROR);
             return -1;
         }
 
-        /* If we're filtering bands, count the number of channels */
-        if (!local_wifi->band_any) {
-            mod_chan_sz = 0;
+        /* One pass, bounded by the full WEXT list; only the kept channels
+         * are counted */
+        *chanlist = (char **) calloc(chan_sz, sizeof(char *));
 
-            for (ci = 0; ci < chan_sz; ci++) {
-                enum wifi_chan_band band = wifi_freq_to_band(iw_chanlist[ci]);
-
-                if (band == wifi_band_2ghz && local_wifi->band_2_4)
-                    mod_chan_sz++;
-                if (band == wifi_band_5ghz && local_wifi->band_5)
-                    mod_chan_sz++;
-                if (band == wifi_band_6ghz && local_wifi->band_6)
-                    mod_chan_sz++;
-            }
-        } else {
-            mod_chan_sz = chan_sz;
+        if (*chanlist == NULL) {
+            free(iw_chanlist);
+            snprintf(msg, STATUS_MAX, "out of memory building the channel list");
+            return -1;
         }
-
-        *chanlist = (char **) malloc(sizeof(char *) * mod_chan_sz);
 
         cp = 0;
 
         for (ci = 0; ci < chan_sz; ci++) {
-            if (!local_wifi->band_any) {
-                enum wifi_chan_band band = wifi_freq_to_band(iw_chanlist[ci]);
+            if (!band_filter_keep(local_wifi, wifi_freq_to_band(iw_chanlist[ci])))
+                continue;
 
-                if (band == wifi_band_2ghz && !local_wifi->band_2_4)
-                    continue;
+            /* 60GHz channel numbers would be taken for 2.4GHz ones, and 6GHz
+             * ones are named as the netlink list names them */
+            if (iw_chanlist[ci] >= 58320)
+                snprintf(conv_chan, 16, "%u", iw_chanlist[ci]);
+            else if (iw_chanlist[ci] == 5935 || iw_chanlist[ci] >= 5955)
+                snprintf(conv_chan, 16, "%uW6e", wifi_freq_to_chan(iw_chanlist[ci]));
+            else
+                snprintf(conv_chan, 16, "%u", wifi_freq_to_chan(iw_chanlist[ci]));
 
-                if (band == wifi_band_5ghz && !local_wifi->band_5)
-                    continue;
-
-                if (band == wifi_band_6ghz && !local_wifi->band_6)
-                    continue;
+            if (((*chanlist)[cp] = strdup(conv_chan)) == NULL) {
+                for (ci = 0; ci < cp; ci++)
+                    free((*chanlist)[ci]);
+                free(*chanlist);
+                *chanlist = NULL;
+                free(iw_chanlist);
+                snprintf(msg, STATUS_MAX, "out of memory building the channel list");
+                return -1;
             }
 
-            snprintf(conv_chan, 16, "%u", wifi_freq_to_chan(iw_chanlist[ci]));
-            (*chanlist)[cp] = strdup(conv_chan);
             cp++;
         }
 
         free(iw_chanlist);
 
-        *chanlist_sz = mod_chan_sz;
+        *chanlist_sz = cp;
 #else
-        snprintf(status, STATUS_MAX, "%s %s/%s could not fetch channels over netlink and "
+        snprintf(status, STATUS_MAX, "%s could not fetch channels over netlink (%s) and "
                 "was not compiled with WEXT ioctls.  To control this device, try rebuilding "
                 "with the legacy WEXT kernel controls enabled in Kismet.",
-                local_wifi->name, local_wifi->interface, local_wifi->cap_interface);
-        cf_send_message(caph, msg, MSGFLAG_ERROR);
+                interface, msg);
+        cf_send_message(caph, status, MSGFLAG_ERROR);
         return -1;
 
 #endif
@@ -1115,23 +1205,36 @@ int populate_chanlist(kis_capture_handler_t *caph, char *interface, char *msg,
         for (ci = 0; ci < chanlist_fetch_sz; ci++) {
             local_channel_t *lchan = chantranslate_callback(caph, chanlist_fetch[ci]);
 
-            if (lchan->chan_band == wifi_band_2ghz && local_wifi->band_2_4) {
-                mod_chan_sz++;
-            } else if (lchan->chan_band == wifi_band_5ghz && local_wifi->band_5) {
-                mod_chan_sz++;
-            } else if (lchan->chan_band == wifi_band_6ghz && local_wifi->band_6) {
+            /* A name we can't parse can't be tuned either; drop it */
+            if (lchan == NULL) {
+                free(chanlist_fetch[ci]);
+                chanlist_fetch[ci] = NULL;
+                continue;
+            }
+
+            if (band_filter_keep(local_wifi, lchan->chan_band)) {
                 mod_chan_sz++;
             } else {
                 free(chanlist_fetch[ci]);
                 chanlist_fetch[ci] = NULL;
             }
+
+            free(lchan);
         }
 
-        *chanlist = (char **) malloc(sizeof(char *) * mod_chan_sz);
-        *chanlist_sz = mod_chan_sz;
+        *chanlist = (char **) calloc(mod_chan_sz ? mod_chan_sz : 1, sizeof(char *));
 
+        if (*chanlist == NULL) {
+            for (ci = 0; ci < chanlist_fetch_sz; ci++)
+                free(chanlist_fetch[ci]);
+            free(chanlist_fetch);
+            snprintf(msg, STATUS_MAX, "out of memory building the channel list");
+            return -1;
+        }
+
+        /* Every name left in chanlist_fetch was counted above */
         cp = 0;
-        for (ci = 0; ci < chanlist_fetch_sz; ci++) {
+        for (ci = 0; ci < chanlist_fetch_sz && cp < mod_chan_sz; ci++) {
             if (chanlist_fetch[ci] == NULL)
                 continue;
 
@@ -1139,10 +1242,61 @@ int populate_chanlist(kis_capture_handler_t *caph, char *interface, char *msg,
             cp++;
         }
 
+        *chanlist_sz = cp;
+
         free(chanlist_fetch);
     }
 
     return 1;
+}
+
+/* Band of a channel, so hop timing reports band switches apart from channel
+ * switches */
+unsigned int chanband_callback(kis_capture_handler_t *caph, void *privchan) {
+    local_channel_t *channel = (local_channel_t *) privchan;
+
+    switch (channel->chan_band) {
+        case wifi_band_2ghz:
+            return 2400;
+        case wifi_band_5ghz:
+            return 5000;
+        case wifi_band_6ghz:
+            return 5925;
+        default:
+            break;
+    }
+
+    /* Raw frequencies */
+    if (channel->control_freq >= 2400 && channel->control_freq < 2500)
+        return 2400;
+    if (channel->control_freq >= 4900 && channel->control_freq < 5925)
+        return 5000;
+    if (channel->control_freq >= 5925 && channel->control_freq < 7200)
+        return 5925;
+    if (channel->control_freq >= 58320 && channel->control_freq <= 70200)
+        return 58320;
+
+    return 0;
+}
+
+/* Tune over mac80211; returns negative and fills errstr if the channel can't be set */
+static int mac80211_tune(local_wifi_t *local_wifi, const local_channel_t *channel, char *errstr) {
+    if (channel->chan_width != 0) {
+        /* An explicit channel width means we need to use _set_freq to set
+         * a control freq, a width, and possibly an extended center frequency
+         * for VHT; if center1 is 0 _set_frequency will automatically
+         * exclude it and only set the width */
+        return mac80211_set_frequency_cache(local_wifi->mac80211_ifidx,
+                local_wifi->mac80211_socket, local_wifi->mac80211_id,
+                channel->control_freq, channel->chan_width,
+                channel->center_freq1, channel->center_freq2, errstr);
+    }
+
+    /* Otherwise for HT40 and non-HT channels, set the channel w/ any
+     * flags present */
+    return mac80211_set_channel_cache(local_wifi->mac80211_ifidx,
+            local_wifi->mac80211_socket, local_wifi->mac80211_id,
+            channel->control_freq, channel->chan_type, errstr);
 }
 
 /* Channel control callback; actually set a channel.  Determines if our
@@ -1259,27 +1413,15 @@ int chancontrol_callback(kis_capture_handler_t *caph, uint32_t seqno, void *priv
          * what kind of channel we're setting */
         /* fprintf(stderr, "debug - %s setting channel %d w %d\n", local_wifi->cap_interface, channel->control_freq, channel->chan_width); */
 
-        if (channel->chan_width != 0) {
-            /* An explicit channel width means we need to use _set_freq to set
-             * a control freq, a width, and possibly an extended center frequency
-             * for VHT; if center1 is 0 _set_frequency will automatically
-             * exclude it and only set the width */
-            r = mac80211_set_frequency_cache(local_wifi->mac80211_ifidx,
-                    local_wifi->mac80211_socket, local_wifi->mac80211_id,
-                    channel->control_freq, channel->chan_width,
-                    channel->center_freq1, channel->center_freq2, errstr);
-        } else {
-            /* Otherwise for HT40 and non-HT channels, set the channel w/ any
-             * flags present */
-            r = mac80211_set_channel_cache(local_wifi->mac80211_ifidx,
-                    local_wifi->mac80211_socket, local_wifi->mac80211_id,
-                    channel->control_freq, channel->chan_type, errstr);
-        }
+        r = mac80211_tune(local_wifi, channel, errstr);
 
         time_diff = ns_measure_timer_stop(chanset_start_tm);
 
         if (r >= 0 && local_wifi->verbose_statistics) {
             int count = 0;
+            /* Channels up to 20MHz have no center set, but the radio reports one */
+            const unsigned int want_center1 = channel->center_freq1 != 0 ?
+                channel->center_freq1 : channel->control_freq;
 
             while (count < 1000) {
                 unsigned int control_freq = 0,
@@ -1298,12 +1440,12 @@ int chancontrol_callback(kis_capture_handler_t *caph, uint32_t seqno, void *priv
                 if (channel->chan_width == 0 && control_freq == channel->control_freq && chan_type == channel->chan_type)
                     break;
                 else if (channel->chan_width != 0 && control_freq == channel->control_freq && chan_width == channel->chan_width &&
-                        center_freq1 == channel->center_freq1 && center_freq2 == channel->center_freq2)
+                        center_freq1 == want_center1 && center_freq2 == channel->center_freq2)
                     break;
             }
 
             if (count >= 1000)
-                snprintf(msg, STATUS_MAX, "%s %s/%s couldn't confirm channel set in 1000 checks.\n",
+                snprintf(msg, STATUS_MAX, "%s %s/%s couldn't confirm channel set in 1000 checks.",
                         local_wifi->name, local_wifi->interface, local_wifi->cap_interface);
 
             time_diff = ns_measure_timer_stop(chanset_start_tm);
@@ -1372,6 +1514,222 @@ int chancontrol_callback(kis_capture_handler_t *caph, uint32_t seqno, void *priv
     return 1;
 }
 
+
+/* The next channel of a channel= or channels= value, split on commas, trimmed and
+ * skipping empty entries as the server does (definition_channel_list).  Returns
+ * its length, or 0 at the end. */
+static int its_next_channel(const char **list, int *list_len, const char **chan) {
+    while (*list_len > 0) {
+        const char *comma = memchr(*list, ',', *list_len);
+        int len = comma != NULL ? (int) (comma - *list) : *list_len;
+        const int used = comma != NULL ? len + 1 : len;
+
+        *chan = *list;
+        *list += used;
+        *list_len -= used;
+
+        while (len > 0 && (**chan == ' ' || **chan == '\t')) {
+            (*chan)++;
+            len--;
+        }
+
+        while (len > 0 && ((*chan)[len - 1] == ' ' || (*chan)[len - 1] == '\t'))
+            len--;
+
+        if (len > 0)
+            return len;
+    }
+
+    return 0;
+}
+
+/* Does the definition ask for hopping, as the server reads it
+ * (kis_datasource_linux_wifi::hops_by_default) */
+static bool its_wants_hop(char *definition) {
+    char *value = NULL;
+    int len = cf_find_flag(&value, "channel_hop", definition);
+
+    if ((len == 4 && strncasecmp(value, "true", 4) == 0) || (len == 1 && strncasecmp(value, "t", 1) == 0))
+        return true;
+    if ((len == 5 && strncasecmp(value, "false", 5) == 0) || (len == 1 && strncasecmp(value, "f", 1) == 0))
+        return false;
+
+    return cf_find_flag(&value, "channels", definition) > 0;
+}
+
+/* A channel outside the region is the user's own choice, and tuning it says
+ * whether it works */
+static bool its_channel_usable(const local_wifi_t *local_wifi, const local_channel_t *chan,
+        const unsigned int *usable, int num_usable) {
+    int i;
+
+    if (chan->chan_width != NL80211_CHAN_WIDTH_10 ||
+            linux_its_channel_freq(local_wifi->its_region, chan->control_freq) == 0)
+        return true;
+
+    for (i = 0; i < num_usable; i++) {
+        if (usable[i] == chan->control_freq)
+            return true;
+    }
+
+    return false;
+}
+
+/* The channel an its= source starts on: channel=, else the first of channels=,
+ * else the region's default.  Without channel=, a hopping source passes over
+ * channels the radio can't use.  Returns -1 and fills msg if one can't be parsed. */
+static int its_start_channel(kis_capture_handler_t *caph, char *definition,
+        const unsigned int *usable, int num_usable, local_channel_t *start, char *msg) {
+    local_wifi_t *local_wifi = (local_wifi_t *) caph->userdata;
+    const bool hops = its_wants_hop(definition);
+    const char *opt = "channel";
+    const char *list, *entry;
+    char *value = NULL;
+    char errstr[STATUS_MAX];
+    int list_len, len;
+    bool have = false, found = false;
+
+    list_len = cf_find_flag(&value, opt, definition);
+    list = value;
+
+    if ((len = its_next_channel(&list, &list_len, &entry)) == 0) {
+        opt = "channels";
+        list_len = cf_find_flag(&value, opt, definition);
+        list = value;
+        len = its_next_channel(&list, &list_len, &entry);
+    }
+
+    if (len == 0) {
+        memset(start, 0, sizeof(*start));
+        start->control_freq = local_wifi->its_region->default_freq;
+        start->chan_width = NL80211_CHAN_WIDTH_10;
+        start->chan_band = wifi_band_5ghz;
+
+        if (hops && num_usable > 0 && !its_channel_usable(local_wifi, start, usable, num_usable))
+            start->control_freq = usable[0];
+
+        return 0;
+    }
+
+    /* The whole hop list is read, so a channel that can't be used is refused here */
+    for (; len > 0; len = its_next_channel(&list, &list_len, &entry)) {
+        char *chanstr = strndup(entry, len);
+        local_channel_t *chan = NULL;
+        unsigned int freq;
+
+        if (chanstr != NULL) {
+            if (linux_its_parse_channel(local_wifi->its_region, chanstr, &freq, errstr, STATUS_MAX) < 0) {
+                snprintf(msg, STATUS_MAX, "%s %s", local_wifi->name, errstr);
+                free(chanstr);
+                return -1;
+            }
+
+            chan = (local_channel_t *) chantranslate_callback(caph, chanstr);
+            free(chanstr);
+        }
+
+        if (chan == NULL) {
+            snprintf(msg, STATUS_MAX, "%s could not parse the %s= option provided in the source "
+                    "definition", local_wifi->name, opt);
+            return -1;
+        }
+
+        /* When none can be used it's the first, to say what is missing */
+        if (!found) {
+            found = its_channel_usable(local_wifi, chan, usable, num_usable);
+            if (found || !have)
+                *start = *chan;
+            have = true;
+        }
+
+        free(chan);
+
+        if (!hops || strcmp(opt, "channel") == 0)
+            break;
+    }
+
+    return 0;
+}
+
+/* Check the radio and its regulatory domain can do an its= source, before the
+ * interface is changed, pick the channel to start on and list the region's usable
+ * channels.  Returns -1 and fills msg with what is missing. */
+static int its_check_interface(kis_capture_handler_t *caph, char *definition, char *msg,
+        local_channel_t *start, char ***chanlist, size_t *chanlist_sz) {
+    local_wifi_t *local_wifi = (local_wifi_t *) caph->userdata;
+    struct mac80211_freq_info *freqs = NULL;
+    size_t nfreqs = 0;
+    unsigned int usable[LINUX_ITS_MAX_CHANNELS];
+    int driver_10mhz = 0;
+    int num, i;
+    char errstr[STATUS_MAX];
+    char chanstr[16];
+
+    if (!local_wifi->use_mac80211_channels || local_wifi->mac80211_socket == NULL) {
+        snprintf(msg, STATUS_MAX, "%s can not capture its=%s on interface '%s': 10 MHz channels "
+                "need a driver with mac80211 channel control, this one uses the older wireless "
+                "extensions", local_wifi->name, local_wifi->its_region->name, local_wifi->interface);
+        return -1;
+    }
+
+    if (mac80211_get_freqs(local_wifi->interface, &freqs, &nfreqs, &driver_10mhz, errstr) < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not check interface '%s' for its=%s: %s",
+                local_wifi->name, local_wifi->interface, local_wifi->its_region->name, errstr);
+        return -1;
+    }
+
+    num = linux_its_usable(local_wifi->its_region, driver_10mhz, freqs, nfreqs, 0,
+            usable, errstr, STATUS_MAX);
+
+    if (num > 0) {
+        if (its_start_channel(caph, definition, usable, num, start, msg) < 0) {
+            free(freqs);
+            return -1;
+        }
+
+        /* Says why, when the start channel is one the radio can't use */
+        if (!its_channel_usable(local_wifi, start, usable, num))
+            num = linux_its_usable(local_wifi->its_region, driver_10mhz, freqs, nfreqs,
+                    start->control_freq, usable, errstr, STATUS_MAX);
+    }
+
+    free(freqs);
+
+    if (num < 0) {
+        snprintf(msg, STATUS_MAX, "%s can not capture on interface '%s': %s",
+                local_wifi->name, local_wifi->interface, errstr);
+        return -1;
+    }
+
+    if ((*chanlist = (char **) calloc(num, sizeof(char *))) == NULL) {
+        snprintf(msg, STATUS_MAX, "%s out of memory building the channel list", local_wifi->name);
+        return -1;
+    }
+
+    /* On failure the entries so far are freed with the interface */
+    for (i = 0; i < num; i++) {
+        snprintf(chanstr, sizeof(chanstr), "%uW10", usable[i]);
+
+        if (((*chanlist)[i] = strdup(chanstr)) == NULL) {
+            snprintf(msg, STATUS_MAX, "%s out of memory building the channel list", local_wifi->name);
+            return -1;
+        }
+
+        *chanlist_sz = i + 1;
+    }
+
+    return 0;
+}
+
+/* Where the interface's radio is attached, or NULL when that isn't unambiguous */
+static char *linuxwifi_hw_id(const char *ifname) {
+    char id[CF_HWID_BUFSZ];
+
+    if (ifname == NULL || cf_hwid_netdev("/sys", ifname, id, sizeof(id)) < 0)
+        return NULL;
+
+    return strdup(id);
+}
 
 int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         char *msg, char **uuid,
@@ -1458,11 +1816,13 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition
 
     (*ret_interface)->hardware = strdup(driver);
 
-    free(interface);
-
     if (ret < 0) {
+        snprintf(msg, STATUS_MAX, "Could not get the channels of %s: %s", interface, errstr);
+        free(interface);
         return 0;
     }
+
+    free(interface);
 
     if ((placeholder_len = cf_find_flag(&placeholder, "uuid", definition)) > 0) {
         *uuid = strndup(placeholder, placeholder_len);
@@ -1727,6 +2087,138 @@ int build_explicit_filters(char **stringmacs, int num_macs, char **filter) {
     return num_macs;
 }
 
+/* A small sysfs file, without stdio: the capture thread can be cancelled at any
+ * point, so it shouldn't hold a FILE or allocate */
+static int read_sysfs_line(const char *path, char *buf, size_t sz) {
+    int fd;
+    ssize_t r;
+
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+        return -1;
+
+    r = read(fd, buf, sz - 1);
+    close(fd);
+
+    if (r <= 0)
+        return -1;
+
+    buf[r] = 0;
+    buf[strcspn(buf, "\r\n")] = 0;
+
+    return 0;
+}
+
+/* Find the phy's hwmon temperature (mt76, ath1xk); radios without one report nothing */
+/* The first hwmonN/temp1_input under dir; 1 when found */
+static int find_radio_temp_in(local_wifi_t *local_wifi, const char *dir) {
+    char path[256], name[64];
+    DIR *d;
+    struct dirent *ent;
+    int found = 0;
+
+    if ((d = opendir(dir)) == NULL)
+        return 0;
+
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "hwmon", 5) != 0 || strlen(ent->d_name) > 16)
+            continue;
+
+        snprintf(path, sizeof(path), "%s/%s/temp1_input", dir, ent->d_name);
+
+        if (access(path, R_OK) != 0)
+            continue;
+
+        snprintf(local_wifi->radio_temp_path, sizeof(local_wifi->radio_temp_path), "%s", path);
+
+        snprintf(path, sizeof(path), "%s/%s/name", dir, ent->d_name);
+        if (read_sysfs_line(path, name, sizeof(name)) == 0 && name[0] != 0)
+            snprintf(local_wifi->radio_temp_label, sizeof(local_wifi->radio_temp_label),
+                    "%s %s", local_wifi->base_phy, name);
+        else
+            snprintf(local_wifi->radio_temp_label, sizeof(local_wifi->radio_temp_label),
+                    "%s", local_wifi->base_phy);
+
+        found = 1;
+        break;
+    }
+
+    closedir(d);
+    return found;
+}
+
+static void find_radio_temp(local_wifi_t *local_wifi) {
+    char phydir[128];
+    size_t i, len;
+
+    local_wifi->radio_temp_path[0] = 0;
+    local_wifi->radio_temp_label[0] = 0;
+    local_wifi->radio_temp_next_ms = 0;
+
+    if (local_wifi->base_phy == NULL)
+        return;
+
+    len = strlen(local_wifi->base_phy);
+    if (len == 0 || len > 32)
+        return;
+
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char) local_wifi->base_phy[i];
+        if (!isalnum(c) && c != '_' && c != '-')
+            return;
+    }
+
+    /* mac80211 drivers register hwmon on the phy (iwlwifi, mt76); others such as
+     * ath10k register it on the underlying device */
+    snprintf(phydir, sizeof(phydir), "/sys/class/ieee80211/%s", local_wifi->base_phy);
+
+    if (find_radio_temp_in(local_wifi, phydir))
+        return;
+
+    snprintf(phydir, sizeof(phydir), "/sys/class/ieee80211/%s/device/hwmon", local_wifi->base_phy);
+
+    find_radio_temp_in(local_wifi, phydir);
+}
+
+/* Send the radio temperature if the server takes sensor reports and one is due.
+ * Called from the capture thread, between pcap reads; never from the hop path. */
+static void report_radio_temp(kis_capture_handler_t *caph, local_wifi_t *local_wifi) {
+    unsigned int interval = __atomic_load_n(&caph->env_report_ms, __ATOMIC_ACQUIRE);
+    struct timespec ts;
+    uint64_t now;
+    char buf[32];
+    char *end = NULL;
+    long mdeg;
+    cf_env_reading_t env;
+
+    if (interval == 0 || local_wifi->radio_temp_path[0] == 0)
+        return;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    now = (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+
+    if (now < local_wifi->radio_temp_next_ms)
+        return;
+
+    local_wifi->radio_temp_next_ms = now + interval;
+
+    if (read_sysfs_line(local_wifi->radio_temp_path, buf, sizeof(buf)) < 0)
+        return;
+
+    errno = 0;
+    mdeg = strtol(buf, &end, 10);
+
+    if (errno != 0 || end == buf || *end != 0)
+        return;
+
+    memset(&env, 0, sizeof(env));
+    env.id = "radio";
+    env.kind = KIS_EXTERNAL_V3_ENV_KIND_THERMAL;
+    env.value = mdeg / 1000.0;
+    env.label = local_wifi->radio_temp_label;
+    env.ext_power = -1;
+
+    cf_send_envreport(caph, &env, 1);
+}
 
 int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         char *msg, uint32_t *dlt, char **uuid,
@@ -1781,6 +2273,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     char *localchanstr = NULL;
     local_channel_t *localchan = NULL;
+    local_channel_t its_start = { 0 };
 
     int filter_locals = 0;
     char *ignore_filter = NULL;
@@ -1818,6 +2311,12 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         local_wifi->base_phy = NULL;
     }
 
+    local_wifi->radio_temp_path[0] = 0;
+    local_wifi->radio_temp_label[0] = 0;
+    local_wifi->radio_temp_next_ms = 0;
+
+    local_wifi->its_region = NULL;
+
     if (local_wifi->name) {
         free(local_wifi->name);
         local_wifi->name = NULL;
@@ -1840,6 +2339,12 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return -1;
     }
 
+    /* Interface names end up in /sys paths and ioctls */
+    if (placeholder_len >= IFNAMSIZ || memchr(placeholder, '/', placeholder_len) != NULL) {
+        snprintf(msg, STATUS_MAX, "Invalid interface name in definition");
+        return -1;
+    }
+
     local_wifi->interface = strndup(placeholder, placeholder_len);
 
     if ((placeholder_len =
@@ -1847,6 +2352,21 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         local_wifi->name = strndup(placeholder, placeholder_len);
     } else {
         local_wifi->name = strdup(local_wifi->interface);
+    }
+
+    /* Do we capture 5.9GHz vehicle channels?  An empty value has a length of 0
+     * but is still set. */
+    placeholder = NULL;
+    placeholder_len = cf_find_flag(&placeholder, "its", definition);
+    if (placeholder != NULL && placeholder_len >= 0) {
+        local_wifi->its_region = linux_its_find_region(placeholder, placeholder_len,
+                errstr, STATUS_MAX);
+
+        if (local_wifi->its_region == NULL) {
+            snprintf(msg, STATUS_MAX, "%s can not open interface '%s': %s", local_wifi->name,
+                    local_wifi->interface, errstr);
+            return -1;
+        }
     }
 
     /* Do we use verbose diagnostics? */
@@ -1879,6 +2399,10 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         }
     }
 
+    /* With its= only this definition counts, not one of an earlier open */
+    if (local_wifi->its_region != NULL)
+        local_wifi->data_filter = false;
+
     /* Do we truncate all data? */
     if ((placeholder_len =
                 cf_find_flag(&placeholder, "truncate_data", definition)) > 0) {
@@ -1889,6 +2413,26 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         }
     }
 
+    /* ITS messages are data frames, which both would cut off or drop.  truncate_data
+     * is a privacy setting, and an its= source can still be tuned to normal Wi-Fi
+     * channels, so it is refused and never ignored. */
+    if (local_wifi->its_region != NULL && local_wifi->data_filter) {
+        snprintf(msg, STATUS_MAX, "%s can not open interface '%s': truncate_data= can't be used "
+                "with its=%s: it would cut off the vehicle messages", local_wifi->name,
+                local_wifi->interface, local_wifi->its_region->name);
+        local_wifi->data_filter = false;
+        return -1;
+    }
+
+    /* kismet_wardrive.conf sets filter_mgmt on every source, so that is ignored */
+    if (local_wifi->its_region != NULL && local_wifi->wardrive_filter) {
+        snprintf(errstr, STATUS_MAX, "%s ignoring filter_mgmt= with its=%s: it would drop the "
+                "vehicle messages, which are data frames", local_wifi->name,
+                local_wifi->its_region->name);
+        cf_send_warning(caph, errstr);
+
+        local_wifi->wardrive_filter = false;
+    }
 
     /* Do we ignore any other interfaces on this device? */
     if ((placeholder_len =
@@ -2179,6 +2723,18 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         cf_send_warning(caph, errstr);
 
         local_wifi->use_mac80211_vif = 0;
+    } else if (strcmp(driver, "rtl8821cu") == 0) {
+        /* The out-of-tree rtl8821cu driver registers the new netdev while nl80211 holds the
+         * wiphy lock; creating a VIF deadlocks it on current kernels and hangs every process
+         * which needs the lock, until a reboot.  Setting monitor mode and channels over
+         * nl80211 works. */
+        snprintf(errstr, STATUS_MAX, "%s interface '%s' looks to use the rtl8821cu driver, "
+                "which can not create a mac80211 VIF.  Disabling mac80211 VIF "
+                "creation but retaining mac80211 mode and channel controls.",
+                local_wifi->name, local_wifi->interface);
+        cf_send_warning(caph, errstr);
+        local_wifi->use_mac80211_vif = 0;
+        local_wifi->use_mac80211_mode = 1;
     } else if (strcmp(driver, "rtl88x2bu") == 0) {
 #ifdef HAVE_LINUX_WIRELESS
         snprintf(errstr, STATUS_MAX, "%s interface '%s' looks to use the rtl88x2bu driver, "
@@ -2209,15 +2765,6 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 "this will ONLY work with the nexmon patches",
                 local_wifi->name, local_wifi->interface);
         cf_send_warning(caph, errstr);
-#if 0
-    } else if (strcmp(driver, "iwlwifi") == 0) {
-        snprintf(errstr, STATUS_MAX, "%s interface '%s' looks like an Intel iwlwifi device; under "
-                "some driver and firmware versions these have shown significant problems tuning to "
-                "HT and VHT channels, with firmware and driver crashes.  Newer kernels seem to solve "
-                "this problem; if you're on an older version, set htchannels=false,vhtchannels=false "
-                "in your source definition.", local_wifi->name, local_wifi->interface);
-        cf_send_warning(caph, errstr);
-#endif
     }
 
     /* Try to connect to mac80211 and get the mode */
@@ -2239,6 +2786,19 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 "was compiled without WEXT support.", local_wifi->interface);
         return -1;
 #endif
+    }
+
+    if (local_wifi->its_region != NULL &&
+            its_check_interface(caph, definition, msg, &its_start, &((*ret_interface)->channels),
+                &((*ret_interface)->channels_len)) < 0) {
+        if (filter_targets != NULL) {
+            for (i = 0; i < num_filter_interfaces + num_filter_addresses; i++)
+                free(filter_targets[i]);
+            free(filter_targets);
+        }
+
+        release_flock(local_wifi);
+        return -1;
     }
 
     /* Try to figure out the current mode from netlink if possible; if not, use iwconfig, and
@@ -2303,6 +2863,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         }
 
         cf_send_message(caph, errstr, MSGFLAG_INFO);
+        g_clear_error(&nmerror);
     } else if (nm_client_get_nm_running(nmclient)) {
         nmdevices = nm_client_get_devices(nmclient);
 
@@ -2328,7 +2889,15 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                     "later or tell NetworkManager to control it again via 'nmcli'",
                     local_wifi->name, local_wifi->interface);
             cf_send_message(caph, errstr, MSGFLAG_INFO);
-            nm_device_set_managed(nmdevice, 0);
+
+            if (nm_set_managed(nmclient, nmdevice, FALSE, &nmerror) < 0) {
+                snprintf(errstr, STATUS_MAX, "%s could not tell NetworkManager not to "
+                        "control interface '%s': %s", local_wifi->name,
+                        local_wifi->interface, nmerror != NULL ? nmerror->message : "unknown error");
+                cf_send_message(caph, errstr, MSGFLAG_INFO);
+                g_clear_error(&nmerror);
+                local_wifi->reset_nm_management = 0;
+            }
         }
     }
 
@@ -2369,6 +2938,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
             /* Look to see if there's a vif= flag specified on the source line; this
              * takes precedence over everything */
             if ((placeholder_len = cf_find_flag(&placeholder, "vif", definition)) > 0) {
+                if (placeholder_len >= IFNAMSIZ || memchr(placeholder, '/', placeholder_len) != NULL) {
+                    snprintf(msg, STATUS_MAX, "%s invalid vif= interface name", local_wifi->name);
+                    return -1;
+                }
+
                 local_wifi->cap_interface = strndup(placeholder, placeholder_len);
                 local_wifi->base_phy = mac80211_find_parent(local_wifi->cap_interface);
             } else {
@@ -2508,6 +3082,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
             }
         }
 
+        /* Passing any flags replaces the kernel default of control and otherbss
+         * for a monitor vif, so ask for those two as well */
+        if (fcs || plcp)
+            num_flags += 2;
+
         /* Allocate the flag list */
         flags = (unsigned int *) malloc(sizeof(unsigned int) * num_flags);
 
@@ -2518,6 +3097,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
         if (plcp)
             flags[fi++] = NL80211_MNTR_FLAG_PLCPFAIL;
+
+        if (fcs || plcp) {
+            flags[fi++] = NL80211_MNTR_FLAG_CONTROL;
+            flags[fi++] = NL80211_MNTR_FLAG_OTHER_BSS;
+        }
 
         /* Try to make the monitor vif */
         if (mac80211_create_monitor_vif(local_wifi->interface, local_wifi->cap_interface, flags,
@@ -2731,6 +3315,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 }
             }
 
+            /* Passing any flags replaces the kernel default of control and otherbss
+             * for a monitor vif, so ask for those two as well */
+            if (fcs || plcp)
+                num_flags += 2;
+
             /* Allocate the flag list */
             flags = (unsigned int *) malloc(sizeof(unsigned int) * num_flags);
 
@@ -2741,6 +3330,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
             if (plcp)
                 flags[fi++] = NL80211_MNTR_FLAG_PLCPFAIL;
+
+            if (fcs || plcp) {
+                flags[fi++] = NL80211_MNTR_FLAG_CONTROL;
+                flags[fi++] = NL80211_MNTR_FLAG_OTHER_BSS;
+            }
 
             if (mac80211_set_monitor_interface(local_wifi->interface, flags, num_flags, errstr) < 0) {
                 free(flags);
@@ -2856,9 +3450,12 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
 #ifdef HAVE_LIBNM
     /* Now, if we have a reference to networkmanager, try to tell it to ignore
-     * the monitor mode interface, too, in case it gets any ideas */
+     * the monitor mode interface, too, in case it gets any ideas.  Only the
+     * original interface is given back to it when we close. */
+    nmdevice = NULL;
 
-    if (nmclient != NULL && nm_client_get_nm_running(nmclient)) {
+    if (nmclient != NULL && nm_client_get_nm_running(nmclient) &&
+            strcmp(local_wifi->interface, local_wifi->cap_interface) != 0) {
         nmdevices = nm_client_get_devices(nmclient);
 
         if (nmdevices != NULL) {
@@ -2874,16 +3471,17 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         }
     }
 
-    if (nmdevice != NULL) {
-        local_wifi->reset_nm_management = nm_device_get_managed(nmdevice);
+    if (nmdevice != NULL && nm_device_get_managed(nmdevice)) {
+        snprintf(errstr, STATUS_MAX, "%s telling NetworkManager not to control "
+                "interface '%s'", local_wifi->name, local_wifi->cap_interface);
+        cf_send_message(caph, errstr, MSGFLAG_INFO);
 
-        if (local_wifi->reset_nm_management) {
-            snprintf(errstr, STATUS_MAX, "%s telling NetworkManager not to control "
-                    "interface '%s': you may need to re-initialize this interface "
-                    "later or tell NetworkManager to control it again via 'nmcli'",
-                    local_wifi->name, local_wifi->interface);
+        if (nm_set_managed(nmclient, nmdevice, FALSE, &nmerror) < 0) {
+            snprintf(errstr, STATUS_MAX, "%s could not tell NetworkManager not to "
+                    "control interface '%s': %s", local_wifi->name,
+                    local_wifi->cap_interface, nmerror != NULL ? nmerror->message : "unknown error");
             cf_send_message(caph, errstr, MSGFLAG_INFO);
-            nm_device_set_managed(nmdevice, 0);
+            g_clear_error(&nmerror);
         }
     }
 
@@ -2974,9 +3572,16 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     (*ret_interface)->hardware = strdup(driver);
 
-    ret = populate_chanlist(caph, local_wifi->cap_interface, errstr, default_ht_20, expand_ht_20,
-            &((*ret_interface)->channels), &((*ret_interface)->channels_len));
+    /* its= has its channels already */
+    if (local_wifi->its_region == NULL)
+        ret = populate_chanlist(caph, local_wifi->cap_interface, errstr, default_ht_20, expand_ht_20,
+                &((*ret_interface)->channels), &((*ret_interface)->channels_len));
+    else
+        ret = 1;
+
     if (ret < 0) {
+        snprintf(msg, STATUS_MAX, "%s %s/%s could not get its channels: %s",
+                local_wifi->name, local_wifi->interface, local_wifi->cap_interface, errstr);
         return -1;
     }
 
@@ -2988,7 +3593,22 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         cf_send_message(caph, msg, MSGFLAG_INFO);
     }
 
-    if ((placeholder_len = cf_find_flag(&placeholder, "channel", definition)) > 0) {
+    if (local_wifi->its_region != NULL) {
+        local_channel_to_str(&its_start, errstr);
+        (*ret_interface)->chanset = strdup(errstr);
+
+        snprintf(errstr2, STATUS_MAX, "%s setting initial channel to %s", local_wifi->name, errstr);
+        cf_send_message(caph, errstr2, MSGFLAG_INFO);
+
+        /* A source that stays on its channel never tunes again, so unlike other
+         * sources a failure here fails the open */
+        if (mac80211_tune(local_wifi, &its_start, errstr) < 0) {
+            snprintf(msg, STATUS_MAX, "%s could not tune interface '%s' to channel %s for its=%s: %s",
+                    local_wifi->name, local_wifi->cap_interface, (*ret_interface)->chanset,
+                    local_wifi->its_region->name, errstr);
+            return -1;
+        }
+    } else if ((placeholder_len = cf_find_flag(&placeholder, "channel", definition)) > 0) {
         localchanstr = strndup(placeholder, placeholder_len);
 
         localchan =
@@ -3148,6 +3768,13 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     (*ret_interface)->capif = strdup(local_wifi->cap_interface);
 
+    /* The monitor vif shares the radio; it's the fallback when the base interface is gone */
+    (*ret_interface)->hw_id = linuxwifi_hw_id(local_wifi->interface);
+    if ((*ret_interface)->hw_id == NULL)
+        (*ret_interface)->hw_id = linuxwifi_hw_id(local_wifi->cap_interface);
+
+    find_radio_temp(local_wifi);
+
     snprintf(errstr2, STATUS_MAX, "%s finished configuring %s/%s, ready to capture",
             local_wifi->name, local_wifi->interface, local_wifi->cap_interface);
     cf_send_message(caph, errstr2, MSGFLAG_INFO);
@@ -3166,13 +3793,12 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno,
     struct dirent *devfile;
     char errstr[STATUS_MAX];
 
-    local_wifi_t *local_wifi = (local_wifi_t *) caph->userdata;
-
     /* Basic list of devices */
     typedef struct wifi_list {
         char *device;
         char *flags;
         char *driver;
+        char *hw_id;
         struct wifi_list *next;
     } wifi_list_t;
 
@@ -3184,6 +3810,9 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno,
 
     char driver[32] = "";
 
+    void *list_socket = NULL;
+    int list_id = 0;
+
     if ((devdir = opendir("/sys/class/net/")) == NULL) {
         /* fprintf(stderr, "debug - no /sys/class/net dir?\n"); */
 
@@ -3192,8 +3821,9 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno,
         return 0;
     }
 
-    if (mac80211_connect(&(local_wifi->mac80211_socket), &(local_wifi->mac80211_id), errstr) < 0) {
-        local_wifi->mac80211_socket = NULL;
+    /* Use our own socket; an open source keeps using local_wifi's */
+    if (mac80211_connect(&list_socket, &list_id, errstr) < 0) {
+        list_socket = NULL;
     }
 
     /* Look at the files in the sys dir and see if they're wi-fi */
@@ -3204,11 +3834,11 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno,
         unsigned int mode = -1;
 
         /* Try netlink first */
-        if (local_wifi->mac80211_socket != NULL) {
+        if (list_socket != NULL) {
             int ifidx = if_nametoindex(devfile->d_name);
 
-            r = mac80211_get_iftype_cache(ifidx, local_wifi->mac80211_socket,
-                    local_wifi->mac80211_id, &mode, errstr);
+            r = mac80211_get_iftype_cache(ifidx, list_socket,
+                    list_id, &mode, errstr);
             if (mode == 0)
                 r = -1;
         } else {
@@ -3223,20 +3853,28 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno,
 
         /* if we succeeded (iwconfig) or if we succeeded and have a valid mode (netlink) */
         if (r >= 0) {
-            wifi_list_t *d = (wifi_list_t *) malloc(sizeof(wifi_list_t));
-            num_devs++;
-            d->device = strdup(devfile->d_name);
-            d->flags = NULL;
+            wifi_list_t *d = (wifi_list_t *) calloc(1, sizeof(wifi_list_t));
+            if (d == NULL)
+                continue;
 
+            if ((d->device = strdup(devfile->d_name)) == NULL) {
+                free(d);
+                continue;
+            }
+
+            driver[0] = 0;
             linux_getsysdrv(devfile->d_name, driver);
             d->driver = strdup(driver);
+            d->hw_id = linuxwifi_hw_id(devfile->d_name);
 
+            num_devs++;
             d->next = devs;
             devs = d;
         }
     }
 
-    mac80211_disconnect(local_wifi->mac80211_socket);
+    if (list_socket != NULL)
+        mac80211_disconnect(list_socket);
 
     closedir(devdir);
 
@@ -3246,30 +3884,42 @@ int list_callback(kis_capture_handler_t *caph, uint32_t seqno,
     }
 
     *interfaces =
-        (cf_params_list_interface_t **) malloc(sizeof(cf_params_list_interface_t *) * num_devs);
+        (cf_params_list_interface_t **) calloc(num_devs, sizeof(cf_params_list_interface_t *));
 
     i = 0;
 
     while (devs != NULL) {
         wifi_list_t *td = devs->next;
+        cf_params_list_interface_t *li = NULL;
 
-        /* Allocate an interface */
-        (*interfaces)[i] = (cf_params_list_interface_t *) malloc(sizeof(cf_params_list_interface_t));
-        memset((*interfaces)[i], 0, sizeof(cf_params_list_interface_t));
+        if (*interfaces != NULL)
+            li = (cf_params_list_interface_t *) calloc(1, sizeof(cf_params_list_interface_t));
 
-        /* All these strings were strdup'd already so we assign the pointers and let the
-         * cleanup of the interface list free them */
-        (*interfaces)[i]->interface = devs->device;
-        (*interfaces)[i]->flags = devs->flags;
-        (*interfaces)[i]->hardware = devs->driver;
+        if (li != NULL) {
+            /* The strings were strdup'd already; the interface list's cleanup frees them */
+            li->interface = devs->device;
+            li->flags = devs->flags;
+            li->hardware = devs->driver;
+            li->hw_id = devs->hw_id;
+            (*interfaces)[i++] = li;
+        } else {
+            free(devs->device);
+            free(devs->flags);
+            free(devs->driver);
+            free(devs->hw_id);
+        }
 
         free(devs);
         devs = td;
-
-        i++;
     }
 
-    return num_devs;
+    /* Only the entries that were allocated; none can be NULL */
+    if (i == 0) {
+        free(*interfaces);
+        *interfaces = NULL;
+    }
+
+    return (int) i;
 }
 
 void pcap_dispatch_cb(u_char *user, const struct pcap_pkthdr *header,
@@ -3287,10 +3937,17 @@ void pcap_dispatch_cb(u_char *user, const struct pcap_pkthdr *header,
         if ((ret = cf_send_data(caph, NULL, 0,
                         NULL, NULL, header->ts, local_wifi->datalink_type,
                         header->len, header->caplen, (uint8_t *) data)) < 0) {
+            char note[STATUS_MAX];
+
             pcap_breakloop(local_wifi->pd);
-            fprintf(stderr, "%s %s/%s could not send packet to Kismet server, terminating.",
+            snprintf(note, sizeof(note), "%s %s/%s could not send packet to Kismet server, terminating.",
                     local_wifi->name, local_wifi->interface, local_wifi->cap_interface);
+            flockfile(stderr);
+            cf_fputs_printable(stderr, note, sizeof(note));
+            fputc('\n', stderr);
+            funlockfile(stderr);
             cf_handler_spindown(caph);
+            break;
         } else if (ret == 0) {
             /* Go into a wait for the write buffer to get flushed */
             cf_handler_wait_ringbuffer(caph);
@@ -3308,11 +3965,24 @@ void capture_thread(kis_capture_handler_t *caph) {
     char iferrstr[STATUS_MAX];
     int ifflags = 0, ifret;
 
-    /* Simple capture thread: since we don't care about blocking and
-     * channel control is managed by the channel hopping thread, all we have
-     * to do is enter a blocking pcap loop */
+    /* Simple capture thread: channel control is managed by the channel hopping
+     * thread, so all we have to do is read packets.  The radio temperature is read
+     * between dispatches; with TPACKET_V3 the timeout only runs once a packet arrives,
+     * so pcap_dispatch can block on a silent channel and the temperature is only sent
+     * while packets flow. */
 
-    pcap_loop(local_wifi->pd, -1, pcap_dispatch_cb, (u_char *) caph);
+    while (1) {
+        int r = pcap_dispatch(local_wifi->pd, -1, pcap_dispatch_cb, (u_char *) caph);
+
+        if (r < 0)
+            break;
+
+        /* Shutting down normally, not an interface error */
+        if (caph->spindown)
+            return;
+
+        report_radio_temp(caph, local_wifi);
+    }
 
     pcap_errstr = pcap_geterr(local_wifi->pd);
 
@@ -3358,6 +4028,7 @@ int main(int argc, char *argv[]) {
         .band_2_4 = true,
         .band_5 = true,
         .band_6 = true,
+        .its_region = NULL,
         .seq_channel_failure = 0,
         .reset_nm_management = 0,
         .nexmon = NULL,
@@ -3402,6 +4073,8 @@ int main(int argc, char *argv[]) {
     /* Set the control cb */
     cf_handler_set_chancontrol_cb(caph, chancontrol_callback);
 
+    cf_handler_set_chanband_cb(caph, chanband_callback);
+
     /* Set the capture thread */
     cf_handler_set_capture_cb(caph, capture_thread);
 
@@ -3444,7 +4117,18 @@ int main(int argc, char *argv[]) {
 
                         if (strcmp(nm_device_get_iface((NMDevice *) d),
                                     local_wifi.interface) == 0) {
-                            nm_device_set_managed((NMDevice *) d, 1);
+                            if (nm_set_managed(nmclient, (NMDevice *) d, TRUE, &nmerror) < 0) {
+                                char note[STATUS_MAX];
+
+                                snprintf(note, sizeof(note), "%s could not give interface '%s' back to "
+                                        "NetworkManager: %s", local_wifi.name, local_wifi.interface,
+                                        nmerror != NULL ? nmerror->message : "unknown error");
+                                flockfile(stderr);
+                                cf_fputs_printable(stderr, note, sizeof(note));
+                                fputc('\n', stderr);
+                                funlockfile(stderr);
+                                g_clear_error(&nmerror);
+                            }
                             break;
                         }
                     }

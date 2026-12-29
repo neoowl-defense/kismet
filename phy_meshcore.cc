@@ -206,19 +206,19 @@ namespace {
         return a;
     }
 
-    std::shared_ptr<tracker_element_string> node_type_string(const std::shared_ptr<device_tracker>& dt,
+    device_display_type node_type_string(const std::shared_ptr<device_tracker>& dt,
             meshcore::node_type t) {
         switch (t) {
             case meshcore::node_type::chat:
-                return dt->get_cached_devicetype("MeshCore Companion");
+                return dt->get_cached_display_type("MeshCore Companion");
             case meshcore::node_type::repeater:
-                return dt->get_cached_devicetype("MeshCore Repeater");
+                return dt->get_cached_display_type("MeshCore Repeater");
             case meshcore::node_type::room:
-                return dt->get_cached_devicetype("MeshCore Room Server");
+                return dt->get_cached_display_type("MeshCore Room Server");
             case meshcore::node_type::sensor:
-                return dt->get_cached_devicetype("MeshCore Sensor");
+                return dt->get_cached_display_type("MeshCore Sensor");
             default:
-                return dt->get_cached_devicetype("MeshCore");
+                return {};
         }
     }
 }
@@ -266,34 +266,34 @@ kis_meshcore_phy::kis_meshcore_phy(int in_phyid) :
     auto httpregistry = Globalreg::fetch_mandatory_global_as<kis_httpd_registry>();
     httpregistry->register_js_module("kismet_ui_meshcore", "js/kismet.ui.meshcore.js");
 
-    max_live_messages = Globalreg::globalreg->kismet_config->fetch_opt_ulong("meshcore_num_messages", 128);
+    max_live_messages = Globalreg::globalreg->kismet_config->fetch_opt_ulong("meshcore.messages.max", 128);
 
     add_channel(std::string{meshcore::public_channel_name},
             std::string(reinterpret_cast<const char *>(meshcore::public_psk.data()),
                 meshcore::public_psk.size()));
 
-    for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshcore_key")) {
+    for (const auto& k : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshcore.key")) {
         auto toks = base_sv_tokenize(k, ",", "");
         if (toks.size() != 2) {
-            _MSG_ERROR("Invalid meshcore_key '{}', expected channelname,base64key", k);
+            _MSG_ERROR("Invalid meshcore.key '{}', expected channelname,base64key", k);
             continue;
         }
 
         auto name = sv_trim(toks[0]);
         if (name.length() == 0) {
-            _MSG_ERROR("Invalid meshcore_key '{}', missing channel name", k);
+            _MSG_ERROR("Invalid meshcore.key '{}', missing channel name", k);
             continue;
         }
 
         auto b64 = normalize_b64(sv_trim(toks[1]));
         if (!b64) {
-            _MSG_ERROR("Invalid meshcore_key for channel '{}', key is not valid base64", name);
+            _MSG_ERROR("Invalid meshcore.key for channel '{}', key is not valid base64", name);
             continue;
         }
 
         auto secret = base64::decode(*b64);
         if (secret.size() != 16 && secret.size() != 32) {
-            _MSG_ERROR("Invalid meshcore_key for channel '{}', keys must be 16 or 32 bytes", name);
+            _MSG_ERROR("Invalid meshcore.key for channel '{}', keys must be 16 or 32 bytes", name);
             continue;
         }
 
@@ -301,11 +301,11 @@ kis_meshcore_phy::kis_meshcore_phy(int in_phyid) :
     }
 
     // Hashtag channels use the first 16 bytes of the sha256 of the name, including the #
-    for (const auto& h : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshcore_hashtag")) {
+    for (const auto& h : Globalreg::globalreg->kismet_config->fetch_opt_vec("meshcore.hashtag")) {
         auto name = std::string{sv_trim(h)};
 
         if (name.length() == 0 || name == "#") {
-            _MSG_ERROR("Invalid meshcore_hashtag '{}', expected a channel name", h);
+            _MSG_ERROR("Invalid meshcore.hashtag '{}', expected a channel name", h);
             continue;
         }
 
@@ -512,7 +512,7 @@ std::shared_ptr<kis_tracked_device_base> kis_meshcore_phy::update_node(const std
 
     if (new_device) {
         basedev->set_manuf(generic_manuf);
-        basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("MeshCore"));
+        basedev->set_display_type({});
         basedev->set_devicename(fmt::format("MeshCore {}", to_hex(pubkey.substr(0, 4))));
     }
 
@@ -690,8 +690,8 @@ int kis_meshcore_phy::packet_handler(CHAINCALL_PARMS) {
 
         mphy->alertracker->raise_alert(mphy->alert_badsig_ref, in_pack,
                 mac_addr{}, mac, mac_addr{}, mac_addr{}, in_pack->common_info.channel,
-                fmt::format("MeshCore advert for key {} has an invalid signature; this may be "
-                    "a spoofed advert or a corrupted packet", base64::encode(bad_signature_key)));
+                censor::format("MeshCore advert for key {} has an invalid signature; this may be "
+                    "a spoofed advert or a corrupted packet", censor::ident(base64::encode(bad_signature_key))));
 
         return 1;
     }
@@ -751,7 +751,7 @@ int kis_meshcore_phy::packet_handler(CHAINCALL_PARMS) {
     node->set_advert_hops(flood ? f->path_count : 0);
     node->set_node_type(static_cast<uint8_t>(advert->type));
 
-    source_dev->set_tracker_type_string(node_type_string(mphy->devicetracker, advert->type));
+    source_dev->set_display_type(node_type_string(mphy->devicetracker, advert->type));
 
     if (!advert->name.empty()) {
         node->set_node_name(advert->name);
@@ -763,7 +763,7 @@ int kis_meshcore_phy::packet_handler(CHAINCALL_PARMS) {
         node->set_lon(advert->lon);
 
         // The node's advertised position is its reported location
-        in_pack->reported_gps.set_reported(advert->lat, advert->lon, 0, 0, 0, 2, in_pack->ts);
+        in_pack->reported_gps.set_reported(advert->lat, advert->lon, 0, 0, std::nullopt, 2, in_pack->ts);
 
         mphy->devicetracker->update_common_device(source_dev->get_macaddr(), mphy, in_pack,
                 UCD_UPDATE_REPORTED_LOCATION, "MeshCore");
@@ -771,8 +771,8 @@ int kis_meshcore_phy::packet_handler(CHAINCALL_PARMS) {
 
     if (new_node_info) {
         _MSG_INFO("Detected new {} \"{}\" ({})",
-                source_dev->get_tracker_type_string()->get(), advert->name,
-                to_hex(advert->pubkey.substr(0, 4)));
+                source_dev->get_simple_type(), censor::name(advert->name),
+                censor::ident(to_hex(advert->pubkey.substr(0, 4))));
     }
 
     return 1;
@@ -824,7 +824,7 @@ void kis_meshcore_phy::handle_group(const frame& f, const std::shared_ptr<kis_pa
             message = text.substr(sep + 2);
         }
 
-        _MSG_INFO("MeshCore \"{}\" on channel \"{}\": {}", sender, chan_name, message);
+        _MSG_INFO("MeshCore \"{}\" on channel \"{}\": {}", censor::name(sender), chan_name, message);
 
         chan.add_message(timestamp, sender, message);
 

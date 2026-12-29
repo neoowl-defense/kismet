@@ -18,10 +18,20 @@
 
 #include "config.h"
 
+#include <limits>
+
 #include "fmt.h"
 #include "class_filter.h"
 #include "util.h"
 #include "devicetracker.h"
+
+namespace {
+    // A route parameter; empty when missing, which the phy name check refuses
+    std::string uri_param(kis_net_beast_httpd_connection& con, const std::string& key) {
+        const auto k = con.uri_params().find(key);
+        return k == con.uri_params().end() ? std::string{} : k->second;
+    }
+}
 
 class_filter::class_filter(const std::string& in_id, const std::string& in_description,
         const std::string& in_type) :
@@ -62,18 +72,8 @@ class_filter::class_filter(const std::string& in_id, const std::string& in_descr
 void class_filter::default_set_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     std::ostream stream(&con->response_stream());
 
-    try {
-        set_filter_default(filterstring_to_bool(con->json()["default"]));
-        stream << "Default filter: " << get_filter_default() << "\n";
-        return;
-    } catch (const std::exception& e) {
-        con->set_status(500);
-        stream << "Invalid request: " << e.what() << "\n";
-        return;
-    }
-
-    con->set_status(500);
-    stream << "Unhandled request\n";
+    set_filter_default(mac_filter_parse_default(con->json()));
+    stream << "Default filter: " << get_filter_default() << "\n";
 }
 
 void class_filter::build_self_content(std::shared_ptr<tracker_element_map> content) {
@@ -81,33 +81,6 @@ void class_filter::build_self_content(std::shared_ptr<tracker_element_map> conte
     content->insert(filter_description);
     content->insert(filter_type);
     content->insert(filter_default);
-}
-
-bool class_filter::filterstring_to_bool(const std::string& str) {
-    auto cstr = str_lower(str);
-
-    if (cstr == "1")
-        return true;
-
-    if (cstr == "true")
-        return true;
-
-    if (cstr == "t")
-        return true;
-
-    if (cstr == "reject")
-        return true;
-
-    if (cstr == "deny")
-        return true;
-
-    if (cstr == "filter")
-        return true;
-
-    if (cstr == "block")
-        return true;
-
-    return false;
 }
 
 class_filter_mac_addr::class_filter_mac_addr(const std::string& in_id, const std::string& in_description) :
@@ -150,7 +123,42 @@ class_filter_mac_addr::~class_filter_mac_addr() {
 }
 
 void class_filter_mac_addr::set_filter(mac_addr in_mac, const std::string& in_phy, bool value) {
-    kis_lock_guard<kis_mutex> lk(mutex, "class_filter_mac_addr set_filter");
+    set_filters({{in_mac, value}}, in_phy);
+}
+
+void class_filter_mac_addr::remove_filter(mac_addr in_mac, const std::string& in_phy) {
+    remove_filters({in_mac}, in_phy);
+}
+
+mac_filter_entries *class_filter_mac_addr::known_map(int in_phy_id, const std::string& in_phy_name,
+        bool in_create) {
+    auto known = phy_mac_filter_map.find(in_phy_id);
+    auto unknown = unknown_phy_mac_filter_map.find(in_phy_name);
+
+    if (unknown != unknown_phy_mac_filter_map.end()) {
+        if (known == phy_mac_filter_map.end())
+            known = phy_mac_filter_map.emplace(in_phy_id, mac_filter_entries{}).first;
+
+        known->second.merge(unknown->second);
+        unknown_phy_mac_filter_map.erase(unknown);
+    }
+
+    if (known == phy_mac_filter_map.end()) {
+        if (!in_create)
+            return nullptr;
+
+        known = phy_mac_filter_map.emplace(in_phy_id, mac_filter_entries{}).first;
+    }
+
+    return &known->second;
+}
+
+void class_filter_mac_addr::set_filters(const std::vector<std::pair<mac_addr, bool>>& in_entries,
+        const std::string& in_phy) {
+    if (in_entries.empty())
+        return;
+
+    kis_lock_guard<kis_mutex> lk(mutex, "class_filter_mac_addr set_filters");
 
     // Build the tracked version of the record, building any containers we need along the way, this
     // always gets built even for unknown phys
@@ -164,40 +172,74 @@ void class_filter_mac_addr::set_filter(mac_addr in_mac, const std::string& in_ph
         tracked_mac_map = tracker_element::safe_cast_as<tracker_element_macfilter_map>(tracked_phy_key->second);
     }
 
-    auto tracked_mac_key = tracked_mac_map->find(in_mac);
-    if (tracked_mac_key == tracked_mac_map->end()) {
-        auto tracked_value = std::make_shared<tracker_element_uint8>(filter_sub_value_id);
-        tracked_value->set(value);
-        tracked_mac_map->insert(in_mac, tracked_value);
-    } else {
-        auto bool_value = tracker_element::safe_cast_as<tracker_element_uint8>(tracked_mac_key->second);
-        bool_value->set(value);
+    for (const auto& [m, v] : in_entries) {
+        if (mac_filter_is_phy_wide(m)) {
+            auto tracked_wide_key = filter_phy_wide->find(in_phy);
+
+            if (tracked_wide_key == filter_phy_wide->end()) {
+                auto tracked_value = std::make_shared<tracker_element_uint8>(filter_sub_value_id);
+                tracked_value->set(v);
+                filter_phy_wide->insert(in_phy, tracked_value);
+            } else {
+                tracker_element::safe_cast_as<tracker_element_uint8>(tracked_wide_key->second)->set(v);
+            }
+
+            continue;
+        }
+
+        auto tracked_mac_key = tracked_mac_map->find(m);
+
+        if (tracked_mac_key == tracked_mac_map->end()) {
+            auto tracked_value = std::make_shared<tracker_element_uint8>(filter_sub_value_id);
+            tracked_value->set(v);
+            tracked_mac_map->insert(m, tracked_value);
+        } else {
+            tracker_element::safe_cast_as<tracker_element_uint8>(tracked_mac_key->second)->set(v);
+        }
     }
 
-    // Try to build the id-based lookup table
     auto phy = devicetracker->fetch_phy_handler_by_name(in_phy);
 
-    // Cache unknown for future lookups
+    // Cached by name until the phy registers
     if (phy == nullptr) {
-        unknown_phy_mac_filter_map[in_phy][in_mac] = value;
+        unknown_phy_mac_filter_map[in_phy].set(in_entries);
         return;
     }
 
-    // Set known phy types
-    phy_mac_filter_map[phy->fetch_phy_id()][in_mac] = value;
+    known_map(phy->fetch_phy_id(), in_phy, true)->set(in_entries);
 }
 
-void class_filter_mac_addr::remove_filter(mac_addr in_mac, const std::string& in_phy) {
-    kis_lock_guard<kis_mutex> lk(mutex, "class_filter_mac_addr remove_filter");
+void class_filter_mac_addr::remove_filters(const std::vector<mac_addr>& in_macs, const std::string& in_phy) {
+    if (in_macs.empty())
+        return;
+
+    kis_lock_guard<kis_mutex> lk(mutex, "class_filter_mac_addr remove_filters");
 
     // Remove it from the tracked version we display
     auto tracked_phy_key = filter_phy_block->find(in_phy);
     if (tracked_phy_key != filter_phy_block->end()) {
         auto tracked_mac_map = tracker_element::safe_cast_as<tracker_element_macfilter_map>(tracked_phy_key->second);
-        auto tracked_mac_key = tracked_mac_map->find(in_mac);
 
-        if (tracked_mac_key != tracked_mac_map->end())
-            tracked_mac_map->erase(tracked_mac_key);
+        for (const auto& m : in_macs) {
+            if (mac_filter_is_phy_wide(m))
+                continue;
+
+            auto tracked_mac_key = tracked_mac_map->find(m);
+
+            if (tracked_mac_key != tracked_mac_map->end())
+                tracked_mac_map->erase(tracked_mac_key);
+        }
+    }
+
+    for (const auto& m : in_macs) {
+        if (!mac_filter_is_phy_wide(m))
+            continue;
+
+        // The map's erase by key doesn't check for a missing key
+        auto tracked_wide_key = filter_phy_wide->find(in_phy);
+
+        if (tracked_wide_key != filter_phy_wide->end())
+            filter_phy_wide->erase(tracked_wide_key);
     }
 
     // Remove it from the known and unknown internal tables
@@ -206,26 +248,16 @@ void class_filter_mac_addr::remove_filter(mac_addr in_mac, const std::string& in
     if (phy == nullptr) {
         auto unknown_phy = unknown_phy_mac_filter_map.find(in_phy);
 
-        if (unknown_phy == unknown_phy_mac_filter_map.end())
-            return;
-
-        auto unknown_match = unknown_phy->second.find(in_mac);
-
-        if (unknown_match != unknown_phy->second.end())
-            unknown_phy->second.erase(unknown_match);
+        if (unknown_phy != unknown_phy_mac_filter_map.end())
+            unknown_phy->second.remove(in_macs);
 
         return;
     }
 
-    auto known_phy = phy_mac_filter_map.find(phy->fetch_phy_id());
+    auto known = known_map(phy->fetch_phy_id(), in_phy, false);
 
-    if (known_phy == phy_mac_filter_map.end())
-        return;
-
-    auto known_match = known_phy->second.find(in_mac);
-
-    if (known_match != known_phy->second.end())
-        known_phy->second.erase(known_match);
+    if (known != nullptr)
+        known->remove(in_macs);
 }
 
 void class_filter_mac_addr::update_phy_map(std::shared_ptr<eventbus_event> evt) {
@@ -251,101 +283,51 @@ void class_filter_mac_addr::update_phy_map(std::shared_ptr<eventbus_event> evt) 
     if (unknown_key == unknown_phy_mac_filter_map.end())
         return;
 
-    // Copy the map over to the known key
-    phy_mac_filter_map[phy->fetch_phy_id()] = unknown_key->second;
-
-    // Purge the unknown record
-    unknown_phy_mac_filter_map.erase(unknown_key);
+    // Merged rather than assigned: a change that already saw the phy registered may have
+    // filled its map
+    known_map(phy->fetch_phy_id(), phy->fetch_phy_name(), false);
 }
 
 void class_filter_mac_addr::edit_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     std::ostream stream(&con->response_stream());
 
-    try {
-        auto filter = con->json()["filter"];
+    // Everything is checked before anything changes
+    const auto phy = uri_param(*con, ":phyname");
+    mac_filter_check_phy_name(phy);
+    const auto entries = mac_filter_set_entries(con->json());
 
-        if (!filter.is_object()) {
-            con->set_status(500);
-            stream << "Expected 'filter' as a dictionary\n";
-            return;
-        }
+    set_filters(entries, phy);
 
-        for (const auto& i : filter.items()) {
-            mac_addr m(i.key());
-            bool v = i.value();
-
-            if (m.state.error) {
-                const auto e = fmt::format("Invalid MAC address: '{}'", con->escape_html(i.key()));
-                throw std::runtime_error(e);
-            }
-
-            auto phy_k = con->uri_params().find(":phyname");
-            set_filter(m, phy_k->second, v);
-        }
-
-        stream << "Set filter\n";
-        return;
-    } catch (const std::exception& e) {
-        con->set_status(500);
-        stream << "Error handling request: " << e.what() << "\n";
-        return;
-    }
-
-    con->set_status(500);
-    stream << "Unhandled request\n";
+    stream << "Set filter\n";
 }
 
 void class_filter_mac_addr::remove_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con) {
     std::ostream stream(&con->response_stream());
 
-    try {
-        auto filter = con->json()["filter"];
+    const auto phy = uri_param(*con, ":phyname");
+    mac_filter_check_phy_name(phy);
+    const auto macs = mac_filter_remove_entries(con->json());
 
-        if (!filter.is_array()) {
-            con->set_status(500);
-            stream << "Expected 'filter' as an array\n";
-            return;
-        }
+    remove_filters(macs, phy);
 
-        for (const auto& i : filter) {
-            mac_addr m(i.get<std::string>());
-
-            if (m.state.error) {
-                const auto e = fmt::format("Invalid MAC address: '{}'", con->escape_html(i));
-                throw std::runtime_error(e);
-            }
-
-            auto phy_k = con->uri_params().find(":phyname");
-            remove_filter(m, phy_k->second);
-        }
-
-        stream << "Removed filter\n";
-        return;
-
-    } catch (const std::exception& e) {
-        con->set_status(500);
-        stream << "Error handling request: " << e.what() << "\n";
-        return;
-    }
-
-    con->set_status(500);
-    stream << "Unhandled request\n";
+    stream << "Removed filter\n";
 }
 
 bool class_filter_mac_addr::filter(mac_addr mac, unsigned int phy) {
+    // Device logging waits here while a filter GET serializes under mutex; accepted, since the
+    // maps are small and only an admin changes them
     kis_lock_guard<kis_mutex> lk(mutex, "class_filter_mac_addr filter");
 
-    auto pi = phy_mac_filter_map.find(phy);
+    // Phy ids are ints; one out of that range has no entries
+    if (phy > static_cast<unsigned int>(std::numeric_limits<int>::max()))
+        return get_filter_default();
+
+    auto pi = phy_mac_filter_map.find(static_cast<int>(phy));
 
     if (pi == phy_mac_filter_map.end())
         return get_filter_default();
 
-    auto si = pi->second.find(mac);
-
-    if (si == pi->second.end())
-        return get_filter_default();
-
-    return si->second;
+    return pi->second.verdict(mac, get_filter_default());
 }
 
 std::shared_ptr<tracker_element_map> class_filter_mac_addr::self_endp_handler() {
@@ -358,6 +340,7 @@ void class_filter_mac_addr::build_self_content(std::shared_ptr<tracker_element_m
     class_filter::build_self_content(content);
 
     content->insert(filter_phy_block);
+    content->insert(filter_phy_wide);
 }
 
 

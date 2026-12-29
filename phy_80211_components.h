@@ -29,22 +29,21 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
-#ifdef HAVE_LIBPCRE1
-#include <pcre.h>
-#endif
-
-#ifdef HAVE_LIBPCRE2
-#define PCRE2_CODE_UNIT_WIDTH 8
-#include <pcre2.h>
-#endif
-
 #include "devicetracker_component.h"
+#include "dot11_rate_history.h"
+#include "phy_80211_adhoc_conflict.h"
+#include "phy_80211_associds.h"
+#include "phy_80211_karma.h"
+#include "phy_80211_channel.h"
 #include "entrytracker.h"
 #include "globalregistry.h"
+#include "regex_filter.h"
 #include "trackedcomponent.h"
 
 #include "dot11_parsers/dot11_ie.h"
@@ -200,70 +199,26 @@ class dot11_tracked_ssid_alert : public tracker_component {
 public:
     dot11_tracked_ssid_alert() :
         tracker_component() {
-#if defined(HAVE_LIBPCRE1)
-        ssid_re = NULL;
-        ssid_study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-        ssid_re = NULL;
-        ssid_match_data = NULL;
-#endif
-
         register_fields();
         reserve_fields(NULL);
     };
 
     dot11_tracked_ssid_alert(int in_id) :
         tracker_component(in_id) {
-
-#if defined(HAVE_LIBPCRE1)
-            ssid_re = NULL;
-            ssid_study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-            ssid_re = NULL;
-            ssid_match_data = NULL;
-#endif
-
             register_fields();
             reserve_fields(NULL);
         }
 
     dot11_tracked_ssid_alert(int in_id, std::shared_ptr<tracker_element_map> e) :
         tracker_component(in_id) {
-#if defined(HAVE_LIBPCRE1)
-        ssid_re = NULL;
-        ssid_study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-        ssid_re = NULL;
-        ssid_match_data = NULL;
-#endif
-
         register_fields();
         reserve_fields(e);
     }
 
-    virtual ~dot11_tracked_ssid_alert() {
-#if defined(HAVE_LIBPCRE1)
-        if (ssid_re != NULL)
-            pcre_free(ssid_re);
-        if (ssid_study != NULL)
-            pcre_free(ssid_study);
-#elif defined(HAVE_LIBPCRE2)
-        if (ssid_match_data != NULL)
-            pcre2_match_data_free(ssid_match_data);
-        if (ssid_re != NULL)
-            pcre2_code_free(ssid_re);
-#endif
-    }
+    virtual ~dot11_tracked_ssid_alert() { }
 
     dot11_tracked_ssid_alert(const dot11_tracked_ssid_alert *p) :
         tracker_component{p} {
-#if defined(HAVE_LIBPCRE1)
-            ssid_re = NULL;
-            ssid_study = NULL;
-#elif defined(HAVE_LIBPCRE2)
-            ssid_re = NULL;
-            ssid_match_data = NULL;
-#endif
             __ImportField(ssid_group_name, p);
             __ImportField(ssid_regex, p);
             __ImportField(allowed_macs_vec, p);
@@ -285,7 +240,8 @@ public:
 
     __Proxy(group_name, std::string, std::string, std::string, ssid_group_name);
 
-    // Control the regex.  MAY THROW std::runtime_error if the regex is invalid
+    // Control the regex, compiled under the regex limits.  Throws kis_regex::regex_error (a
+    // std::runtime_error) if the regex is invalid or over the limits, keeping the old one.
     __ProxyGet(regex, std::string, std::string, ssid_regex);
     void set_regex(std::string s);
 
@@ -293,7 +249,9 @@ public:
 
     void set_allowed_macs(std::vector<mac_addr> mvec);
 
-    bool compare_ssid(const std::string& ssid, mac_addr mac);
+    // Whether a device not allowed to advertise the ssid does; a match that hits the regex
+    // limits is noted in skips and doesn't count
+    bool compare_ssid(const std::string& ssid, mac_addr mac, kis_regex::skip_log& skips);
 
 protected:
     kis_mutex ssid_mutex;
@@ -305,13 +263,7 @@ protected:
     std::shared_ptr<tracker_element_vector> allowed_macs_vec;
     uint16_t allowed_mac_id;
 
-#if defined(HAVE_LIBPCRE1)
-    pcre *ssid_re;
-    pcre_extra *ssid_study;
-#elif defined(HAVE_LIBPCRE2)
-    pcre2_code *ssid_re;
-    pcre2_match_data *ssid_match_data;
-#endif
+    std::optional<kis_regex::bounded_regex> ssid_re;
 };
 
 class dot11_11d_tracked_range_info : public tracker_component {
@@ -393,6 +345,7 @@ public:
 
     dot11_tracked_ietag(const dot11_tracked_ietag *p) :
         tracker_component{p} {
+        map.reserve(p->size());
         __ImportField(unique_tag_id, p);
         __ImportField(tag_number, p);
         __ImportField(tag_oui, p);
@@ -456,6 +409,7 @@ public:
 
     dot11_probed_ssid(const dot11_probed_ssid *p) :
         tracker_component{p} {
+            map.reserve(p->size());
             __ImportField(ssid, p);
             __ImportField(ssid_len, p);
             __ImportField(bssid, p);
@@ -528,7 +482,7 @@ public:
     __Proxy(ssid_len, uint32_t, unsigned int, unsigned int, ssid_len);
     __Proxy(bssid, mac_addr, mac_addr, mac_addr, bssid);
     __Proxy(first_time, uint64_t, time_t, time_t, first_time);
-    __ProxySetIfLess(first_time, uint64_t, uint64_t, first_time);
+    __ProxySetIfEarlier(first_time, uint64_t, uint64_t, first_time);
     __Proxy(last_time, uint64_t, time_t, time_t, last_time);
     __ProxySetIfLess(last_time, uint64_t, uint64_t, last_time);
 
@@ -666,6 +620,7 @@ public:
 
     dot11_advertised_ssid(const dot11_advertised_ssid *p) :
         tracker_component{p} {
+            map.reserve(p->size());
             __ImportField(ssid, p);
             __ImportField(ssid_len, p);
 
@@ -693,12 +648,12 @@ public:
             __ImportField(crypt_set, p);
             __ImportField(crypt_set_old, p);
             __ImportField(crypt_string, p);
-            __ImportField(wpa_mfp_required, p);
-            __ImportField(wpa_mfp_supported, p);
             __ImportField(maxrate, p);
             __ImportField(beaconrate, p);
             __ImportField(beacons_sec, p);
             __ImportField(ietag_checksum, p);
+            __ImportField(wpa_mfp_required, p);
+            __ImportField(wpa_mfp_supported, p);
 
             __ImportId(dot11d_country_id, p);
             __ImportId(dot11d_vec_id, p);
@@ -727,7 +682,9 @@ public:
             __ImportField(ccx_txpower, p);
             __ImportField(cisco_client_mfp, p);
 
-            __ImportField(ie_tag_builder, p);
+            // This prototype is private. Inserting it under ie_tag_content_id
+            // would hide the map of captured tags.
+            ie_tag_builder = tracker_element_clone_adaptor(p->ie_tag_builder);
             __ImportId(ie_tag_list_id, p);
             __ImportId(ie_tag_content_id, p);
             __ImportId(ie_tag_content_element_id, p);
@@ -772,6 +729,14 @@ public:
         return std::string(*(ssid->get()));
     }
 
+    // The SSID without a copy, from the string cache, while the caller holds the device lock
+    std::string_view get_ssid_view() const {
+        if (ssid->get() == nullptr)
+            return {};
+
+        return *(ssid->get());
+    }
+
     void set_ssid(const std::string& string) {
         ssid->set(Globalreg::cache_string(string));
     }
@@ -784,8 +749,8 @@ public:
 
     __Proxy(ssid_hash, uint64_t, uint64_t, uint64_t, ssid_hash);
 
-    // This is only used in s1g for matching short ssids, don't turn into a full
-    // field because we probably don't need it to be one
+    // Only set for S1G SSIDs, for matching short SSIDs (not implemented yet); don't turn
+    // into a full field because we probably don't need it to be one
     const uint32_t get_ssid_crc32_hash() const {
         return ssid_crc32_hash;
     }
@@ -795,7 +760,7 @@ public:
     }
 
     __ProxyFullyDynamic(owe_ssid, std::string, std::string, std::string, tracker_element_string, owe_ssid_id);
-    __ProxyFullyDynamic(owe_ssid_len, uint32_t, unsigned int, unsigned int, tracker_element_uint8, owe_ssid_len_id);
+    __ProxyFullyDynamic(owe_ssid_len, uint8_t, unsigned int, unsigned int, tracker_element_uint8, owe_ssid_len_id);
     __ProxyFullyDynamic(owe_bssid, mac_addr, mac_addr, mac_addr, tracker_element_mac_addr, owe_bssid_id);
 
     __Proxy(ssid_beacon, uint8_t, bool, bool, ssid_beacon);
@@ -805,10 +770,10 @@ public:
     __Proxy(ht_mode, std::string, std::string, std::string, ht_mode);
     __Proxy(ht_center_1, uint64_t, uint64_t, uint64_t, ht_center_1);
     __Proxy(ht_center_2, uint64_t, uint64_t, uint64_t, ht_center_2);
-    __Proxy(channel_width, uint64_t, uint64_t, uint64_t, channel);
+    __Proxy(channel_width, uint64_t, uint64_t, uint64_t, channel_width);
 
     __Proxy(first_time, uint64_t, time_t, time_t, first_time);
-    __ProxySetIfLess(first_time, uint64_t, uint64_t, first_time);
+    __ProxySetIfEarlier(first_time, uint64_t, uint64_t, first_time);
     __Proxy(last_time, uint64_t, time_t, time_t, last_time);
     __ProxySetIfLess(last_time, uint64_t, uint64_t, last_time);
 
@@ -872,6 +837,10 @@ public:
     // Highest wps_broadcom level BCMWPSMONITOR has been raised for, so a rate limited
     // alert is retried; not serialized
     uint8_t wps_broadcom_alerted = 0;
+
+    // Made from a cut frame, which may have lost the encryption elements: the first complete
+    // frame records its encryption without a change alert; not serialized
+    bool crypt_unconfirmed = false;
 
     __ProxyFullyDynamicTrackable(location, kis_tracked_location, location_id);
 
@@ -942,7 +911,7 @@ protected:
 
     std::shared_ptr<tracker_element_uint64> ssid_hash;
 
-    uint32_t ssid_crc32_hash;
+    uint32_t ssid_crc32_hash = 0;
 
     uint16_t owe_ssid_id;
     uint16_t owe_ssid_len_id;
@@ -1067,6 +1036,7 @@ public:
 
     dot11_client(const dot11_client *p) :
         tracker_component{p} {
+            map.reserve(p->size());
             __ImportField(bssid, p);
             __ImportField(bssid_key, p);
 
@@ -1113,7 +1083,7 @@ public:
     __Proxy(client_type, uint32_t, uint32_t, uint32_t, client_type);
 
     __Proxy(first_time, uint64_t, time_t, time_t, first_time);
-    __ProxySetIfLess(first_time, uint64_t, uint64_t, first_time);
+    __ProxySetIfEarlier(first_time, uint64_t, uint64_t, first_time);
     __Proxy(last_time, uint64_t, time_t, time_t, last_time);
     __ProxySetIfLess(last_time, uint64_t, uint64_t, last_time);
 
@@ -1142,6 +1112,10 @@ public:
     __ProxyIncDec(num_retries, uint64_t, uint64_t, num_retries);
 
     __ProxyFullyDynamicTrackable(location, kis_tracked_location, location_id);
+
+    // SAEOPENLOGIN's authentication and request times, not tracked or exported; caller holds
+    // the BSSID and client pair lock
+    dot11_ids::sae_login_times& ids_sae_login() { return ids_sae_login_; }
 
 protected:
     virtual void register_fields() override {
@@ -1205,6 +1179,274 @@ protected:
     std::shared_ptr<tracker_element_uint64> num_retries;
 
     uint16_t location_id;
+
+    dot11_ids::sae_login_times ids_sae_login_;
+};
+
+// Control frames naming a known device; added on the first one, so devices never
+// addressed by a control frame don't carry it
+class dot11_tracked_ctrl : public tracker_component {
+public:
+    dot11_tracked_ctrl() :
+        tracker_component() {
+        register_fields();
+        reserve_fields(NULL);
+    }
+
+    dot11_tracked_ctrl(int in_id) :
+        tracker_component(in_id) {
+        register_fields();
+        reserve_fields(NULL);
+    }
+
+    dot11_tracked_ctrl(int in_id, std::shared_ptr<tracker_element_map> e) :
+        tracker_component(in_id) {
+        register_fields();
+        reserve_fields(e);
+    }
+
+    dot11_tracked_ctrl(const dot11_tracked_ctrl *p) :
+        tracker_component{p} {
+        __ImportField(rts_sent, p);
+        __ImportField(bar_sent, p);
+        __ImportField(ba_sent, p);
+        __ImportField(ndpa_sent, p);
+        __ImportField(pspoll_sent, p);
+        __ImportField(ack_rx, p);
+        __ImportField(cts_rx, p);
+        __ImportField(first_time, p);
+        __ImportField(last_time, p);
+        __ImportField(control_only, p);
+
+        reserve_fields(nullptr);
+    }
+
+    virtual uint32_t get_signature() const override {
+        return adler32_checksum("dot11_tracked_ctrl");
+    }
+
+    virtual std::shared_ptr<tracker_element> clone_type() noexcept override {
+        using this_t = typename std::remove_pointer<decltype(this)>::type;
+        auto r = std::make_shared<this_t>(this);
+        r->set_id(this->get_id());
+        return r;
+    }
+
+    __ProxyIncDec(rts_sent, uint64_t, uint64_t, rts_sent);
+    __ProxyIncDec(bar_sent, uint64_t, uint64_t, bar_sent);
+    __ProxyIncDec(ba_sent, uint64_t, uint64_t, ba_sent);
+    __ProxyIncDec(ndpa_sent, uint64_t, uint64_t, ndpa_sent);
+    __ProxyIncDec(pspoll_sent, uint64_t, uint64_t, pspoll_sent);
+    __ProxyIncDec(ack_rx, uint64_t, uint64_t, ack_rx);
+    __ProxyIncDec(cts_rx, uint64_t, uint64_t, cts_rx);
+    __Proxy(first_time, uint64_t, time_t, time_t, first_time);
+    __Proxy(last_time, uint64_t, time_t, time_t, last_time);
+    __Proxy(control_only, uint8_t, bool, bool, control_only);
+
+protected:
+    virtual void register_fields() override {
+        register_field("dot11.ctrl.rts_sent", "RTS frames sent", &rts_sent);
+        register_field("dot11.ctrl.bar_sent", "block ACK requests sent", &bar_sent);
+        register_field("dot11.ctrl.ba_sent", "block ACKs sent", &ba_sent);
+        register_field("dot11.ctrl.ndpa_sent", "NDP announcements sent", &ndpa_sent);
+        register_field("dot11.ctrl.pspoll_sent", "PS-Polls sent", &pspoll_sent);
+        register_field("dot11.ctrl.ack_rx", "ACKs addressed to the device", &ack_rx);
+        register_field("dot11.ctrl.cts_rx", "CTS frames addressed to the device", &cts_rx);
+        register_field("dot11.ctrl.first_time", "first control frame naming the device", &first_time);
+        register_field("dot11.ctrl.last_time", "last control frame naming the device", &last_time);
+        register_field("dot11.ctrl.control_only",
+                "no data frames seen from or to the device as of its last control frame; its "
+                "traffic is likely at a rate or stream count the capture can't decode",
+                &control_only);
+    }
+
+    std::shared_ptr<tracker_element_uint64> rts_sent;
+    std::shared_ptr<tracker_element_uint64> bar_sent;
+    std::shared_ptr<tracker_element_uint64> ba_sent;
+    std::shared_ptr<tracker_element_uint64> ndpa_sent;
+    std::shared_ptr<tracker_element_uint64> pspoll_sent;
+    std::shared_ptr<tracker_element_uint64> ack_rx;
+    std::shared_ptr<tracker_element_uint64> cts_rx;
+    std::shared_ptr<tracker_element_uint64> first_time;
+    std::shared_ptr<tracker_element_uint64> last_time;
+    std::shared_ptr<tracker_element_uint8> control_only;
+};
+
+// Stations of a BSS seen only as the peer of its AP in control frames: addresses that were
+// not a known device when the frame was seen.  Times are capture times, so a replayed capture
+// keeps its count; the count is of stations within the window before the newest one.  Fixed
+// size; the oldest entry is replaced.
+struct dot11_ctrl_peers {
+    static constexpr size_t max_peers = 64;
+    static constexpr time_t window = 300;
+
+    std::array<std::pair<mac_addr, time_t>, max_peers> peers{};
+    size_t num = 0;
+    time_t newest = 0;
+
+    // Returns the stations within the window of the newest
+    unsigned int seen(const mac_addr& mac, time_t ts) {
+        newest = std::max(newest, ts);
+
+        size_t oldest = 0;
+        bool found = false;
+
+        for (size_t i = 0; i < num; i++) {
+            if (peers[i].first == mac) {
+                peers[i].second = std::max(peers[i].second, ts);
+                found = true;
+                break;
+            }
+
+            if (peers[i].second < peers[oldest].second)
+                oldest = i;
+        }
+
+        if (!found) {
+            if (num < max_peers)
+                peers[num++] = {mac, ts};
+            else
+                peers[oldest] = {mac, ts};
+        }
+
+        unsigned int n = 0;
+
+        for (size_t i = 0; i < num; i++)
+            if (newest - peers[i].second < window)
+                n++;
+
+        return n;
+    }
+};
+
+// The newest counted uplink and downlink rate of a client with a rate history (by capture
+// time); the history itself is served by /phy/phy80211/by-key/:key/rate_history
+class dot11_tracked_rate_summary : public tracker_component {
+public:
+    dot11_tracked_rate_summary() :
+        tracker_component() {
+        register_fields();
+        reserve_fields(NULL);
+    }
+
+    dot11_tracked_rate_summary(int in_id) :
+        tracker_component(in_id) {
+        register_fields();
+        reserve_fields(NULL);
+    }
+
+    dot11_tracked_rate_summary(int in_id, std::shared_ptr<tracker_element_map> e) :
+        tracker_component(in_id) {
+        register_fields();
+        reserve_fields(e);
+    }
+
+    dot11_tracked_rate_summary(const dot11_tracked_rate_summary *p) :
+        tracker_component{p} {
+        __ImportField(uplink_kbps, p);
+        __ImportField(uplink_mode, p);
+        __ImportField(uplink_mcs, p);
+        __ImportField(uplink_nss, p);
+        __ImportField(uplink_bw_mhz, p);
+        __ImportField(downlink_kbps, p);
+        __ImportField(downlink_mode, p);
+        __ImportField(downlink_mcs, p);
+        __ImportField(downlink_nss, p);
+        __ImportField(downlink_bw_mhz, p);
+
+        reserve_fields(nullptr);
+    }
+
+    virtual uint32_t get_signature() const override {
+        return adler32_checksum("dot11_tracked_rate_summary");
+    }
+
+    virtual std::shared_ptr<tracker_element> clone_type() noexcept override {
+        using this_t = typename std::remove_pointer<decltype(this)>::type;
+        auto r = std::make_shared<this_t>(this);
+        r->set_id(this->get_id());
+        return r;
+    }
+
+    // Only the fields that changed, checked against a local copy so an unchanged rate doesn't
+    // touch the tracked elements
+    void set_rate(dot11_rate_dir dir, const dot11_phy_rate& r) {
+        if (dir == dot11_rate_dir::uplink) {
+            set_changed(last_uplink, r, uplink_kbps, uplink_mode, uplink_mcs, uplink_nss, uplink_bw_mhz);
+        } else if (dir == dot11_rate_dir::downlink) {
+            set_changed(last_downlink, r, downlink_kbps, downlink_mode, downlink_mcs, downlink_nss,
+                    downlink_bw_mhz);
+        }
+    }
+
+    // Not copied by clones; holds the client's cap slot until the device is removed or the
+    // cap frees it (take_state), keeping the newest rates above.  Under the device lock.
+    dot11_rate_state *get_state() const { return state.get(); }
+    void set_state(std::unique_ptr<dot11_rate_state> s) { state = std::move(s); }
+    std::unique_ptr<dot11_rate_state> take_state() { return std::move(state); }
+
+protected:
+    virtual void register_fields() override {
+        constexpr auto modes = "0 none, 1 legacy, 2 HT, 3 VHT, 4 HE, 5 EHT, 6 S1G";
+
+        register_field("dot11.rate_summary.uplink_kbps",
+                "PHY rate (kbps) of the newest counted data frame sent by the client", &uplink_kbps);
+        register_field("dot11.rate_summary.uplink_mode",
+                fmt::format("PHY of the newest counted data frame sent by the client: {}", modes), &uplink_mode);
+        register_field("dot11.rate_summary.uplink_mcs",
+                "MCS of the newest counted data frame sent by the client", &uplink_mcs);
+        register_field("dot11.rate_summary.uplink_nss",
+                "spatial streams of the newest counted data frame sent by the client", &uplink_nss);
+        register_field("dot11.rate_summary.uplink_bw_mhz",
+                "channel width (MHz) of the newest counted data frame sent by the client, 0 unknown",
+                &uplink_bw_mhz);
+        register_field("dot11.rate_summary.downlink_kbps",
+                "PHY rate (kbps) of the newest counted data frame sent to the client", &downlink_kbps);
+        register_field("dot11.rate_summary.downlink_mode",
+                fmt::format("PHY of the newest counted data frame sent to the client: {}", modes), &downlink_mode);
+        register_field("dot11.rate_summary.downlink_mcs",
+                "MCS of the newest counted data frame sent to the client", &downlink_mcs);
+        register_field("dot11.rate_summary.downlink_nss",
+                "spatial streams of the newest counted data frame sent to the client", &downlink_nss);
+        register_field("dot11.rate_summary.downlink_bw_mhz",
+                "channel width (MHz) of the newest counted data frame sent to the client, 0 unknown",
+                &downlink_bw_mhz);
+    }
+
+    static void set_changed(dot11_phy_rate& last, const dot11_phy_rate& r,
+            const std::shared_ptr<tracker_element_uint32>& kbps,
+            const std::shared_ptr<tracker_element_uint8>& mode,
+            const std::shared_ptr<tracker_element_uint8>& mcs,
+            const std::shared_ptr<tracker_element_uint8>& nss,
+            const std::shared_ptr<tracker_element_uint16>& bw_mhz) {
+        if (r.rate_kbps != last.rate_kbps)
+            kbps->set(r.rate_kbps);
+        if (r.mode != last.mode)
+            mode->set(static_cast<uint8_t>(r.mode));
+        if (r.mcs != last.mcs)
+            mcs->set(r.mcs);
+        if (r.nss != last.nss)
+            nss->set(r.nss);
+        if (r.bw_mhz != last.bw_mhz)
+            bw_mhz->set(r.bw_mhz);
+        last = r;
+    }
+
+    // What the tracked fields hold; they start at 0, as an all-zero rate does
+    dot11_phy_rate last_uplink{};
+    dot11_phy_rate last_downlink{};
+    std::unique_ptr<dot11_rate_state> state;
+
+    std::shared_ptr<tracker_element_uint32> uplink_kbps;
+    std::shared_ptr<tracker_element_uint8> uplink_mode;
+    std::shared_ptr<tracker_element_uint8> uplink_mcs;
+    std::shared_ptr<tracker_element_uint8> uplink_nss;
+    std::shared_ptr<tracker_element_uint16> uplink_bw_mhz;
+    std::shared_ptr<tracker_element_uint32> downlink_kbps;
+    std::shared_ptr<tracker_element_uint8> downlink_mode;
+    std::shared_ptr<tracker_element_uint8> downlink_mcs;
+    std::shared_ptr<tracker_element_uint8> downlink_nss;
+    std::shared_ptr<tracker_element_uint16> downlink_bw_mhz;
 };
 
 // Bitset of top-level device types for easy sorting/browsing
@@ -1228,6 +1470,20 @@ protected:
 #define DOT11_DEVICE_TYPE_INFERRED_WIRED    (1 << 7)
 // Device has responded to probes, looking like an AP
 #define DOT11_DEVICE_TYPE_PROBE_AP          (1 << 8)
+// Advertised in the multiple BSSID element of another AP's beacons or probe responses
+#define DOT11_DEVICE_TYPE_MBSSID            (1 << 9)
+// Sent 802.11 frames outside the context of a BSS (OCB, 802.11p / ITS-G5)
+#define DOT11_DEVICE_TYPE_OCB               (1 << 10)
+// Sent its own GeoNetworking packets over OCB (an ITS-G5 station; its.device)
+#define DOT11_DEVICE_TYPE_ITS               (1 << 11)
+
+// A BSS advertised in a transmitting AP's multiple BSSID element, with the checksum of
+// the IE tags it ends up with
+struct dot11_mbssid_hosted {
+    mac_addr bssid;
+    uint8_t index;
+    uint32_t ietag_csum;
+};
 
 // The last beacon or probe response of a BSSID without a channel switch announcement, to
 // compare the TSF of announcements with
@@ -1258,6 +1514,191 @@ struct dot11_csa_state {
     static constexpr size_t recent_max = 4;
     std::array<std::pair<uint64_t, int>, recent_max> recent{};
     size_t recent_pos = 0;
+};
+
+// SSIDs recently left out of a full advertised or responded list, so a device cycling through
+// more names than the list holds doesn't have each frame handled as a new SSID again.  Fixed
+// size, the oldest is replaced; allocated with the first SSID left out.
+struct dot11_dropped_ssids {
+    static constexpr size_t max_hashes = 1024;
+
+    std::array<uint32_t, max_hashes> hashes{};
+    size_t num = 0;
+    size_t pos = 0;
+
+    bool contains(uint32_t h) const {
+        for (size_t i = 0; i < num; i++)
+            if (hashes[i] == h)
+                return true;
+        return false;
+    }
+
+    void add(uint32_t h) {
+        hashes[pos] = h;
+        pos = (pos + 1) % max_hashes;
+        if (num < max_hashes)
+            num++;
+    }
+};
+
+// Karma / mana detection for a BSSID; added with the first SSID it answers probes for, or
+// sends only unicast beacons for, without broadcast-beaconing it, or with the second SSID it
+// broadcast-beacons.  The counts are within dot11.karma.window of the newest frame counted.
+class dot11_tracked_karma : public tracker_component {
+public:
+    dot11_tracked_karma() :
+        tracker_component() {
+        register_fields();
+        reserve_fields(nullptr);
+    }
+
+    dot11_tracked_karma(int in_id) :
+        tracker_component(in_id) {
+        register_fields();
+        reserve_fields(nullptr);
+    }
+
+    dot11_tracked_karma(int in_id, std::shared_ptr<tracker_element_map> e) :
+        tracker_component(in_id) {
+        register_fields();
+        reserve_fields(e);
+    }
+
+    dot11_tracked_karma(const dot11_tracked_karma *p) :
+        tracker_component{p} {
+        __ImportField(unbeaconed_ssids, p);
+        __ImportField(probe_matched_ssids, p);
+        __ImportField(directed_beacons, p);
+        __ImportField(pool_ssids, p);
+        __ImportField(answered_pool_ssids, p);
+        __ImportField(pool_current, p);
+        __ImportField(pool_estimated, p);
+        __ImportField(flood_ssids, p);
+        __ImportField(counts_until, p);
+        __ImportField(first_time, p);
+        __ImportField(last_time, p);
+        __ImportField(suspect, p);
+        __ImportField(reason, p);
+        __ImportField(seq_stream_bssids, p);
+        __ImportField(seq_stream_id, p);
+
+        reserve_fields(nullptr);
+    }
+
+    virtual uint32_t get_signature() const override {
+        return adler32_checksum("dot11_tracked_karma");
+    }
+
+    virtual std::shared_ptr<tracker_element> clone_type() noexcept override {
+        using this_t = typename std::remove_pointer<decltype(this)>::type;
+        auto r = std::make_shared<this_t>(this);
+        r->set_id(this->get_id());
+        return r;
+    }
+
+    __Proxy(unbeaconed_ssids, uint32_t, unsigned int, unsigned int, unbeaconed_ssids);
+    __Proxy(probe_matched_ssids, uint32_t, unsigned int, unsigned int, probe_matched_ssids);
+    __Proxy(directed_beacons, uint32_t, unsigned int, unsigned int, directed_beacons);
+    __Proxy(pool_ssids, uint32_t, unsigned int, unsigned int, pool_ssids);
+    __Proxy(answered_pool_ssids, uint32_t, unsigned int, unsigned int, answered_pool_ssids);
+    __Proxy(pool_current, uint8_t, bool, bool, pool_current);
+    __Proxy(pool_estimated, uint8_t, bool, bool, pool_estimated);
+    __Proxy(flood_ssids, uint32_t, unsigned int, unsigned int, flood_ssids);
+    __Proxy(counts_until, uint64_t, uint64_t, uint64_t, counts_until);
+    __Proxy(first_time, uint64_t, time_t, time_t, first_time);
+    __Proxy(last_time, uint64_t, time_t, time_t, last_time);
+    __Proxy(suspect, uint8_t, bool, bool, suspect);
+    __Proxy(reason, uint8_t, uint8_t, uint8_t, reason);
+    __Proxy(seq_stream_bssids, uint32_t, unsigned int, unsigned int, seq_stream_bssids);
+    __Proxy(seq_stream_id, uint64_t, uint64_t, uint64_t, seq_stream_id);
+
+    // Not serialized
+    dot11_karma::state state;
+
+protected:
+    virtual void register_fields() override {
+        register_field("dot11.karma.unbeaconed_ssids",
+                "SSIDs this BSSID answered probes for, or sent only unicast beacons for, without "
+                "broadcast-beaconing them", &unbeaconed_ssids);
+        register_field("dot11.karma.probe_matched_ssids",
+                "unbeaconed SSIDs a client probed for near the time of the response",
+                &probe_matched_ssids);
+        register_field("dot11.karma.directed_beacons",
+                "unbeaconed SSIDs seen in unicast beacons", &directed_beacons);
+        register_field("dot11.karma.pool_ssids",
+                "different SSIDs this BSSID broadcast-beaconed within dot11.karma.window, once "
+                "it beaconed more than one; about this many, estimated from a sample, when "
+                "pool_estimated is set.  An SSID counts once beaconed twice within the window, "
+                "so a slower pool (below the flood rate) isn't counted, and a pool mixed with "
+                "random one-off SSIDs can stay under dot11.karma.min_pool; once the pool is "
+                "sampled, a long run of one-off SSIDs below the flood rate can hide a later "
+                "flood (flood_ssids); capture times aren't corrected for sensor clock skew",
+                &pool_ssids);
+        register_field("dot11.karma.answered_pool_ssids",
+                "SSIDs this BSSID answered probes for and also broadcast-beacons, counted while "
+                "it beacons more than one", &answered_pool_ssids);
+        register_field("dot11.karma.pool_current",
+                "the BSSID beacons a pool now: pool_ssids reaches dot11.karma.min_pool, or a "
+                "beacon flood within dot11.karma.window; as of counts_until", &pool_current);
+        register_field("dot11.karma.pool_estimated",
+                "pool_ssids is an estimate from a sample of a pool too big for the SSID list",
+                &pool_estimated);
+        register_field("dot11.karma.flood_ssids",
+                "the most new broadcast SSIDs within 5 seconds, estimated from a sample once the "
+                "pool is sampled, while a beacon flood is within dot11.karma.window; 0 otherwise.  "
+                "Estimated, it can count a stream of one-off SSIDs somewhat below the flood rate "
+                "as a flood, and a long run of one-offs below the flood rate can hide a later one; "
+                "heavy SSID corruption from a source without FCS checks can look like a flood",
+                &flood_ssids);
+        register_field("dot11.karma.counts_until",
+                "capture time the counts hold until, the newest frame counted at their last "
+                "update plus dot11.karma.window (a pool's are updated while it beacons); past "
+                "it, the BSSID no longer has them",
+                &counts_until);
+        register_field("dot11.karma.first_time",
+                "capture time of the first unbeaconed SSID, or of the pool growing (clamped "
+                "to 1970-2100)", &first_time);
+        register_field("dot11.karma.last_time",
+                "capture time of the last unbeaconed SSID, or of the pool growing (clamped to "
+                "1970-2100)", &last_time);
+        register_field("dot11.karma.suspect",
+                "the BSSID answered for enough networks it doesn't advertise, beaconed enough "
+                "different networks, or beaconed with one sequence number counter shared by "
+                "enough other BSSIDs, to suggest a karma or mana impersonation attack", &suspect);
+        register_field("dot11.karma.reason",
+                "why the BSSID is suspect, bits: 1 answers for networks it doesn't advertise, 2 "
+                "a beaconed pool of networks (3 both), 4 one of many BSSIDs beaconing with one "
+                "shared sequence number counter (one radio posing as a pool of access points)",
+                &reason);
+        register_field("dot11.karma.seq_stream_bssids",
+                "BSSIDs found sharing this BSSID's sequence number counter, this one included, "
+                "when it was flagged for it (reason 4) on the counter seq_stream_id names; 0 "
+                "otherwise", &seq_stream_bssids);
+        register_field("dot11.karma.seq_stream_id",
+                "opaque id of the shared sequence number counter this BSSID was last flagged on "
+                "(reason 4): BSSIDs with the same id are one radio's pool.  Unique within a "
+                "server run, below 2^53, not derived from any address; a pool found again within "
+                "10 minutes after its counter was lost keeps its id when most of the BSSIDs it "
+                "is found with carried it (BSSIDs of another pool never come to carry it), else "
+                "it gets a new id which its BSSIDs take as they are flagged again; 0 otherwise",
+                &seq_stream_id);
+    }
+
+    std::shared_ptr<tracker_element_uint32> unbeaconed_ssids;
+    std::shared_ptr<tracker_element_uint32> probe_matched_ssids;
+    std::shared_ptr<tracker_element_uint32> directed_beacons;
+    std::shared_ptr<tracker_element_uint32> pool_ssids;
+    std::shared_ptr<tracker_element_uint32> answered_pool_ssids;
+    std::shared_ptr<tracker_element_uint8> pool_current;
+    std::shared_ptr<tracker_element_uint8> pool_estimated;
+    std::shared_ptr<tracker_element_uint32> flood_ssids;
+    std::shared_ptr<tracker_element_uint64> counts_until;
+    std::shared_ptr<tracker_element_uint64> first_time;
+    std::shared_ptr<tracker_element_uint64> last_time;
+    std::shared_ptr<tracker_element_uint8> suspect;
+    std::shared_ptr<tracker_element_uint8> reason;
+    std::shared_ptr<tracker_element_uint32> seq_stream_bssids;
+    std::shared_ptr<tracker_element_uint64> seq_stream_id;
 };
 
 // Dot11 device
@@ -1346,7 +1787,6 @@ public:
             __ImportField(client_disconnects, p);
             __ImportField(client_disconnects_last, p);
 
-            // __ImportField(last_sequence, p);
             __ImportField(bss_timestamp, p);
 
             __ImportField(num_fragments, p);
@@ -1356,6 +1796,13 @@ public:
             __ImportField(datasize_retry, p);
 
             __ImportId(last_bssid_id, p);
+            __ImportId(randomized_mac_id, p);
+            __ImportId(alias_group_id, p);
+            __ImportId(alias_method_id, p);
+
+            __ImportId(mbssid_transmitter_id, p);
+            __ImportId(mbssid_index_id, p);
+            __ImportId(mbssid_max_bssids_id, p);
 
             __ImportField(last_beacon_timestamp, p);
 
@@ -1388,6 +1835,13 @@ public:
             __ImportId(last_beaconed_ssid_record_id, p);
             __ImportId(last_probed_ssid_record_id, p);
 
+            __ImportId(ctrl_activity_id, p);
+            __ImportId(ctrl_only_stations_id, p);
+            __ImportId(ctrl_only_stations_last_id, p);
+
+            __ImportId(karma_id, p);
+            __ImportId(rate_summary_id, p);
+
             reserve_fields(nullptr);
         }
 
@@ -1404,9 +1858,11 @@ public:
     }
 
     static void attach_base_parent(std::shared_ptr<dot11_tracked_device> self,
-            std::shared_ptr<kis_tracked_device_base> parent) {
-        parent->insert(self);
-    }
+            std::shared_ptr<kis_tracked_device_base> parent);
+
+    // Flags a client with a locally administered (randomized) address, and clears the
+    // flag once the device acts as an AP; APs aren't flagged.  Caller holds the device lock.
+    void update_randomized_mac(kis_tracked_device_base& base);
 
     __Proxy(type_set, uint64_t, uint64_t, uint64_t, type_set);
     __ProxyBitset(type_set, uint64_t, type_set);
@@ -1414,7 +1870,9 @@ public:
     __ProxyDynamicTrackable(client_map, tracker_element_mac_map, client_map, client_map_id);
 
     std::shared_ptr<dot11_client> new_client() {
-        return std::make_shared<dot11_client>(client_map_entry_id);
+        // Clone the registered builder so each new client gets independent fields
+        // without registering its location and IP field trees again.
+        return Globalreg::globalreg->entrytracker->get_shared_instance_as<dot11_client>(client_map_entry_id);
     }
     __Proxy(num_client_aps, uint64_t, uint64_t, uint64_t, num_client_aps);
 
@@ -1422,7 +1880,8 @@ public:
             advertised_ssid_map_id, {advertised_ssid_map->set_as_vector(true);});
 
     std::shared_ptr<dot11_advertised_ssid> new_advertised_ssid() {
-        return std::make_shared<dot11_advertised_ssid>(advertised_ssid_map_entry_id);
+        return Globalreg::globalreg->entrytracker->get_shared_instance_as<dot11_advertised_ssid>(
+                advertised_ssid_map_entry_id);
     }
 
     __Proxy(num_advertised_ssids, uint64_t, uint64_t, uint64_t, num_advertised_ssids);
@@ -1431,7 +1890,8 @@ public:
             responded_ssid_map_id, {responded_ssid_map->set_as_vector(true);});
 
     std::shared_ptr<dot11_advertised_ssid> new_responded_ssid() {
-        return std::make_shared<dot11_advertised_ssid>(responded_ssid_map_entry_id);
+        return Globalreg::globalreg->entrytracker->get_shared_instance_as<dot11_advertised_ssid>(
+                responded_ssid_map_entry_id);
     }
 
     __Proxy(num_responded_ssids, uint64_t, uint64_t, uint64_t, num_responded_ssids);
@@ -1440,7 +1900,8 @@ public:
             probed_ssid_map_id, {probed_ssid_map->set_as_vector(true);});
 
     std::shared_ptr<dot11_probed_ssid> new_probed_ssid() {
-        return std::make_shared<dot11_probed_ssid>(probed_ssid_map_entry_id);
+        return Globalreg::globalreg->entrytracker->get_shared_instance_as<dot11_probed_ssid>(
+                probed_ssid_map_entry_id);
     }
 
     __Proxy(num_probed_ssids, uint64_t, uint64_t, uint64_t, num_probed_ssids);
@@ -1455,10 +1916,16 @@ public:
 
     __Proxy(client_disconnects_last, uint64_t, uint64_t, uint64_t, client_disconnects_last);
 
-    // __Proxy(last_sequence, uint64_t, uint64_t, uint64_t, last_sequence);
     __Proxy(bss_timestamp, uint64_t, uint64_t, uint64_t, bss_timestamp);
     time_t last_bss_invalid;
     unsigned int bss_invalid_count;
+
+    // The role this BSSID's own frames last showed, for ADHOCCONFLICT
+    dot11_adhoc_conflict::role adhoc_conflict_role = dot11_adhoc_conflict::role::none;
+
+    // The peer basic type bit came only from an IBSS role (beacon, scan report or IBSS data naming
+    // the BSSID), and the AP's own beacons undo it
+    bool ibss_peer = false;
 
     __Proxy(num_fragments, uint64_t, uint64_t, uint64_t, num_fragments);
     __ProxyIncDec(num_fragments, uint64_t, uint64_t, num_fragments);
@@ -1474,8 +1941,23 @@ public:
 
     __ProxyDynamic(last_bssid, mac_addr, mac_addr, mac_addr, last_bssid, last_bssid_id);
 
+    // Only present on devices with a locally administered address
+    __ProxyDynamic(randomized_mac, uint8_t, bool, bool, randomized_mac, randomized_mac_id);
+
+    // Set when dot11.link.randomized links this address to others of the same device
+    __ProxyDynamic(alias_group, std::string, std::string, std::string, alias_group, alias_group_id);
+    __ProxyDynamic(alias_method, std::string, std::string, std::string, alias_method, alias_method_id);
+
     __Proxy(last_beacon_timestamp, uint64_t, time_t,
             time_t, last_beacon_timestamp);
+
+    // Only present on BSSs advertised by another AP's multiple BSSID element
+    __ProxyDynamic(mbssid_transmitter, mac_addr, mac_addr, mac_addr, mbssid_transmitter,
+            mbssid_transmitter_id);
+    __ProxyDynamic(mbssid_index, uint8_t, uint8_t, uint8_t, mbssid_index, mbssid_index_id);
+    // Only present on APs advertising other BSSs
+    __ProxyDynamic(mbssid_max_bssids, uint16_t, uint16_t, uint16_t, mbssid_max_bssids,
+            mbssid_max_bssids_id);
 
     __Proxy(wps_m3_count, uint64_t, uint64_t, uint64_t, wps_m3_count);
     __ProxyIncDec(wps_m3_count, uint64_t, uint64_t, wps_m3_count);
@@ -1500,6 +1982,28 @@ public:
     void set_last_adv_ie_csum(uint32_t csum) { last_adv_ie_csum = csum; }
     dot11_beacon_ref& beacon_ref() { return beacon_ref_; }
 
+    // Hosted BSSs of each recent multiple BSSID content (EMA APs rotate profiles across
+    // beacons), keyed by a checksum of the content and the transmitter's own IE tags;
+    // caller holds the device lock
+    static constexpr size_t mbssid_cache_max = 8;
+    std::vector<std::pair<uint32_t, std::vector<dot11_mbssid_hosted>>>& mbssid_cache() {
+        return mbssid_cache_;
+    }
+    uint32_t mbssid_alerted_key = 0;
+
+    // SSIDs left out of a full list or evicted from it; caller holds the device lock
+    bool ssid_recently_dropped(uint32_t hash) const {
+        return dropped_ssids_ != nullptr && dropped_ssids_->contains(hash);
+    }
+    void ssid_dropped(uint32_t hash) {
+        if (dropped_ssids_ == nullptr)
+            dropped_ssids_ = std::make_unique<dot11_dropped_ssids>();
+        dropped_ssids_->add(hash);
+    }
+    // Alert headers raised for this AP by its last full IE parse, which its hosted BSSs
+    // inherit and don't raise again
+    std::vector<std::string> mbssid_tx_alerts;
+
     // Allocated with the first channel switch announcement of the BSSID
     dot11_csa_state& csa_state() {
         if (csa_state_ == nullptr)
@@ -1507,11 +2011,64 @@ public:
         return *csa_state_;
     }
     dot11_csa_state *csa_state_if_any() { return csa_state_.get(); }
+
+    __ProxyDynamicTrackable(ctrl_activity, dot11_tracked_ctrl, ctrl_activity, ctrl_activity_id);
+
+    // Records a control-only peer of the BSSID and updates its count; the list is allocated
+    // with the first one.  Caller holds the device lock.
+    void ctrl_peer_seen(const mac_addr& mac, time_t ts) {
+        if (ctrl_peers_ == nullptr)
+            ctrl_peers_ = std::make_unique<dot11_ctrl_peers>();
+        set_ctrl_only_stations(ctrl_peers_->seen(mac, ts));
+        set_ctrl_only_stations_last(ctrl_peers_->newest);
+    }
+    __ProxyDynamic(ctrl_only_stations, uint32_t, unsigned int, unsigned int, ctrl_only_stations,
+            ctrl_only_stations_id);
+    __ProxyDynamic(ctrl_only_stations_last, uint64_t, time_t, time_t, ctrl_only_stations_last,
+            ctrl_only_stations_last_id);
+
+    // Karma detection state, allocated with the first unbeaconed SSID; caller holds the
+    // device lock
+    __ProxyDynamicTrackable(karma, dot11_tracked_karma, karma, karma_id);
+
+    // Rate history of a client and its summary, allocated together with the first rated HT
+    // or later data frame (dot11.rate_history.enabled=true); caller holds the device lock
+    __ProxyDynamicTrackable(rate_summary, dot11_tracked_rate_summary, rate_summary, rate_summary_id);
+    dot11_tracked_rate_summary *rate_summary_if_any() const { return rate_summary.get(); }
+
     std::shared_ptr<dot11_advertised_ssid> get_last_adv_ssid() {
         return last_adv_ssid;
     }
     void set_last_adv_ssid(std::shared_ptr<dot11_advertised_ssid> adv_ssid) {
         last_adv_ssid = adv_ssid;
+    }
+
+    // Probe responses cache their tags apart from beacons, so an AP sending both with the same
+    // tags is parsed once for each
+    uint32_t get_last_resp_ie_csum() { return last_resp_ie_csum; }
+    void set_last_resp_ie_csum(uint32_t csum) { last_resp_ie_csum = csum; }
+
+    // Where the device channel came from (phy_80211_channel.h); under the device lock
+    const dot11_channel::memo& get_channel_memo() const { return channel_memo; }
+    void set_channel_memo(const dot11_channel::memo& m) { channel_memo = m; }
+    std::shared_ptr<dot11_advertised_ssid> get_last_resp_ssid() {
+        return last_resp_ssid;
+    }
+    void set_last_resp_ssid(std::shared_ptr<dot11_advertised_ssid> resp_ssid) {
+        last_resp_ssid = resp_ssid;
+    }
+
+    // Forgets the cached tags of an SSID being removed
+    void forget_cached_ssid(const dot11_advertised_ssid *ssid) {
+        if (last_adv_ssid.get() == ssid) {
+            last_adv_ssid = nullptr;
+            last_adv_ie_csum = 0;
+        }
+
+        if (last_resp_ssid.get() == ssid) {
+            last_resp_ssid = nullptr;
+            last_resp_ie_csum = 0;
+        }
     }
 
     // Serializers share the device lock, so the maps can't change and concurrent serializers
@@ -1649,7 +2206,6 @@ protected:
                 "client disconnects last message",
                 &client_disconnects_last);
 
-        // register_field("dot11.device.last_sequence", "last sequence number", &last_sequence);
         register_field("dot11.device.bss_timestamp", "last BSS timestamp", &bss_timestamp);
 
         register_field("dot11.device.num_fragments", "number of fragmented packets", &num_fragments);
@@ -1661,9 +2217,30 @@ protected:
         last_bssid_id =
             register_dynamic_field("dot11.device.last_bssid", "last BSSID", &last_bssid);
 
+        randomized_mac_id =
+            register_dynamic_field("dot11.device.randomized_mac",
+                    "locally administered MAC address, usually randomized for privacy", &randomized_mac);
+        alias_group_id =
+            register_dynamic_field("dot11.device.alias_group",
+                    "key of the first device in a chain of randomized addresses linked as one device",
+                    &alias_group);
+        alias_method_id =
+            register_dynamic_field("dot11.device.alias_method",
+                    "how this address was linked to the previous one (sequence, timing)", &alias_method);
+
         register_field("dot11.device.last_beacon_timestamp",
                 "unix timestamp of last beacon frame",
                 &last_beacon_timestamp);
+
+        mbssid_transmitter_id =
+            register_dynamic_field("dot11.device.mbssid_transmitter",
+                    "AP advertising this BSS in its multiple BSSID element", &mbssid_transmitter);
+        mbssid_index_id =
+            register_dynamic_field("dot11.device.mbssid_index",
+                    "index of this BSS in the multiple BSSID set", &mbssid_index);
+        mbssid_max_bssids_id =
+            register_dynamic_field("dot11.device.mbssid_max_bssids",
+                    "size of the multiple BSSID set this AP advertises", &mbssid_max_bssids);
 
         register_field("dot11.device.wps_m3_count", "WPS M3 message count", &wps_m3_count);
         register_field("dot11.device.wps_m3_last", "WPS M3 last message", &wps_m3_last);
@@ -1723,6 +2300,29 @@ protected:
         last_probed_ssid_record_id =
             register_dynamic_field("dot11.device.last_probed_ssid_record",
                     "last probed ssid, complete record", &last_probed_ssid_record);
+
+        ctrl_activity_id =
+            register_dynamic_field("dot11.device.ctrl_activity",
+                    "control frames naming the device", &ctrl_activity);
+        ctrl_only_stations_id =
+            register_dynamic_field("dot11.device.ctrl_only_stations",
+                    "stations of this BSS seen only in control frames with the AP, within 5 "
+                    "minutes (capture time) of the newest one; likely clients whose own frames "
+                    "the capture can't decode",
+                    &ctrl_only_stations);
+        ctrl_only_stations_last_id =
+            register_dynamic_field("dot11.device.ctrl_only_stations_last",
+                    "capture time of the newest station seen only in control frames with the AP",
+                    &ctrl_only_stations_last);
+
+        karma_id =
+            register_dynamic_field("dot11.device.karma",
+                    "karma / mana access point detection", &karma);
+
+        rate_summary_id =
+            register_dynamic_field("dot11.device.rate_summary",
+                    "newest PHY rates of the client's data frames, with dot11.rate_history.enabled on",
+                    &rate_summary);
     }
 
     virtual void reserve_fields(std::shared_ptr<tracker_element_map> e) override {
@@ -1794,7 +2394,7 @@ protected:
 
     // Do we need to snap the next beacon because we're trying to add a beacon
     // record to eapol or pmkid?
-    std::atomic<bool> snapshot_next_beacon;
+    std::atomic<bool> snapshot_next_beacon{false};
 
     std::shared_ptr<tracker_element_uint64> type_set;
 
@@ -1826,12 +2426,27 @@ protected:
     std::shared_ptr<tracker_element_uint64> client_disconnects_last;
 
 	uint16_t csa_count;
+    // The advertised or responded SSID list reached dot11.ssids.max_per_device and dropped an
+    // SSID; new SSIDs are no longer announced, since a device cycling through more names
+    // than the list holds would announce every one again
+    bool ssids_trimmed = false;
+    // Directed (unicast) beacons counted for this BSSID, and DOT11DIRECTEDBEACON raised;
+    // here they fill padding before last_csa_time
+    uint16_t directed_beacons_ = 0;
+    bool directed_beacon_alerted_ = false;
+    // Beacons and probe responses that name this OCB station as their BSSID but that it didn't
+    // send (kis_80211_phy::handle_named_ocb_ssid): the IE checksum last judged, so a repeated
+    // frame isn't parsed and alerted on again, and whether BCMWPS was raised; not exported
+    bool named_ocb_bcmwps_alerted = false;
+    uint32_t named_ocb_ie_csum = 0;
 	time_t last_csa_time;
 
     dot11_beacon_ref beacon_ref_;
     std::unique_ptr<dot11_csa_state> csa_state_;
+    std::unique_ptr<dot11_dropped_ssids> dropped_ssids_;
 
-    // std::shared_ptr<tracker_element_uint64> last_sequence;
+    std::vector<std::pair<uint32_t, std::vector<dot11_mbssid_hosted>>> mbssid_cache_;
+
     std::shared_ptr<tracker_element_uint64> bss_timestamp;
 
     std::shared_ptr<tracker_element_uint64> num_fragments;
@@ -1843,7 +2458,21 @@ protected:
     std::shared_ptr<tracker_element_mac_addr> last_bssid;
     uint16_t last_bssid_id;
 
+    std::shared_ptr<tracker_element_uint8> randomized_mac;
+    uint16_t randomized_mac_id;
+    std::shared_ptr<tracker_element_string> alias_group;
+    uint16_t alias_group_id;
+    std::shared_ptr<tracker_element_string> alias_method;
+    uint16_t alias_method_id;
+
     std::shared_ptr<tracker_element_uint64> last_beacon_timestamp;
+
+    std::shared_ptr<tracker_element_mac_addr> mbssid_transmitter;
+    uint16_t mbssid_transmitter_id;
+    std::shared_ptr<tracker_element_uint8> mbssid_index;
+    uint16_t mbssid_index_id;
+    std::shared_ptr<tracker_element_uint16> mbssid_max_bssids;
+    uint16_t mbssid_max_bssids_id;
 
     std::shared_ptr<tracker_element_uint64> wps_m3_count;
     std::shared_ptr<tracker_element_uint64> wps_m3_last;
@@ -1867,7 +2496,10 @@ protected:
 
     // Un-exposed internal tracking options
     uint32_t last_adv_ie_csum;
+    uint32_t last_resp_ie_csum = 0;
+    dot11_channel::memo channel_memo;
     std::shared_ptr<dot11_advertised_ssid> last_adv_ssid;
+    std::shared_ptr<dot11_advertised_ssid> last_resp_ssid;
 
     // Advertised in association requests but device-centric
     std::shared_ptr<tracker_element_uint8> min_tx_power;
@@ -1891,6 +2523,27 @@ protected:
 
     uint16_t last_probed_ssid_record_id;
     std::shared_ptr<tracker_element_alias> last_probed_ssid_record;
+
+    std::shared_ptr<dot11_tracked_ctrl> ctrl_activity;
+    uint16_t ctrl_activity_id;
+
+    std::unique_ptr<dot11_ctrl_peers> ctrl_peers_;
+    std::shared_ptr<tracker_element_uint32> ctrl_only_stations;
+    uint16_t ctrl_only_stations_id;
+    std::shared_ptr<tracker_element_uint64> ctrl_only_stations_last;
+    uint16_t ctrl_only_stations_last_id;
+    uint16_t karma_id;
+    // Next to the other ids, in their padding
+    uint16_t rate_summary_id = 0;
+
+    std::shared_ptr<dot11_tracked_karma> karma;
+
+    std::shared_ptr<dot11_tracked_rate_summary> rate_summary;
+
+    // What the BSS advertises (dot11_ids::bss_flag), from its last uncut beacon or probe response
+    // with a clean element walk (dot11_ids::next_bss_profile); kis_80211_phy::update_bss_profile
+    // sets it under the device lock
+    uint16_t bss_sec = 0;
 };
 
 #endif

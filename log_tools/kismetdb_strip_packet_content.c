@@ -36,6 +36,42 @@
 
 #include "getopt.h"
 
+/* The result of PRAGMA journal_mode=DELETE: true once the log is in rollback mode */
+static int journal_delete_cb(void *aux, int argc, char **data, char **cols) {
+    (void) cols;
+    *(bool *) aux = argc == 1 && data[0] != NULL && strcmp(data[0], "delete") == 0;
+    return 0;
+}
+
+/* The first -journal, -wal or -shm already next to path, in *found (to be freed); sqlite
+ * would replay a -journal or -wal into the copy made at path */
+static bool side_file_present(const char *path, char **found) {
+    static const char *suffixes[] = { "-journal", "-wal", "-shm" };
+    const size_t len = strlen(path) + sizeof("-journal");
+    struct stat st;
+    size_t i;
+
+    for (i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        char *p = malloc(len);
+
+        if (p == NULL) {
+            fprintf(stderr, "ERROR:  Out of memory\n");
+            exit(1);
+        }
+
+        snprintf(p, len, "%s%s", path, suffixes[i]);
+
+        if (lstat(p, &st) == 0) {
+            *found = p;
+            return true;
+        }
+
+        free(p);
+    }
+
+    return false;
+}
+
 void print_help(char *argv) {
     printf("Kismet packet content strip tool.\n");
     printf("A simple tool for stripping the packet data from a KismetDB log file.\n");
@@ -60,9 +96,10 @@ int main(int argc, char *argv[]) {
     optind = 0;
     opterr = 0;
 
-    char *in_fname = NULL, *out_fname = NULL;
+    char *in_fname = NULL, *out_fname = NULL, *side_fname = NULL;
     bool verbose = false;
     bool force = false;
+    bool delete_mode = false;
 
     int sql_r = 0;
     char *sql_errmsg = NULL;
@@ -117,11 +154,37 @@ int main(int argc, char *argv[]) {
         exit(1);
     }
 
+    if (side_file_present(out_fname, &side_fname)) {
+        fprintf(stderr, "ERROR:  '%s' is already next to the output file, and sqlite would "
+                "take it into the stripped log; move it aside first (--force doesn't remove "
+                "it).\n", side_fname);
+        free(side_fname);
+        exit(1);
+    }
+
     sql_r = sqlite3_open(in_fname, &db);
 
     if (sql_r) {
         fprintf(stderr, "ERROR:  Unable to open '%s': %s\n",
                 in_fname, sqlite3_errmsg(db));
+        exit(1);
+    }
+
+    /* A log still in WAL mode keeps part of its data in its -wal file, which the copy below
+     * wouldn't take; bring it all into the one file first.  A running Kismet's WAL log can't
+     * leave WAL while Kismet has it open.  Its persist log is usually locked by Kismet's open
+     * transaction, so this or the vacuum fails; in the moment after Kismet saves it isn't,
+     * and a vacuum then holds the write lock Kismet's next insert needs, which can close
+     * Kismet's log. */
+    delete_mode = false;
+    sql_r = sqlite3_exec(db, "PRAGMA journal_mode=DELETE", journal_delete_cb, &delete_mode,
+            &sql_errmsg);
+
+    if (sql_r != SQLITE_OK || !delete_mode) {
+        fprintf(stderr, "ERROR:  Unable to make '%s' a single file before copying (%s); it may "
+                "still be open in another program, such as a running Kismet\n", in_fname,
+                sql_r != SQLITE_OK && sql_errmsg != NULL ? sql_errmsg : "still in WAL mode");
+        sqlite3_close(db);
         exit(1);
     }
 

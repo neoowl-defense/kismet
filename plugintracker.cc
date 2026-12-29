@@ -36,6 +36,7 @@
 #include "plugintracker.h"
 #include "version.h"
 #include "kis_httpd_registry.h"
+#include "device_rules.h"
 
 void plugin_registration_data::activate_external_http() {
     // If we have a http proxy, instantiate and load it
@@ -77,7 +78,7 @@ plugin_tracker::plugin_tracker() :
         }
     }
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt("allowplugins") == "true") {
+    if (Globalreg::globalreg->kismet_config->fetch_opt("kismet.plugins.allow") == "true") {
         config_disable = 0;
     } else {
         config_disable = 1;
@@ -127,9 +128,9 @@ int plugin_tracker::scan_plugins() {
     }
 
     std::string config_path;
-    if ((config_path = Globalreg::globalreg->kismet_config->fetch_opt("configdir")) == "") {
+    if ((config_path = Globalreg::globalreg->kismet_config->fetch_opt("kismet.config_dir")) == "") {
         _MSG(
-            "Failed to find a 'configdir' path in the Kismet config file, "
+            "Failed to find a 'kismet.config_dir' path in the Kismet config file, "
             "ignoring local plugins.",
             MSGFLAG_INFO);
         return 0;
@@ -169,6 +170,7 @@ int plugin_tracker::scan_directory(DIR *in_dir, std::string in_path) {
 
         // Load the plugin manifest
         config_file cf;
+        cf.set_config_names(false);
 
         std::string manifest = in_path + "/" + plugfile->d_name + "/manifest.conf";
 
@@ -252,6 +254,29 @@ int plugin_tracker::scan_directory(DIR *in_dir, std::string in_path) {
             }
 
             preg->set_plugin_js(s);
+        }
+
+        if ((s = cf.fetch_opt("ui2")) != "") {
+            if (s.find(",") == std::string::npos) {
+                _MSG_ERROR("Found an invalid 'ui2=' in plugin manifest '{}', ui2= should define module,path",
+                        manifest);
+                continue;
+            }
+
+            preg->set_plugin_ui2(s);
+        }
+
+        // Device rules files, which have to be inside the plugin directory
+        for (const auto& r : cf.fetch_opt_vec("devicerules")) {
+            if (r.empty() || r[0] == '/' || r == ".." || r.find("../") == 0 ||
+                    r.find("/../") != std::string::npos ||
+                    (r.length() >= 3 && r.compare(r.length() - 3, 3, "/..") == 0)) {
+                _MSG_ERROR("Found an invalid 'devicerules=' in plugin manifest '{}', devicerules= "
+                        "should be a path inside the plugin directory", manifest);
+                continue;
+            }
+
+            preg->add_plugin_device_rules(r);
         }
 
         // Make sure we haven't already loaded another copy of the plugin
@@ -421,12 +446,35 @@ int plugin_tracker::activate_plugins() {
             }
         }
 
+        // A module for the new web UI, loaded by it in place of the old one
+        if (x->get_plugin_ui2() != "") {
+            auto ui2 = x->get_plugin_ui2();
+            auto cpos = ui2.find(",");
+
+            if (cpos == std::string::npos || cpos == 0 || cpos + 1 >= ui2.length() || ui2[cpos + 1] == '/') {
+                _MSG_ERROR("Plugin '{}' invalid ui2 module, expected module,relative path",
+                        x->get_plugin_path());
+            } else if (!httpdregistry->register_ui2_module(ui2.substr(0, cpos), ui2.substr(cpos + 1))) {
+                _MSG_ERROR("Plugin '{}' could not register its ui2 module", x->get_plugin_path());
+            }
+        }
+
+        // Alias the plugin directory before its helper can register routes against it
+        httpd->register_static_dir("/plugin/" + x->get_plugin_dirname() + "/",
+                x->get_plugin_path() + "/httpd/");
+
         // Activate external http if we have it
         x->activate_external_http();
 
-        // Alias the plugin directory
-        httpd->register_static_dir("/plugin/" + x->get_plugin_dirname() + "/",
-                x->get_plugin_path() + "/httpd/");
+        // Device rules the plugin ships, built in once every plugin is loaded
+        if (x->get_plugin_device_rules()->size() > 0) {
+            auto devicerules = Globalreg::fetch_mandatory_global_as<device_rules>();
+            auto dir = x->get_plugin_path();
+            if (dir.empty() || dir.back() != '/')
+                dir += "/";
+            for (const auto& r : *x->get_plugin_device_rules())
+                devicerules->add_plugin_rules(x->get_plugin_name(), dir, dir + r);
+        }
 
         _MSG("Plugin '" + x->get_plugin_name() + "' loaded...", MSGFLAG_INFO);
 

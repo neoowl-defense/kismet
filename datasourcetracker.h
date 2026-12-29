@@ -26,6 +26,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "globalregistry.h"
@@ -110,6 +111,11 @@ public:
     // Complete a probe - when the last one completes we're done
     void complete_probe(bool in_success, unsigned int in_transaction, std::string in_reason);
 
+    // Why the driver that owns this definition declined it, or ""
+    std::string get_decline_reason();
+    // Why a driver that found the device declined it, or ""
+    std::string get_hardware_reason();
+
     // Cancel all pending probes, ultimately calls the callback from
     // probe_sources when complete
     void cancel();
@@ -124,25 +130,23 @@ protected:
 
     std::shared_ptr<tracker_element_vector> proto_vec;
 
-    // Vector of sources which are complete and waiting for cleanup
-    std::vector<shared_datasource> complete_vec;
-
     // Vector of timer events to make sure are dead before we destruct
     std::vector<int> cancel_timer_vec;
 
     // Prototype we found
     shared_datasource_builder source_builder;
 
-    // Transaction ID
-    std::atomic<unsigned int> transaction_id;
+    // Guarded by probe_lock
+    std::string decline_reason;
+    std::string hardware_reason;
 
-    // Finish cancelling a source
-    void probe_cancel_complete(unsigned int sid);
+    // Transaction ID
+    std::atomic<unsigned int> transaction_id{0};
 
     std::string definition;
 
     std::function<void (unsigned long, shared_datasource_builder)> probe_cb;
-    std::atomic<bool> cancelled;
+    std::atomic<bool> cancelled{false};
 
     unsigned long probe_id;
 };
@@ -160,7 +164,8 @@ typedef std::shared_ptr<datasource_tracker_source_probe> shared_dst_source_probe
 //
 // IPC sources spawned concurrently, and results aggregated.
 //
-// List requests cancelled after 5 seconds
+// List requests end after kismet.sources.list_timeout seconds (default 10), answering
+// with whatever listers have reported
 class datasource_tracker_source_list : public std::enable_shared_from_this<datasource_tracker_source_list> {
 public:
     datasource_tracker_source_list(std::shared_ptr<tracker_element_vector> in_protovec);
@@ -185,26 +190,21 @@ protected:
 
     std::shared_ptr<tracker_element_vector> proto_vec;
 
-    // Vector of sources we're still waiting to return from listing
-    std::vector<shared_datasource> list_vec;
-
-    // Vector of sources which are complete and waiting for cleanup
-    std::vector<shared_datasource> complete_vec;
-
     // Transaction ID
     unsigned int transaction_id;
-
-    // Finish completing a source
-    void list_cancel_complete(unsigned int sid);
 
     std::string definition;
 
     std::function<void (std::vector<shared_interface>)> list_cb;
-    std::atomic<bool> cancelled;
+    std::atomic<bool> cancelled{false};
 
-    std::atomic<int> cancel_event_id;
+    std::atomic<int> cancel_event_id{-1};
 
     std::vector<shared_interface> listed_sources;
+
+    // Set while list_sources() is launching listers; a lister whose helper is
+    // missing answers inline and would otherwise end the list early
+    bool launching;
 };
 
 typedef std::shared_ptr<datasource_tracker_source_list> shared_dst_source_list;
@@ -246,6 +246,11 @@ public:
     __Proxy(split_same_sources, uint8_t, bool, bool, split_same_sources);
     __Proxy(random_channel_order, uint8_t, bool, bool, random_channel_order);
     __Proxy(retry_on_error, uint8_t, bool, bool, retry_on_error);
+    __Proxy(retry_max_delay, uint32_t, uint32_t, uint32_t, retry_max_delay);
+
+    // kismet.sources.retry_max_delay: the first re-open wait, and the most it may be set to
+    static constexpr unsigned int retry_min_delay_s = 5;
+    static constexpr unsigned int retry_max_delay_cap_s = 3600;
 
     __Proxy(remote_cap_listen, std::string, std::string, std::string, remote_cap_listen);
     __Proxy(remote_cap_port, uint32_t, uint32_t, uint32_t, remote_cap_port);
@@ -268,6 +273,8 @@ protected:
                 &random_channel_order);
         register_field("kismet.datasourcetracker.default.retry_on_error",
                 "re-open sources if an error occurs", &retry_on_error);
+        register_field("kismet.datasourcetracker.default.retry_max_delay",
+                "longest wait between re-open attempts, in seconds", &retry_max_delay);
 
         register_field("kismet.datasourcetracker.default.remote_cap_listen",
                 "listen address for remote capture",
@@ -295,6 +302,7 @@ protected:
 
     // Boolean, do we retry on errors?
     std::shared_ptr<tracker_element_uint8> retry_on_error;
+    std::shared_ptr<tracker_element_uint32> retry_max_delay;
 
     // Remote listen
     std::shared_ptr<tracker_element_string> remote_cap_listen;
@@ -329,8 +337,13 @@ public:
     // the main select loop in kismet
     virtual void trigger_deferred_startup() override;
 
-    // Open the sources from -c or source=, once plugins are active
+    // Open the sources from -c or kismet.source=, once plugins are active
     void launch_configured_sources();
+
+    size_t get_num_datasources() {
+        kis_lock_guard<kis_mutex> lk(dst_lock, "datasource_tracker get_num_datasources");
+        return datasource_vec->size();
+    }
 
     // Shut down all sources, this happens as kismet is terminating
     virtual void trigger_deferred_shutdown() override;
@@ -379,6 +392,11 @@ public:
     // Optional completion function will be called with list of possible sources.
     void list_interfaces(const std::function<void (std::vector<shared_interface>)>& in_cb);
 
+    // Says when a source just opened uses the hardware another local source is running on, or
+    // was until it failed; only one of them can capture from it.  Takes dst_lock: call it with
+    // no datasource locks held.
+    void report_hw_contention(const shared_datasource& in_source);
+
     // Operate on all data sources currently defined.  The datasource tracker is locked
     // during this operation, making it thread safe.
     void iterate_datasources(datasource_tracker_worker *in_worker);
@@ -389,11 +407,31 @@ public:
     // The hop rate for a source: its channel_hoprate= option, else the configured default
     double definition_hop_rate(shared_datasource in_ds);
 
+    // The rate a source hops at now, or definition_hop_rate() if it hasn't hopped
+    double current_or_definition_hop_rate(shared_datasource in_ds);
+
+    // Set the hop group state of every grouped source among the running sources
+    void update_hop_groups(const std::vector<shared_datasource>& running);
+
+    // Running sources hopping together with this one, not including it
+    std::vector<shared_datasource> hop_group_peers(shared_datasource in_ds);
+
     // Access the defaults
     std::shared_ptr<datasource_tracker_defaults> get_config_defaults();
 
-    // Merge a source into the source list, preserving UUID and source number
-    virtual void merge_source(shared_datasource in_source);
+    // Merge a source into the source list, preserving UUID and source number.  Returns false,
+    // and stops the source, if another source already has its UUID
+    virtual bool merge_source(shared_datasource in_source);
+
+    // A listed source changed from its provisional UUID to the one its capture tool reported;
+    // it keeps its source number.  Returns why it can't keep the new UUID (another listed
+    // source has it), or an empty string.  Takes dst_lock: never call it with ext_mutex held.
+    std::string replace_source_uuid(shared_datasource in_source, const uuid& in_prev_uuid);
+
+    // Work out channel hopping and the channel split for a running source; true when it was
+    // told to hop.  Takes dst_lock: never call it with ext_mutex held.  in_resplit, for a
+    // source split before, leaves it alone once it was set to a fixed channel or stopped hopping.
+    bool calculate_source_hopping(shared_datasource in_ds, bool in_resplit = false);
 
     // Remote capture info
     bool remote_enabled() const {
@@ -408,10 +446,10 @@ public:
         return remotecap_listen;
     }
 
-protected:
-    // Log the datasources
+    // Log the datasources; also called by a kismetdb rotation before packets resume
     virtual void databaselog_write_datasources();
 
+protected:
     bool remotecap_enabled;
     unsigned int remotecap_port;
     std::string remotecap_listen;
@@ -441,7 +479,7 @@ protected:
 
     // Sub-workers probing for a source definition
     std::map<unsigned int, shared_dst_source_probe> probing_map;
-    std::atomic<unsigned int> next_probe_id;
+    std::atomic<unsigned int> next_probe_id{0};
 
     // Masked datasource types that won't be used for scan or autoprobing,
     // for systems where python takes so long to load it causes problems
@@ -455,36 +493,57 @@ protected:
 
     // Sub-workers listing interfaces
     std::map<unsigned int, shared_dst_source_list> listing_map;
-    std::atomic<unsigned int> next_list_id;
+    std::atomic<unsigned int> next_list_id{0};
 
     // Sub-workers slated for being removed
     std::vector<shared_dst_source_list> listing_complete_vec;
+
+    // Set by the deferred shutdown: probes it cancels fail without a log line
+    std::atomic<bool> shutting_down{false};
 
     // Sources which could not be opened in any way and which do not have a UUID
     // assignment (mis-defined startup sources, for instance)
     std::vector<shared_datasource> broken_source_vec;
 
     // Cleanup task
-    std::atomic<int> completion_cleanup_id;
+    std::atomic<int> completion_cleanup_id{-1};
     void schedule_cleanup();
 
     // UUIDs to source numbers
-    unsigned int next_source_num;
+    unsigned int next_source_num{0};
     std::map<uuid, unsigned int> uuid_source_num_map;
 
     std::shared_ptr<datasource_tracker_defaults> config_defaults;
 
-    // Re-assign channel hopping because we've opened a new source
-    // and want to do channel split
-    void calculate_source_hopping(shared_datasource in_ds);
+    std::string hop_group_mismatch(shared_datasource leader, shared_datasource ds);
 
-    // Datasource logging
-    int database_log_timer;
-    bool database_log_enabled;
-    std::atomic<bool> database_logging;
+    // Datasource logging; set in deferred startup, which a fatal startup error
+    // skips, and read by the destructor
+    int database_log_timer{-1};
+    bool database_log_enabled{false};
+    // Writes the datasources into each kismetdb file as it opens
+    unsigned long database_open_evt_id;
+    std::atomic<bool> database_logging{false};
 
-    // Buffer sizes
-    size_t tcp_buffer_sz;
+    // Repeats of the warning for a local definition with strays (config_definition_stray_message):
+    // config sources probe again and the API can be asked again.  The mutex is a leaf, taken
+    // alone, with nothing logged under it.
+    kis_mutex definition_warning_mutex{"datasource_tracker definition warnings"};
+    kis_repeat_log_registry definition_warning_gates;
+    void warn_definition_strays(const std::string& in_definition);
+
+    // Staggered launch groups for configured sources; stopped and joined before shutdown
+    // closes the sources, and declared last so they're gone before anything they use
+    std::mutex launch_threads_mutex;
+    std::vector<std::jthread> launch_threads;
+    bool launch_stopped = false;
+    void stop_launch_threads();
+
+    // Probes of a configured source no driver claimed, after the first
+    static constexpr unsigned int config_probe_retries = 2;
+    static constexpr unsigned int config_probe_retry_s = 5;
+    void launch_config_source(const std::string& src, unsigned int attempt);
+    void retry_config_source(const std::string& src, unsigned int attempt);
 
     friend class datasource_tracker_remote_server;
 };
@@ -493,8 +552,13 @@ protected:
 // an incoming remote to a full datasource
 struct dst_websocket_ds_bridge {
     std::shared_ptr<kis_datasource> bridged_ds;
+    // The websocket's connection, which a source keeps only until another remote takes it over
+    std::weak_ptr<kis_external_io> io;
     kis_mutex mutex;
 };
+
+// Frames one websocket message may carry; a message over it is refused whole
+inline constexpr size_t dst_websocket_max_frames = 256;
 
 // Intermediary buffer handler which is responsible for parsing the incoming
 // simple packet protocol enough to get a NEWSOURCE command; The resulting source
@@ -512,18 +576,38 @@ public:
     virtual bool dispatch_rx_packet(const std::string_view& command,
             uint32_t seqno, const std::string_view& content) override;
     virtual void handle_packet_newsource(uint32_t in_seqno, std::string_view in_packet);
+    virtual void handle_packet_shutdown(uint32_t in_seqno, const std::string_view& in_content) override;
 #endif
 
     virtual bool dispatch_rx_packet_v3(std::shared_ptr<boost::asio::streambuf> buffer,
             uint16_t command, uint16_t code, uint32_t seqno,
             const std::string_view& content) override;
     virtual void handle_packet_newsource_v3(uint32_t in_seqno, uint16_t in_code, std::string_view in_packet);
+    virtual void handle_packet_shutdown_v3(uint32_t in_seqno, uint16_t code,
+            const std::string_view& in_content) override;
 
-    virtual void handle_msg_proxy(const std::string& msg, const int msgtype) override {
-        _MSG(fmt::format("(Remote) - {}", msg), msgtype);
-    }
+    // Before NEWSOURCE anyone can connect, so every line the base interface would log about
+    // what the peer sends is rate limited here across all connections, one limiter per kind,
+    // and the connection is closed without a second line from handle_error
+    virtual void handle_msg_proxy(const std::string& msg, const int msgtype) override;
+    virtual void handle_frame_error(kis_external_frame_error in_error, size_t in_data_sz) override;
+    virtual void handle_peer_error(kis_external_peer_error in_error, std::string_view in_line,
+            const std::string& in_reason) override;
 
     virtual void kill();
+
+    // "Remote capture connection from <address>", to start log lines about this connection;
+    // the transport read the address when the connection was accepted
+    std::string remote_log_prefix();
+
+    // Log a line through its limiter with that prefix; the prefix and text are only built
+    // when the line is due, so pass arguments that cost nothing to evaluate
+    template <typename... A>
+    void log_limited(kis_log_limiter& limiter, int flags,
+            fmt::format_string<censor::detail::adapt_t<A>...> f, const A&... a) {
+        if (const auto suppressed = limiter.due())
+            kis_log_limited_inject(remote_log_prefix(), censor::format(f, a...), *suppressed, flags);
+    }
 
     virtual void handshake_rb(std::thread t) {
         std::swap(handshake_thread, t);
@@ -532,12 +616,38 @@ public:
 protected:
     virtual void handle_error(const std::string& error) override;
 
+    // handle_error kills the error timer, which waits for a running callback, so it can't run
+    // under ext_mutex: the base check, released before handle_error
+    virtual void fail_connection(const std::shared_ptr<kis_external_io>& in_io,
+            const std::string& in_reason) override {
+        kis_external_interface::fail_connection(in_io, in_reason);
+    }
+
+    // kill() closes whatever this still holds, once NEWSOURCE moved the connection on too
+    virtual void close_external() override {
+        close_external_current();
+    }
+
+    // Where the connection came from, for log lines about it
+    std::string peer_address() {
+        auto io = get_io();
+        auto addr = io != nullptr ? io->remote_addresss() : std::string();
+        return addr.empty() ? "an unknown peer" : addr;
+    }
+
     // Timeout for killing this connection
     int timerid;
 
     callback_t cb;
 
     std::thread handshake_thread;
+
+    // Only the handshake may come before NEWSOURCE; anything else closes the connection
+    void refuse_handshake(std::string_view v2_command);
+    void refuse_handshake(uint16_t v3_command);
+
+    // A peer asked to close before NEWSOURCE, with its reason if it gave one
+    void handle_remote_shutdown(bool in_parsed, const std::optional<std::string>& in_reason);
 };
 
 
@@ -562,7 +672,7 @@ public:
     void handle_accept(const boost::system::error_code& ec, tcp::socket socket);
 
 protected:
-    std::atomic<bool> stopped;
+    std::atomic<bool> stopped{false};
     tcp::acceptor acceptor;
     tcp::socket incoming_socket;
     std::shared_ptr<datasource_tracker> datasourcetracker;

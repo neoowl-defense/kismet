@@ -16,6 +16,10 @@ AC_PREREQ([2.71])
 # Check for host type
 AC_CANONICAL_HOST
 
+# The user's own flags, before AC_PROG_CC/AC_PROG_CXX add their "-g -O2" default
+kis_user_cflags="$CFLAGS"
+kis_user_cxxflags="$CXXFLAGS"
+
 # Checks for programs.
 AC_PROG_CC
 AC_PROG_CXX
@@ -30,7 +34,6 @@ BUILD_CAPTURE_LINUX_BLUETOOTH=0
 BUILD_CAPTURE_OPENBSD_WIFI=0
 BUILD_CAPTURE_PCAPFILE=0
 BUILD_CAPTURE_KISMETDB=1
-BUILD_CAPTURE_HACKRF_SWEEP=0
 BUILD_CAPTURE_OSX_COREWLAN=0
 BUILD_CAPTURE_NRF_MOUSEJACK=0
 BUILD_CAPTURE_TI_CC_2540=0
@@ -38,7 +41,9 @@ BUILD_CAPTURE_TI_CC_2531=1
 BUILD_CAPTURE_UBERTOOTH_ONE=0
 BUILD_CAPTURE_SDR_RTL433V2=0
 BUILD_CAPTURE_SDR_RTLADSBV2=0
+BUILD_CAPTURE_SDR_ZIGBEE900=0
 BUILD_CAPTURE_SDR_RTLAIS=0
+BUILD_CAPTURE_SDR_RTLAISADSB=0
 BUILD_CATPURE_FREAKLABS_ZIGBEEV2=1
 BUILD_CAPTURE_NRF_51822=0
 BUILD_CAPTURE_NXP_KW41Z=0
@@ -49,22 +54,19 @@ BUILD_CAPTURE_HAK5_COCONUT=0
 BUILD_CAPTURE_USBWIFI=0
 BUILD_CAPTURE_MM8108=0
 BUILD_CAPTURE_CATSNIFFER_ZIGBEE=1
-BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO=1
+BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO=0
 BUILD_CAPTURE_USB_RADIACODE=0
 BUILD_CAPTURE_ANTSDR_DRONEID=1
 BUILD_CAPTURE_SNIFFLE_BLE=1
 BUILD_CAPTURE_LORAPIPE=1
-
-# deprecated
-BUILD_CAPTURE_SDR_RTL433=0
-BUILD_CAPTURE_SDR_RTLAMR=0
-BUILD_CAPTURE_SDR_RTLADSB=0
-BUILD_CAPTURE_BT_GEIGER=0
-BUILD_CAPTURE_FREAKLABS_ZIGBEE=0
+BUILD_CAPTURE_CELL_AT=0
+CELL_SELFTEST=0
+CELL_USBSERIAL=0
+BUILD_CAPTURE_CELL_DIAG=0
+BUILD_CAPTURE_CELL_QMI=0
+CELL_LOGTOOL_BINS=""
 
 DATASOURCE_BINS="\$(CAPTURE_KISMETDB)"
-
-BUILD_PYTHON_MODULES=0
 
 # Liberated from ethereal's configure.in
 #
@@ -201,41 +203,97 @@ else
 
 fi
 
-# Start at the newest C++ and define our way back
-AX_CXX_COMPILE_STDCXX(20, , [optional])
-if test "$HAVE_CXX20" = "1"; then
-    AC_DEFINE(HAVE_CXX20, 1, [cpp20 available])
-    AC_DEFINE(HAVE_CXX17, 1, [cpp17 available])
-    AC_DEFINE(HAVE_CXX14, 1, [cpp14 available])
-    AC_DEFINE(HAVE_CXX11, 1, [cpp11 available])
-else
-    AX_CXX_COMPILE_STDCXX(17, , [mandatory])
-    AC_DEFINE(HAVE_CXX17, 1, [cpp17 available])
-    AC_DEFINE(HAVE_CXX14, 1, [cpp14 available])
-    AC_DEFINE(HAVE_CXX11, 1, [cpp11 available])
-# else
-#     AX_CXX_COMPILE_STDCXX(14, ,[mandatory])
-#     if test "$HAVE_CXX14" = "1"; then
-#         AC_DEFINE(HAVE_CXX14, 1, [cpp14 available])
-#         AC_DEFINE(HAVE_CXX11, 1, [cpp11 available])
-#     fi
-fi
+# Kismet requires C++20; formatting stays on the bundled libfmt, not std::format
+AX_CXX_COMPILE_STDCXX(20, , [mandatory])
+AC_DEFINE(HAVE_CXX20, 1, [cpp20 available])
+AC_DEFINE(HAVE_CXX17, 1, [cpp17 available])
+AC_DEFINE(HAVE_CXX14, 1, [cpp14 available])
+AC_DEFINE(HAVE_CXX11, 1, [cpp11 available])
 
 # GCC13/14 seem to have over-aggressive/known bad dangling reference detection.
 # This gets SUPER noisy in libfmt.
 AS_IF([test x"$GCC_MAJOR" = x"13" -o x"$GCC_MAJOR" = x"14"],
     [
         AC_MSG_WARN([setting -Wno-dangling-reference for gcc${GCC_MAJOR}])
-        CPPFLAGS="${CPPFLAGS} -Wno-dangling-reference"
+        CXXFLAGS="${CXXFLAGS} -Wno-dangling-reference"
     ],
     []
 )
 
+# Only pass the -Wno-foo options the compiler knows.  gcc ignores unknown ones
+# until something else warns, then lists each of them; it does reject an unknown
+# -Wfoo, so test that form.  An option is known when it adds no diagnostics to
+# an empty program; the user's own flags may already warn there (gcc 12 with
+# CPPFLAGS=-D_FORTIFY_SOURCE=3 redefines its built-in value), so compare against
+# that baseline instead of using -Werror.
+dnl KIS_CHECK_WNO(OUTPUT-VARIABLE, FLAGS-VARIABLE, WARNINGS)
+AC_DEFUN([KIS_CHECK_WNO], [
+    AC_MSG_CHECKING([which warnings can be disabled for $1])
+    kis_wno_save="$$2"
+    $1=""
+    kis_wno_base=""
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [])], [kis_wno_base=`cat conftest.err`])
+    for kis_wno in $3; do
+        $2="$kis_wno_save -W$kis_wno"
+        AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [])],
+            [AS_IF([test "x`cat conftest.err`" = "x$kis_wno_base"], [$1="$$1 -Wno-$kis_wno"])])
+    done
+    $2="$kis_wno_save"
+    AC_MSG_RESULT([$$1])
+    AC_SUBST($1)
+])
+
+KIS_CHECK_WNO([WNOCXXFLAGS], [CXXFLAGS],
+    [unknown-warning-option deprecated-declarations format-truncation unused-local-typedefs unused-function infinite-recursion])
+AC_LANG_PUSH([C])
+KIS_CHECK_WNO([WNOCFLAGS], [CFLAGS],
+    [unknown-warning-option format-truncation unused-function])
+KIS_CHECK_WNO([USBWIFI_WNOCFLAGS], [CFLAGS],
+    [unused-parameter sign-compare missing-field-initializers address-of-packed-member format-truncation unknown-warning-option])
+AC_LANG_POP([C])
+
 
 AC_SUBST(PLUGINLDFLAGS)
 
-CXXFLAGS="$CXXFLAGS -O3"
-CFLAGS="$CFLAGS -O3"
+# -O3 by default; an optimization level in the user's own CFLAGS/CXXFLAGS (-O0, -O1, -O2,
+# -Os, -Og, -Oz, -Ofast) is kept as given.  Flags are checked a word at a time, so a
+# linker option such as -Wl,-O1 doesn't count.
+kis_has_olevel() {
+    for kis_flag in $1; do
+        case "$kis_flag" in
+            -O*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+kis_strip_olevel() {
+    kis_flags=""
+    for kis_flag in $1; do
+        case "$kis_flag" in
+            -O*) ;;
+            *) kis_flags="$kis_flags $kis_flag" ;;
+        esac
+    done
+    printf '%s\n' "$kis_flags"
+}
+
+AC_ARG_ENABLE(optimization,
+	[  --disable-optimization        disable -Ox gcc optimization],
+	[case "${enableval}" in
+	  no) wantopto=no ;;
+	   *) wantopto=yes ;;
+	 esac],
+	[wantopto=yes]
+)
+if test "$wantopto" != "yes"; then
+    CPPFLAGS=`kis_strip_olevel "$CPPFLAGS"`
+    CFLAGS=`kis_strip_olevel "$CFLAGS"`
+    CXXFLAGS=`kis_strip_olevel "$CXXFLAGS"`
+else
+    kis_has_olevel "$kis_user_cxxflags" || CXXFLAGS="$CXXFLAGS -O3"
+    kis_has_olevel "$kis_user_cflags" || CFLAGS="$CFLAGS -O3"
+fi
 
 AC_CONFIG_SRCDIR([kismet_server.cc])
 AC_CONFIG_HEADERS([config.h])
@@ -315,6 +373,7 @@ AS_IF([test x"$want_homebrew" != x"no"],
         LDFLAGS="-L`/opt/homebrew/bin/brew --prefix`/lib $LDFLAGS"
         CPPFLAGS="-I`/opt/homebrew/bin/brew --prefix`/include -I`/opt/homebrew/bin/brew --prefix openssl`/include $CPPFLAGS"
         SSL_DIRS=`/opt/homebrew/bin/brew --prefix openssl`
+        brew_sqlite=`/opt/homebrew/bin/brew --prefix sqlite 2>/dev/null`
     ],
     []
 )
@@ -394,16 +453,6 @@ AS_IF([test "$want_protobuf"x = "yes"x -a "$caponly"x = "yes"x],
       []
 )
 
-want_python=no
-AC_ARG_ENABLE([python-tools],
-    AS_HELP_STRING([--enable-python-tools], [Enable building (legacy) Python modules and Python-only data sources]),
-       [case "${enableval}" in
-        yes) want_python=yes ;;
-          *) want_python=no ;;
-        esac],
-       [want_python=no]
-)
-
 PYTHON=python3
 PYTHON_VERSION=3
 
@@ -419,55 +468,6 @@ AS_IF([test "x$with_python_interpreter" != "x"],
 
 AC_SUBST(PYTHON)
 AC_SUBST(PYTHON_VERSION)
-
-# HAVE_LIBHACKRF=0
-# HAVE_LIBFFTW3=0
-# HAVE_HACKRF_H=0
-# HAVE_FFTW3_H=0
-# BUILD_CAPTURE_HACKRF_SWEEP=0
-# HACKRF_MISSING_REASON="Missing required libhack/libfftw3 libraries"
-#
-# AC_CHECK_HEADERS([libhackrf/hackrf.h],
-#     HAVE_HACKRF_H=1,
-#     AC_MSG_WARN("Missing hackrf.h from libhackrf"))
-# AC_CHECK_HEADERS([fftw3.h],
-#     HAVE_FFTW3_H=1,
-#     AC_MSG_WARN("Missing fftw3.h from libfftw"))
-#
-# if test "$HAVE_HACKRF_H" = 1; then
-#     AC_CHECK_LIB([hackrf], [hackrf_init],
-# 			HAVE_LIBHACKRF=1,
-# 			 AC_MSG_WARN([libhackrf not available]))
-# else
-#     HACKRF_MISSING_REASON="Missing libhackrf/hackrf.h"
-# fi
-#
-# if test "$HAVE_FFTW3_H" = 1; then
-#     AC_CHECK_LIB([fftw3], [fftw_malloc],
-#             HAVE_LIBFFTW3=1,
-#             AC_MSG_WARN([libfftw3 not available]))
-# else
-#     HACKRF_MISSING_REASON="missing libfftw3.h"
-# fi
-#
-# if test "$HAVE_LIBHACKRF" = 1 && test "$HAVE_LIBFFTW3" = 1; then
-#     AC_LINK_IFELSE([AC_LANG_PROGRAM([[
-#     		#include <libhackrf/hackrf.h>
-#     		]], [[
-#             int s = SAMPLES_PER_BLOCK;
-#     		return 0;
-#     		]])],[hackrfsweep=1],[hackrfsweep=0])
-#     if test "$hackrfsweep" = 1; then
-#         AC_DEFINE(BUILD_CAPTURE_HACKRF_SWEEP, 1, Able to build hackrf sweep source)
-#         # BUILD_CAPTURE_HACKRF_SWEEP=1
-#         # DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_HACKRF_SWEEP)"
-#     else
-#         AC_MSG_WARN([Old version of libhack does not contain sweep code])
-#         HACKRF_MISSING_REASON="old version of libhackrf found"
-#     fi
-# else
-#     HACKRF_MISSING_REASON="missing libhackrf or libfftw3"
-# fi
 
 HAVE_LIBDW=0
 HAVE_LIBBFD=0
@@ -644,20 +644,31 @@ AC_CHECK_LIB([z], [deflate],
 LIBS="$LIBS -lz"
 
 # Do we need -latomic
-AC_MSG_CHECKING([for libatomic])
-OLIBS="$LIBS"
-LIBS="$LIBS -latomic"
-AC_LINK_IFELSE([AC_LANG_PROGRAM([[
-                ]],
-                [[
-                 return 0;
-                ]] )], [have_atomic=yes], [have_atomic=no])
-if test "$have_atomic" = "yes"; then
-    AC_MSG_RESULT([yes])
-else
-    AC_MSG_RESULT([no])
-    LIBS="$OLIBS"
-fi
+m4_define([kis_atomic_program], [AC_LANG_PROGRAM([[
+    #include <atomic>
+    #include <cstdint>
+    ]], [[
+    std::atomic<uint64_t> a{0};
+    std::atomic<uint8_t> b{0};
+    return a.fetch_add(1) + b.fetch_add(1);
+    ]])])
+AC_MSG_CHECKING([whether -latomic is needed])
+AC_LINK_IFELSE([kis_atomic_program],
+    [AC_MSG_RESULT([no])],
+    [
+     OLIBS="$LIBS"
+     LIBS="$LIBS -latomic"
+     AC_LINK_IFELSE([kis_atomic_program],
+        [AC_MSG_RESULT([yes])],
+        [
+         # Capture-only builds may not link C++ at all
+         AC_MSG_RESULT([not available])
+         LIBS="$OLIBS"
+         AS_IF([test "$caponly"x = "no"x],
+             [AC_MSG_FAILURE([cannot link atomic operations, even with -latomic])],
+             [AC_MSG_WARN([cannot link atomic operations, even with -latomic])])
+        ])
+    ])
 
 # We need threads
 PTHREAD_CFLAGS="-pthread"
@@ -706,12 +717,28 @@ else
     AC_SUBST(LIBMLIB)
 fi
 
-# Do we use libstdc++?
+# Do we use libstdc++?  The C++ compiler normally links its own standard
+# library; adding it again makes clang warn about a duplicate -lc++
+AC_MSG_CHECKING([whether the C++ compiler links its standard library])
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+    #include <string>
+    ]], [[
+    std::string s("x");
+    return (int) s.size();
+    ]])],
+    [
+     AC_MSG_RESULT([yes])
+     foundcxxl="builtin"
+    ],
+    [AC_MSG_RESULT([no])])
+
 # We need to swap to the g++ compiler here
 oCC="$CC"
 CC="$CXX"
-AC_CHECK_LIB([stdc++], [main],
-        foundcxxl="stdc++" CXXLIBS="$CXXLIBS -lstdc++")
+AS_IF([test "$foundcxxl"x = "x"], [
+    AC_CHECK_LIB([stdc++], [main],
+            foundcxxl="stdc++" CXXLIBS="$CXXLIBS -lstdc++")
+])
 
 AS_IF([test "$foundcxxl"x = "x" -a "$caponly"x != "yes"x],
       [
@@ -1103,7 +1130,7 @@ if test "$caponly"x = "no"x; then
             AC_DEFINE(HAVE_LIBPCRE2, 1, libpcre2 regex support)
             LIBS="$LIBS -lpcre2-8"
         elif test "$pcre1" = "yes"; then
-            AC_DEFINE(HAVE_LIBPCRE, 1, libpcre1 regex support)
+            AC_DEFINE(HAVE_LIBPCRE1, 1, libpcre1 regex support)
             LIBS="$LIBS -lpcre"
         else
             AC_MSG_WARN([Failed to find libpcre or libpcre2 library and headers, make sure that pcre2-dev is installed])
@@ -1113,6 +1140,27 @@ fi
 
 # Don't check for sqlite3 if we're only building datasources
 if test "$caponly"x = "no"x; then
+    # Homebrew's sqlite is keg-only, so without its prefix macOS links Apple's
+    # /usr/lib/libsqlite3, which loses kismetdb rows while another program reads a log
+    if test "$darwin" = "yes"; then
+        AC_MSG_CHECKING([for homebrew sqlite])
+        sqlite_prefix=""
+        for d in "$brew_sqlite" /opt/homebrew/opt/sqlite /usr/local/opt/sqlite; do
+            if test -n "$d" -a -f "$d/include/sqlite3.h" -a -d "$d/lib"; then
+                sqlite_prefix="$d"
+                break
+            fi
+        done
+
+        if test -n "$sqlite_prefix"; then
+            AC_MSG_RESULT([$sqlite_prefix])
+            CPPFLAGS="-I$sqlite_prefix/include $CPPFLAGS"
+            LDFLAGS="-L$sqlite_prefix/lib $LDFLAGS"
+        else
+            AC_MSG_RESULT([no])
+        fi
+    fi
+
     # Check for sqlite3
     sql3l=no
     AC_CHECK_LIB([sqlite3], [sqlite3_libversion], sql3l=yes, sql3l=no)
@@ -1135,6 +1183,22 @@ if test "$caponly"x = "no"x; then
     else
         AC_MSG_ERROR(Failed to find sqlite3)
     fi # sqlite3
+
+    sqlite_apple=no
+    if test "$darwin" = "yes"; then
+        AC_MSG_CHECKING([which libsqlite3 is linked])
+        sqlite_linked=""
+        AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <sqlite3.h>]], [[return sqlite3_libversion_number() == 0;]])],
+            [sqlite_linked=`otool -L conftest$ac_exeext 2>/dev/null | awk '/libsqlite3/ { print $1; exit }'`])
+        AC_MSG_RESULT([${sqlite_linked:-unknown}])
+
+        case "$sqlite_linked" in
+            /usr/lib/*)
+                sqlite_apple=yes
+                AC_MSG_WARN([Linking Apple's system $sqlite_linked; install Homebrew's sqlite (brew install sqlite) and re-run configure])
+                ;;
+        esac
+    fi
 
 fi # caponly
 
@@ -1180,8 +1244,8 @@ AS_IF([test "x$want_libwebsockets" != "xno"], [
     else
         AC_CHECK_LIB([websockets], [lws_client_connect_via_info],
                      [
-                     LIBWSLIBS=`pkg-config --libs libwebsockets`
-                     LIBWSCFLAGS=`pkg-config --cflags libwebsockets`
+                     LIBWSLIBS=`$PKG_CONFIG --libs libwebsockets`
+                     LIBWSCFLAGS=`$PKG_CONFIG --cflags libwebsockets`
 
                      have_libwebsockets="yes"
                      AC_DEFINE(HAVE_LIBWEBSOCKETS, 1, libwebsockets)
@@ -1198,8 +1262,8 @@ PKG_CHECK_MODULES([libpcap], [libpcap], [
     have_libpcap=yes
     AC_DEFINE(HAVE_LIBPCAP, 1, libpcap packet capture lib)
 
-    PCAPLIBS=`pkg-config --libs libpcap`
-    PCAPCFLAGS=`pkg-config --cflags libpcap`
+    PCAPLIBS=`$PKG_CONFIG --libs libpcap`
+    PCAPCFLAGS=`$PKG_CONFIG --cflags libpcap`
     pcap=yes
     ], [
     AC_MSG_WARN(No libpcap found in pkg-config, will check system paths.)
@@ -1251,6 +1315,42 @@ AS_IF([test "$linux"x = "yes"x],
       ], []
 )
 
+# Ethernet capture with libpcap; Linux only for now
+want_wired="auto"
+AC_ARG_ENABLE([wired],
+    AS_HELP_STRING([--disable-wired], [Disable the wired (Ethernet) capture source; built by default on Linux with libcap]),
+	[case "${enableval}" in
+          no) want_wired=no ;;
+           *) want_wired=yes ;;
+	 esac],
+         [want_wired=auto]
+)
+
+BUILD_CAPTURE_WIRED=0
+wired_reason="disabled"
+if test x"$want_wired" = x"auto"; then
+    if test x"$linux" != x"yes"; then
+        want_wired=no
+        wired_reason="only supported on Linux"
+    elif test x"$havecap" != x"yes"; then
+        want_wired=no
+        wired_reason="libcap not found, or --disable-libcap; it drops root to CAP_NET_RAW"
+    else
+        want_wired=yes
+    fi
+fi
+
+if test x"$want_wired" = x"yes"; then
+    if test x"$linux" != x"yes"; then
+        AC_MSG_ERROR([the wired capture source is only supported on Linux])
+    fi
+    if test x"$havecap" != x"yes"; then
+        AC_MSG_ERROR([libcap required for the wired capture source, to drop root to CAP_NET_RAW; configure with --disable-wired to turn it off])
+    fi
+    BUILD_CAPTURE_WIRED=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_WIRED)"
+fi
+
 BUILD_CAPTURE_OPENBSD_WIFI=0
 if test "$openbsd" = "yes"; then
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_OPENBSD_WIFI)"
@@ -1277,8 +1377,8 @@ AS_IF([test "$want_protobuf"x = "yes"x], [
         PROTOCBIN=$with_protoc
     fi
 
-    PROTOLIBS=`pkg-config --libs ${PROTOBUF}`
-    PROTOCFLAGS=`pkg-config --cflags ${PROTOBUF}`
+    PROTOLIBS=`$PKG_CONFIG --libs ${PROTOBUF}`
+    PROTOCFLAGS=`$PKG_CONFIG --cflags ${PROTOBUF}`
 
     # Enable the C++ targets
     PROTOBUF_CPP_O_TARGET='$(PROTOBUF_CPP_O)'
@@ -1292,23 +1392,6 @@ AC_SUBST(PROTOBUF_CPP_H_TARGET)
 AC_SUBST(PROTOLIBS)
 AC_SUBST(PROTOCFLAGS)
 AC_SUBST(PROTOCBIN)
-
-AC_ARG_ENABLE(btgeiger,
-    AS_HELP_STRING([--enable-btgeiger], [Enable custom BTLE connected geiger counter input]),
-    [case "${enableval}" in
-      yes) want_btgeiger=yes ;;
-        *) want_btgeiger=no ;;
-    esac],
-    [want_btgeiger=no]
-)
-
-AS_IF([test "x$want_btgeiger" = "xyes"], [
-       AS_IF([test "x$want_python" != "xyes"], [
-              AC_MSG_ERROR([Can not enable btgeiger without enabling python])
-              ])
-       BUILD_CAPTURE_BT_GEIGER=1
-       DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_BT_GEIGER)"
-])
 
 
 # To use wiphy we need a very recent bladerf, and we need it even when only building for caponly
@@ -1329,8 +1412,8 @@ AS_IF([test "x$want_bladerf" = "xyes"], [
          AC_MSG_ERROR([missing libbladeRF package])
         ])
 
-    BLADERFLIBS=`pkg-config --libs libbladeRF`
-    BLADERFCFLAGS=`pkg-config --cflags libbladeRF`
+    BLADERFLIBS=`$PKG_CONFIG --libs libbladeRF`
+    BLADERFCFLAGS=`$PKG_CONFIG --cflags libbladeRF`
 
     OCFL="$CFLAGS"
 
@@ -1436,8 +1519,8 @@ AS_IF([test "x$want_libnm" != "xno"], [
 # Do we want to check it
 PKG_CHECK_MODULES([libnm], [libnm], havelibnm=yes, havelibnm=no)
 AS_IF([test "x$havelibnm" = "xyes"], [
-    NMLIBS=`pkg-config --libs libnm`
-    NMCFLAGS=`pkg-config --cflags libnm`
+    NMLIBS=`$PKG_CONFIG --libs libnm`
+    NMCFLAGS=`$PKG_CONFIG --cflags libnm`
 ], [
     LIBNM_MISSING_REASON="libnm package not found"
 ])
@@ -1552,8 +1635,8 @@ if test "$havenetlink" = "yes"; then
         if test "$picked_nl" = "tiny"; then
             NLLIBS="-lnl-tiny"
         else
-		    NLLIBS=`pkg-config --libs $nlname`
-		    NLCFLAGS=`pkg-config --cflags $nlname`
+		    NLLIBS=`$PKG_CONFIG --libs $nlname`
+		    NLCFLAGS=`$PKG_CONFIG --cflags $nlname`
         fi
 	fi
 fi
@@ -1617,8 +1700,8 @@ AS_IF([test "x$want_usb" != "xno"], [
     if test x"$have_libusb_pkg" != "xyes"; then
         AC_MSG_ERROR([missing libusb-1.0])
     else
-        LIBUSBLIBS=`pkg-config --libs libusb-1.0`
-        LIBUSBCFLAGS=`pkg-config --cflags libusb-1.0`
+        LIBUSBLIBS=`$PKG_CONFIG --libs libusb-1.0`
+        LIBUSBCFLAGS=`$PKG_CONFIG --cflags libusb-1.0`
 
         have_usb="yes"
     fi
@@ -1704,6 +1787,9 @@ if test x"$want_usbwifi" = x"auto"; then
     elif test x"$have_usb" != x"yes"; then
         want_usbwifi=no
         usbwifi_reason="libusb-1.0 not found"
+    elif test x"$ac_cv_c_bigendian" = x"yes"; then
+        want_usbwifi=no
+        usbwifi_reason="kcompat supports little-endian hosts only"
     else
         want_usbwifi=yes
     fi
@@ -1712,6 +1798,9 @@ fi
 if test x"$want_usbwifi" = x"yes"; then
     if test x"$have_usb" != "xyes"; then
         AC_MSG_ERROR([libusb-1.0 required for userspace USB Wi-Fi support])
+    fi
+    if test x"$ac_cv_c_bigendian" = x"yes"; then
+        AC_MSG_ERROR([userspace USB Wi-Fi support needs a little-endian host])
     fi
     BUILD_CAPTURE_USBWIFI=1
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_USBWIFI)"
@@ -1737,6 +1826,9 @@ if test x"$want_mm8108" = x"auto"; then
     elif test x"$have_usb" != x"yes"; then
         want_mm8108=no
         mm8108_reason="libusb-1.0 not found"
+    elif test x"$ac_cv_c_bigendian" = x"yes"; then
+        want_mm8108=no
+        mm8108_reason="kcompat supports little-endian hosts only"
     else
         want_mm8108=yes
     fi
@@ -1746,9 +1838,57 @@ if test x"$want_mm8108" = x"yes"; then
     if test x"$have_usb" != "xyes"; then
         AC_MSG_ERROR([libusb-1.0 required for MM8108 HaLow support])
     fi
+    if test x"$ac_cv_c_bigendian" = x"yes"; then
+        AC_MSG_ERROR([MM8108 HaLow support needs a little-endian host])
+    fi
     BUILD_CAPTURE_MM8108=1
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_MM8108)"
 fi
+
+want_usbserial="auto"
+AC_ARG_ENABLE([usbserial],
+    AS_HELP_STRING([--disable-usbserial], [Disable libusb serial ports for USB modems with no host driver: kismet_usbserial, and the cell capture sources reaching such modems over libusb; built by default when libusb is available]),
+	[case "${enableval}" in
+          no) want_usbserial=no ;;
+           *) want_usbserial=yes ;;
+	 esac],
+         [want_usbserial=auto]
+)
+
+BUILD_USBSERIAL=0
+USBSERIAL_BINS=""
+USBSERIAL_LIBS=""
+usbserial_reason="disabled"
+if test x"$want_usbserial" = x"auto"; then
+    if test x"$have_usb" != x"yes"; then
+        want_usbserial=no
+        usbserial_reason="libusb-1.0 not found"
+    else
+        want_usbserial=yes
+    fi
+fi
+
+if test x"$want_usbserial" = x"yes"; then
+    if test x"$have_usb" != "xyes"; then
+        AC_MSG_ERROR([libusb-1.0 required for kismet_usbserial])
+    fi
+
+    # openpty is in libutil on older glibc and the BSDs
+    OLIBS="$LIBS"
+    # setproctitle may already have put -lutil in LIBS on the BSDs
+    LIBS=""
+    AC_SEARCH_LIBS([openpty], [util],
+        [AS_IF([test x"$ac_cv_search_openpty" != x"none required"],
+            [USBSERIAL_LIBS="$ac_cv_search_openpty"])],
+        [AC_MSG_ERROR([openpty() is required for kismet_usbserial])])
+    LIBS="$OLIBS"
+
+    BUILD_USBSERIAL=1
+    USBSERIAL_BINS="\$(TOOL_USBSERIAL)"
+fi
+AC_SUBST(BUILD_USBSERIAL)
+AC_SUBST(USBSERIAL_BINS)
+AC_SUBST(USBSERIAL_LIBS)
 
 
 want_ubertooth="yes"
@@ -1761,7 +1901,7 @@ AC_ARG_ENABLE([ubertooth],
 	[want_ubertooth=yes]
 )
 
-AS_IF([test "xwant_ubertooth" != "xno"], [
+AS_IF([test "x$want_ubertooth" != "xno"], [
     OCFL="$CFLAGS"
     OCPPFL="$CPPFLAGS"
     OLFL="$LDFLAGS"
@@ -1857,8 +1997,8 @@ AS_IF([test "x$want_rtlsdr" != "xno"], [
     if test x"$have_librtlsdr_pkg" != "xyes"; then
         AC_MSG_ERROR([missing librtlsdr])
     else
-        LIBRTLLIBS=`pkg-config --libs librtlsdr`
-        LIBRTLCFLAGS=`pkg-config --cflags librtlsdr`
+        LIBRTLLIBS=`$PKG_CONFIG --libs librtlsdr`
+        LIBRTLCFLAGS=`$PKG_CONFIG --cflags librtlsdr`
 
         have_rtlsdr="yes"
 
@@ -1945,6 +2085,12 @@ if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_SDR_RTL433V2)"
 fi
 
+BUILD_CAPTURE_SDR_ZIGBEE900=0
+if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
+    BUILD_CAPTURE_SDR_ZIGBEE900=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_SDR_ZIGBEE900)"
+fi
+
 BUILD_CAPTURE_SDR_RTLADSBV2=0
 if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
     BUILD_CAPTURE_SDR_RTLADSBV2=1
@@ -1952,9 +2098,15 @@ if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
 fi
 
 BUILD_CAPTURE_SDR_RTLAIS=0
+BUILD_CAPTURE_SDR_RTLAISADSB=0
 if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
     BUILD_CAPTURE_SDR_RTLAIS=1
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_SDR_RTLAIS)"
+fi
+
+if test "$have_usb" = "yes" -a "$have_rtlsdr" = "yes"; then
+    BUILD_CAPTURE_SDR_RTLAISADSB=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_SDR_RTLAISADSB)"
 fi
 
 BUILD_CAPTURE_LINUX_BLUETOOTH=0
@@ -1995,8 +2147,46 @@ if test "$have_usb" = "yes"; then
     DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_RZ_KILLERBEE)"
 fi
 
-BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO=1
-DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_WCH_BLE_ANALYZER_PRO)"
+BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO=0
+if test "$have_usb" = "yes"; then
+    BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_WCH_BLE_ANALYZER_PRO)"
+fi
+
+AC_ARG_ENABLE([cell],
+    AS_HELP_STRING([--disable-cell], [Disable the cellular modem AT, DIAG and QMI capture tools and their log converters]),
+	[case "${enableval}" in
+          no) want_cell=no ;;
+           *) want_cell=yes ;;
+	 esac],
+         [want_cell=yes]
+)
+
+if test x"$want_cell" = x"yes"; then
+    BUILD_CAPTURE_CELL_AT=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_CELL_AT)"
+    BUILD_CAPTURE_CELL_DIAG=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_CELL_DIAG)"
+    BUILD_CAPTURE_CELL_QMI=1
+    DATASOURCE_BINS="$DATASOURCE_BINS \$(CAPTURE_CELL_QMI)"
+    CELL_LOGTOOL_BINS="\$(LOGTOOL_KISMETDB_CELLNDJSON) \$(LOGTOOL_KISMETDB_ATLOG) \$(LOGTOOL_KISMETDB_CELLLOG) \$(LOGTOOL_KISMETDB_HDLC)"
+    if test "$BUILD_USBSERIAL" = 1; then
+        CELL_USBSERIAL=1
+    fi
+fi
+
+AC_ARG_ENABLE([cell-selftest],
+    AS_HELP_STRING([--enable-cell-selftest], [Build the cellular capture selftests]),
+	[case "${enableval}" in
+          yes) want_cell_selftest=yes ;;
+            *) want_cell_selftest=no ;;
+	 esac],
+         [want_cell_selftest=no]
+)
+
+if test x"$want_cell" = x"yes" -a x"$want_cell_selftest" = x"yes"; then
+    CELL_SELFTEST=1
+fi
 
 if test "$darwin" = "yes"; then
 	suidgroup="staff"
@@ -2024,9 +2214,9 @@ AS_IF([test "x$want_mosquitto" != "xno"], [
     else
         AC_CHECK_LIB([mosquitto], [mosquitto_lib_init],
                      [
-                      LIBS="$LIBS `pkg-config --libs libmosquitto`"
-                      CPPFLAGS="$CPPFLAGS `pkg-config --cflags libmosquitto`"
-                      CFLAGS="$CFLAGS `pkg-config --cflags libmosquitto`"
+                      LIBS="$LIBS `$PKG_CONFIG --libs libmosquitto`"
+                      CPPFLAGS="$CPPFLAGS `$PKG_CONFIG --cflags libmosquitto`"
+                      CFLAGS="$CFLAGS `$PKG_CONFIG --cflags libmosquitto`"
 
                       have_mosquitto="yes"
                       AC_DEFINE(HAVE_LIBMOSQUITTO, 1, libmosquitto)
@@ -2088,19 +2278,6 @@ AC_SUBST(suidgroup)
 
 AC_DEFINE(HAVE_GPS, 1, GPS support will be built.)
 
-AC_ARG_ENABLE(optimization,
-	[  --disable-optimization        disable -Ox gcc optimization],
-	[case "${enableval}" in
-	  no) wantopto=no ;;
-	   *) wantopto=yes ;;
-	 esac],
-	[wantopto=yes]
-)
-if test "$wantopto" != "yes"; then
-	CPPFLAGS=`echo $CPPFLAGS | sed -e 's/-O.//g'`
-	CXXFLAGS=`echo $CXXFLAGS | sed -e 's/-O.//g'`
-fi
-
 AC_ARG_ENABLE(asan,
 	[  --enable-asan           enable ASAN address debugging],
 	[case "${enableval}" in
@@ -2142,17 +2319,15 @@ AC_SUBST(DATASOURCE_BINS)
 AC_SUBST(BUILD_CAPTURE_PCAPFILE)
 AC_SUBST(BUILD_CAPTURE_KISMETDB)
 AC_SUBST(BUILD_CAPTURE_LINUX_WIFI)
-AC_SUBST(BUILD_CAPTURE_HACKRF_SWEEP)
 AC_SUBST(BUILD_CAPTURE_LINUX_BLUETOOTH)
+AC_SUBST(BUILD_CAPTURE_WIRED)
 AC_SUBST(BUILD_CAPTURE_OPENBSD_WIFI)
 AC_SUBST(BUILD_CAPTURE_OSX_COREWLAN)
-AC_SUBST(BUILD_CAPTURE_SDR_RTL433)
-AC_SUBST(BUILD_CAPTURE_SDR_RTLAMR)
-AC_SUBST(BUILD_CAPTURE_SDR_RTLADSB)
-AC_SUBST(BUILD_CAPTURE_BT_GEIGER)
 AC_SUBST(BUILD_CAPTURE_SDR_RTL433V2)
 AC_SUBST(BUILD_CAPTURE_SDR_RTLADSBV2)
+AC_SUBST(BUILD_CAPTURE_SDR_ZIGBEE900)
 AC_SUBST(BUILD_CAPTURE_SDR_RTLAIS)
+AC_SUBST(BUILD_CAPTURE_SDR_RTLAISADSB)
 AC_SUBST(BUILD_CAPTURE_FREAKLABS_ZIGBEEV2)
 AC_SUBST(BUILD_CAPTURE_NRF_MOUSEJACK)
 AC_SUBST(BUILD_CAPTURE_TI_CC_2540)
@@ -2172,6 +2347,12 @@ AC_SUBST(BUILD_CAPTURE_SERIAL_RADVIEW)
 AC_SUBST(BUILD_CAPTURE_USB_RADIACODE)
 AC_SUBST(BUILD_CAPTURE_ANTSDR_DRONEID)
 AC_SUBST(BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO)
+AC_SUBST(BUILD_CAPTURE_CELL_AT)
+AC_SUBST(BUILD_CAPTURE_CELL_DIAG)
+AC_SUBST(BUILD_CAPTURE_CELL_QMI)
+AC_SUBST(CELL_LOGTOOL_BINS)
+AC_SUBST(CELL_SELFTEST)
+AC_SUBST(CELL_USBSERIAL)
 
 #AC_SUBST(CPPFLAGS)
 #AC_SUBST(CFLAGS)
@@ -2190,6 +2371,7 @@ AC_CONFIG_FILES([
     capture_hak5_wifi_coconut/Makefile
     capture_userspace_usb_wifi/Makefile
     capture_morse_mm8108_usb_halow/Makefile
+    usbserial/Makefile
     capture_linux_bluetooth/Makefile
     capture_linux_wifi/Makefile
     capture_nrf_51822/Makefile
@@ -2203,6 +2385,7 @@ AC_CONFIG_FILES([
     capture_sdr_rtl433_v2/Makefile
     capture_sdr_rtladsb_v2/Makefile
     capture_sdr_rtlais/Makefile
+    capture_sdr_rtlaisadsb/Makefile
     capture_sdr_zigbee900/Makefile
     capture_serial_radview/Makefile
     capture_sniffle_ble/Makefile
@@ -2210,6 +2393,10 @@ AC_CONFIG_FILES([
     capture_ti_cc_2531/Makefile
     capture_ubertooth_one/Makefile
     capture_wch_ble_analyzer_pro/Makefile
+    capture_wired/Makefile
+    capture_cell_at/Makefile
+    capture_cell_diag/Makefile
+    capture_cell_qmi/Makefile
     capture_lorapipe/Makefile
     ])
 AC_OUTPUT
@@ -2226,7 +2413,7 @@ else
 fi
 echo "   Installing as group: $instgrp"
 echo "       Installing into: $prefix"
-printf "          Setuid group: $suidgroup"
+printf "          Setuid group: $suidgroup\n"
 
 printf "        Prelude  SIEM : $wantprelude\n"
 
@@ -2263,6 +2450,13 @@ elif test "$linux" != "yes"; then
 	echo "n/a (only Linux)"
 else
 	echo "no"
+fi
+
+printf "      Wired (Ethernet): "
+if test "$BUILD_CAPTURE_WIRED" = 1; then
+	echo "yes"
+else
+	echo "no ($wired_reason)"
 fi
 
 printf "         Linux Netlink: "
@@ -2390,11 +2584,21 @@ else
         echo "no (libUSB not available)";
 fi
 
-printf "        Python Modules: "
-	echo "no (deprecated)";
-
 printf "    RTL-SDR RTL_433 V2: "
 if test "$BUILD_CAPTURE_SDR_RTL433V2" = 1; then
+	echo "yes";
+else
+    if test "$have_usb" != "yes"; then
+	    echo "no (libusb not available)";
+    elif test "$have_rtlsdr" != "yes"; then
+        echo "no (librtlsdr not available)";
+    else
+        echo "no (not available)";
+    fi
+fi
+
+printf "   RTL-SDR Zigbee 900M: "
+if test "$BUILD_CAPTURE_SDR_ZIGBEE900" = 1; then
 	echo "yes";
 else
     if test "$have_usb" != "yes"; then
@@ -2421,6 +2625,19 @@ fi
 
 printf "           RTL-SDR AIS: "
 if test "$BUILD_CAPTURE_SDR_RTLAIS" = 1; then
+	echo "yes";
+else
+    if test "$have_usb" != "yes"; then
+	    echo "no (libusb not available)";
+    elif test "$have_rtlsdr" != "yes"; then
+        echo "no (librtlsdr not available)";
+    else
+        echo "no (not available)";
+    fi
+fi
+
+printf "      RTL-SDR AIS+ADSB: "
+if test "$BUILD_CAPTURE_SDR_RTLAISADSB" = 1; then
 	echo "yes";
 else
     if test "$have_usb" != "yes"; then
@@ -2461,7 +2678,7 @@ printf "  WCH BLE Analyzer Pro: "
 if test "$BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO" = 1; then
 	echo "yes";
 else
-	echo "no";
+	echo "no (libusb-1.0 not available)";
 fi
 printf "     Hak5 WiFi Coconut: "
 if test "$BUILD_CAPTURE_HAK5_COCONUT" = 1; then
@@ -2481,6 +2698,12 @@ if test "$BUILD_CAPTURE_MM8108" = 1; then
 else
 	echo "no ($mm8108_reason)";
 fi
+printf "     USB serial bridge: "
+if test "$BUILD_USBSERIAL" = 1; then
+	echo "yes";
+else
+	echo "no ($usbserial_reason)";
+fi
 printf "   Compressed firmware: "
 if test x"$want_fwcompress" != x"yes"; then
 	echo "no (disabled)";
@@ -2499,6 +2722,20 @@ if test "$BUILD_CAPTURE_LORAPIPE" = 1; then
 else
 	echo "no";
 fi
+printf " Cell modem (AT, DIAG, QMI): "
+if test "$BUILD_CAPTURE_CELL_AT" = 1 -a "$CELL_USBSERIAL" = 1; then
+	echo "yes (and over libusb)";
+elif test "$BUILD_CAPTURE_CELL_AT" = 1; then
+	echo "yes";
+else
+	echo "no (disabled)";
+fi
+printf "  Cell modem selftests: "
+if test "$CELL_SELFTEST" = 1; then
+	echo "yes";
+else
+	echo "no";
+fi
 
 printf " lm-sensors monitoring: "
 if test "x$have_lmsensors" = "xyes"; then
@@ -2508,13 +2745,6 @@ elif test "$linux" != "yes"; then
 else
 	echo "no (will not be able to monitor system temperature, etc)";
 fi
-
-# printf "       HackRF spectrum: "
-# if test "$BUILD_CAPTURE_HACKRF_SWEEP" -eq 1; then
-# 	echo "yes (libhackrf and libfftw3 present)";
-# else
-# 	echo "no ($HACKRF_MISSING_REASON)";
-# fi
 
 printf "        Built-in Debug: "
 echo $BACKTRACE_WARNING
@@ -2576,6 +2806,15 @@ elif test "$want_asan" = "yes" -o "$want_tsan" = "yes"; then
     echo "Compiling with ASAN or TSAN debugging can greatly increase the "
     echo "amount of RAM Kismet needs; you may see degraded performance or "
     echo "increased system load."
+fi
+
+if test "$sqlite_apple" = "yes"; then
+    echo
+    echo "*** WARNING ***"
+    echo "Kismet will be linked with Apple's system sqlite ($sqlite_linked), which loses "
+    echo "kismetdb log rows while another program reads the log.  Install Homebrew's sqlite "
+    echo "(brew install sqlite) and re-run configure; it is found with or without "
+    echo "--enable-homebrew."
 fi
 
 

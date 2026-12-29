@@ -20,7 +20,7 @@
 
 #include <kcompat/host.h>
 
-#include "uwifi.h"
+#include "common/uwifi.h"
 #include "uwifi_kismet.h"
 #include "../../wifi_ht_channels.h"
 
@@ -49,11 +49,13 @@ int uwifi_kis_init(const char *const *fw_paths, size_t n_paths, uwifi_kis_log_t 
         return 0;
     }
 
+    /* Driver messages go to the capture binary rather than stderr, including any
+     * logged while USB starts up */
+    uwifi_set_log_cb(uwifi_kis_log, NULL);
+
     if ((r = uwifi_init(fw_paths, n_paths, max_level)) < 0)
         return r;
 
-    /* Driver messages go to the capture binary rather than stderr */
-    uwifi_set_log_cb(uwifi_kis_log, NULL);
     inited = true;
     return 0;
 }
@@ -76,10 +78,41 @@ int uwifi_kis_list(struct uwifi_kis_iface **list, size_t *n) {
         snprintf((*list)[i].ifname, sizeof((*list)[i].ifname), "%s", info[i].ifname);
         snprintf((*list)[i].hardware, sizeof((*list)[i].hardware), "%s (%04x:%04x)", info[i].driver,
                 info[i].vid, info[i].pid);
+        snprintf((*list)[i].usb_path, sizeof((*list)[i].usb_path), "%s", info[i].path);
     }
 
     free(info);
     return 0;
+}
+
+bool uwifi_kis_unconfigured_hint(const char *ifname, char *out, size_t out_len) {
+    struct uwifi_dev_info *info;
+    size_t n, match = 0, first = 0;
+
+    if (uwifi_list_unconfigured(&info, &n) < 0 || n == 0)
+        return false;
+
+    for (size_t i = 0; i < n; i++) {
+        size_t plen = strlen(info[i].ifname);
+
+        if (ifname != NULL && (strncmp(ifname, info[i].ifname, plen) != 0 || ifname[plen] != '-'))
+            continue;
+
+        if (match++ == 0)
+            first = i;
+    }
+
+    if (match > 0) {
+        int off = snprintf(out, out_len, "%s adapter %04x:%04x at USB %s failed USB setup and can't "
+                "be used; check the kernel log, and replug it or use a powered hub", info[first].driver,
+                info[first].vid, info[first].pid, info[first].path);
+
+        if (match > 1 && off > 0 && (size_t) off < out_len)
+            snprintf(out + off, out_len - (size_t) off, " (%zu adapters like this)", match);
+    }
+
+    free(info);
+    return match > 0;
 }
 
 struct uwifi_dev *uwifi_kis_open(const char *ifname, char *error, size_t error_len) {
@@ -103,6 +136,10 @@ void uwifi_kis_close(struct uwifi_dev *dev) {
     uwifi_close(dev);
 }
 
+void uwifi_kis_exit(void) {
+    uwifi_exit();
+}
+
 bool uwifi_kis_alive(struct uwifi_dev *dev) {
     return uwifi_alive(dev);
 }
@@ -116,29 +153,20 @@ void uwifi_kis_hardware(struct uwifi_dev *dev, char *out, size_t len) {
     snprintf(out, len, "%s (%04x:%04x) %s", info->driver, info->vid, info->pid, uwifi_product(dev));
 }
 
+void uwifi_kis_usb_path(struct uwifi_dev *dev, char *out, size_t len) {
+    snprintf(out, len, "%s", uwifi_info(dev)->path);
+}
+
 /* Channels */
 struct uwifi_kis_chan {
     struct uwifi_chan chan;
 };
 
-static const struct ieee80211_channel *kis_find_chan(struct uwifi_dev *dev, enum nl80211_band band, int ch) {
-    const struct ieee80211_supported_band *sband;
-
-    if (band >= NUM_NL80211_BANDS || (sband = uwifi_hw(dev)->wiphy->bands[band]) == NULL)
-        return NULL;
-
-    for (int c = 0; c < sband->n_channels; c++)
-        if (sband->channels[c].hw_value == ch && !(sband->channels[c].flags & IEEE80211_CHAN_DISABLED))
-            return &sband->channels[c];
-
-    return NULL;
-}
-
 /* Every 20MHz channel in a block centred on center_mhz must be usable */
 static bool kis_block_ok(struct uwifi_dev *dev, enum nl80211_band band, u32 center_mhz, int width_mhz) {
     for (u32 f = center_mhz - width_mhz / 2 + 10; f < center_mhz + width_mhz / 2; f += 20) {
         int ch = ieee80211_frequency_to_channel(f);
-        if (ch <= 0 || kis_find_chan(dev, band, ch) == NULL)
+        if (ch <= 0 || uwifi_find_chan(dev, band, ch) == NULL)
             return false;
     }
     return true;
@@ -146,7 +174,7 @@ static bool kis_block_ok(struct uwifi_dev *dev, enum nl80211_band band, u32 cent
 
 static bool kis_make(struct uwifi_dev *dev, enum nl80211_band band, int ch, enum nl80211_chan_width width,
         u32 center, struct uwifi_chan *out) {
-    if (kis_find_chan(dev, band, ch) == NULL || !uwifi_band_width_ok(dev, band, width))
+    if (uwifi_find_chan(dev, band, ch) == NULL || !uwifi_band_width_ok(dev, band, width))
         return false;
 
     if (width != NL80211_CHAN_WIDTH_20) {
@@ -242,6 +270,19 @@ bad:
 
 const char *uwifi_kis_channel_name(const void *chan) {
     return ((const struct uwifi_kis_chan *) chan)->chan.name;
+}
+
+unsigned int uwifi_kis_channel_band(const void *chan) {
+    switch (((const struct uwifi_kis_chan *) chan)->chan.band) {
+        case NL80211_BAND_2GHZ:
+            return 2400;
+        case NL80211_BAND_5GHZ:
+            return 5000;
+        case NL80211_BAND_6GHZ:
+            return 5925;
+        default:
+            return 0;
+    }
 }
 
 int uwifi_kis_set_channel(struct uwifi_dev *dev, const void *chan) {
@@ -355,6 +396,9 @@ int uwifi_kis_set_country(struct uwifi_dev *dev, const char *alpha2) {
 struct kis_rx_ctx {
     uwifi_kis_rx_t rx;
     void *ctx;
+    /* Atomic: set from the capture binary, read and counted on driver threads */
+    unsigned int pass;
+    uint32_t failed_drops;
 };
 
 static struct kis_rx_ctx kis_rx;
@@ -362,13 +406,29 @@ static struct kis_rx_ctx kis_rx;
 static void kis_rx_frame(void *ctx, struct ieee80211_hw *hw, const struct ieee80211_rx_status *status,
         const u8 *data, size_t len) {
     struct kis_rx_ctx *k = ctx;
+    unsigned int pass = __atomic_load_n(&k->pass, __ATOMIC_RELAXED);
     (void) hw;
-    (void) status;
+
+    if (((status->flag & RX_FLAG_FAILED_FCS_CRC) && !(pass & UWIFI_KIS_PASS_FCSFAIL)) ||
+            ((status->flag & RX_FLAG_FAILED_PLCP_CRC) && !(pass & UWIFI_KIS_PASS_PLCPFAIL))) {
+        __atomic_fetch_add(&k->failed_drops, 1, __ATOMIC_RELAXED);
+        return;
+    }
+
     k->rx(k->ctx, data, len);
+}
+
+void uwifi_kis_set_rx_pass(unsigned int pass) {
+    __atomic_store_n(&kis_rx.pass, pass, __ATOMIC_RELAXED);
+}
+
+uint32_t uwifi_kis_rx_failed_drops(void) {
+    return __atomic_load_n(&kis_rx.failed_drops, __ATOMIC_RELAXED);
 }
 
 int uwifi_kis_start(struct uwifi_dev *dev, uwifi_kis_rx_t rx, void *ctx) {
     kis_rx.rx = rx;
     kis_rx.ctx = ctx;
+    __atomic_store_n(&kis_rx.failed_drops, 0, __ATOMIC_RELAXED);
     return uwifi_start_monitor(dev, kis_rx_frame, &kis_rx);
 }

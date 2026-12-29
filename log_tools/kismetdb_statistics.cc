@@ -24,6 +24,7 @@
 #include <iostream>
 #include <tuple>
 
+#include <ctype.h>
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
@@ -38,6 +39,7 @@
 #include "getopt.h"
 #include "nlohmann/json.hpp"
 #include "sqlite3_cpp11.h"
+#include "kis_database_journal.h"
 #include "fmt.h"
 #include "packet_ieee80211.h"
 
@@ -55,7 +57,7 @@ double distance_meters(double lat0, double lon0, double lat1, double lon1) {
 
     double ret = 
         (2 * asin(sqrt(pow(sin(diff_lat / 2), 2) +
-                       cos(lat0) * cos(lat1) * pow(sin(diff_lon / 2), 2)))) * 6731000.0f;
+                       cos(lat0) * cos(lat1) * pow(sin(diff_lon / 2), 2)))) * 6371000.0;
 
     return ret;
 }
@@ -66,6 +68,35 @@ void print_help(char *argv) {
     printf(" -i, --in [filename]          Input kismetdb file\n"
            " -s, --skip-clean             Don't clean (sql vacuum) input database\n"
            " -j, --json                   Dump stats as a JSON dictionary\n");
+}
+
+// Per-file uuid from kismetdb v12 on; empty for older files or a malformed value
+static std::string get_db_uuid(sqlite3 *db) {
+    sqlite3_stmt *stmt = nullptr;
+    std::string ret;
+
+    if (sqlite3_prepare_v2(db, "SELECT db_uuid FROM KISMET", -1, &stmt, nullptr) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return ret;
+    }
+
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        auto t = sqlite3_column_text(stmt, 0);
+        auto l = sqlite3_column_bytes(stmt, 0);
+
+        if (t != nullptr && l == 36)
+            ret = std::string((const char *) t, l);
+    }
+
+    sqlite3_finalize(stmt);
+
+    for (size_t i = 0; i < ret.length(); i++) {
+        bool dash = (i == 8 || i == 13 || i == 18 || i == 23);
+        if (dash ? ret[i] != '-' : !isxdigit((unsigned char) ret[i]))
+            return "";
+    }
+
+    return ret;
 }
 
 int main(int argc, char *argv[]) {
@@ -87,7 +118,6 @@ int main(int argc, char *argv[]) {
     nlohmann::json root;
 
     int sql_r = 0;
-    char *sql_errmsg = NULL;
     sqlite3 *db = NULL;
 
     struct stat statbuf;
@@ -136,12 +166,16 @@ int main(int argc, char *argv[]) {
     }
 
     if (!skipclean) {
-        fmt::print(stderr, "* Cleaning database '{}'...\n", in_fname);
+        fmt::print(stderr, "* Preparing database '{}'...\n", in_fname);
 
-        sql_r = sqlite3_exec(db, "VACUUM;", NULL, NULL, &sql_errmsg);
+        std::string skipped, vacuum_err;
+        sql_r = kismetdb_journal::vacuum_if_finished(db, skipped, vacuum_err);
+
+        if (!skipped.empty())
+            fmt::print(stderr, "* Not cleaning '{}': {}\n", in_fname, skipped);
 
         if (sql_r != SQLITE_OK) {
-            fmt::print(stderr, "ERROR:  Unable to clean up (vacuum) database before copying: {}\n", sql_errmsg);
+            fmt::print(stderr, "ERROR:  Unable to clean up (vacuum) database before copying: {}\n", vacuum_err);
             sqlite3_close(db);
             exit(1);
         }
@@ -160,10 +194,16 @@ int main(int argc, char *argv[]) {
         auto version_ret = version_query.run();
         auto db_version = sqlite3_column_as<int>(*version_ret, 0);
 
+        auto db_uuid = get_db_uuid(db);
+
         if (outputjson) {
             root["kismetdb_version"] = db_version;
+            if (db_uuid.length())
+                root["kismetdb_uuid"] = db_uuid;
         } else {
             fmt::print("  KismetDB version: {}\n", db_version);
+            if (db_uuid.length())
+                fmt::print("  KismetDB UUID: {}\n", db_uuid);
             fmt::print("\n");
         }
 

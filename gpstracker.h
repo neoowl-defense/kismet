@@ -23,6 +23,7 @@
 
 #include "eventbus.h"
 #include "globalregistry.h"
+#include "kis_external_policy.h"
 #include "kis_mutex.h"
 #include "kis_net_beast_httpd.h"
 #include "packet.h"
@@ -82,8 +83,27 @@ public:
     // Register a gps builder prototype
     void register_gps_builder(shared_gps_builder in_builder);
 
+    enum class create_result : uint8_t {
+        ok,
+        // Another GPS already has the UUID this definition gives (uuid= or derived)
+        duplicate_uuid,
+        failed,
+    };
+
     // Create a GPS from a definition string
     std::shared_ptr<kis_gps> create_gps(std::string in_definition);
+    std::shared_ptr<kis_gps> create_gps(const std::string& in_definition, create_result& out_result);
+
+    // The GPS named in_name, or a new one from in_definition, under one lock so callers naming
+    // the same new GPS at once get the same one.  A failed create returns nullptr with the reason
+    // in out_error, unlogged, for the caller to report once its own locks are released.
+    std::shared_ptr<kis_gps> find_or_create_gps(const std::string& in_name, const std::string& in_definition,
+            std::string& out_error);
+
+    // Warn about a definition from the config or the API with strays or option names with
+    // spaces around them (config_definition_stray_message), once per definition: the API can
+    // be asked again.  Not for definitions Kismet builds (meta GPS from sources).
+    void warn_definition_strays(const std::string& in_definition);
 
     // Find the next available name for a gps, named interface style as 
     // name, name1, name2, etc
@@ -103,9 +123,6 @@ public:
     std::shared_ptr<kis_gps_packinfo> get_best_location();
 	void get_best_location(kis_gps_packinfo& location);
 
-    // Populate packets that don't have a GPS location
-    static int kis_gpspack_hook(CHAINCALL_PARMS);
-
     static std::string event_gps_location() { return "GPS_LOCATION"; }
 
 protected:
@@ -122,6 +139,11 @@ protected:
     // Extra field we insert into a location record
     int tracked_uuid_addition_id;
 
+    // create_gps under gpsmanager_mutex; the message to send once it is released goes in
+    // out_error
+    std::shared_ptr<kis_gps> create_gps_locked(const std::string& in_definition, create_result& out_result,
+            std::string& out_error);
+
     // Logging function
     void log_snapshot_gps();
     void log_snapshot_satellites();
@@ -136,6 +158,14 @@ protected:
     std::shared_ptr<time_tracker> timetracker;
     int event_timer_id;
     std::shared_ptr<event_bus> eventbus;
+
+    // Writes the GPS position into each kismetdb file as it opens
+    unsigned long database_open_evt_id = 0;
+
+    // Repeats of warn_definition_strays.  The mutex is a leaf, taken alone, with nothing logged
+    // under it.
+    kis_mutex definition_warning_mutex{"gps_tracker definition warnings"};
+    kis_repeat_log_registry definition_warning_gates;
 };
 
 #endif

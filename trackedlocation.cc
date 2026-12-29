@@ -117,7 +117,7 @@ kis_tracked_location_triplet&
         clear_time_sec();
 
     if (in.has_time_usec())
-        set_time_usec(in.get_only_time_sec());
+        set_time_usec(in.get_only_time_usec());
     else
         clear_time_usec();
 
@@ -173,6 +173,7 @@ kis_tracked_location_full::kis_tracked_location_full(const kis_tracked_location_
         __ImportId(spd_id, p);
         __ImportId(heading_id, p);
         __ImportId(magheading_id, p);
+        __ImportId(heading_valid_id, p);
 
         reserve_fields(nullptr);
 }
@@ -190,8 +191,12 @@ kis_tracked_location_full::kis_tracked_location_full(const kis_gps_packinfo *src
         set_speed(src->speed);
     }
 
-    if (src->heading != 0) {
+    if (src->heading != 0 || src->heading_valid) {
         set_heading(src->heading);
+    }
+
+    if (src->heading_valid) {
+        set_heading_valid(1);
     }
 
     if (src->magheading != 0) {
@@ -217,8 +222,13 @@ void kis_tracked_location_full::set(kis_gps_packinfo *in_packinfo) {
     if (in_packinfo->speed != 0)
         set_speed(in_packinfo->speed);
 
-    if (in_packinfo->heading != 0)
+    if (in_packinfo->heading != 0 || in_packinfo->heading_valid)
         set_heading(in_packinfo->heading);
+
+    if (in_packinfo->heading_valid)
+        set_heading_valid(1);
+    else
+        clear_heading_valid();
 
     set_time_sec(in_packinfo->tv.tv_sec);
     set_time_usec(in_packinfo->tv.tv_usec);
@@ -243,7 +253,7 @@ kis_tracked_location_full& kis_tracked_location_full::operator= (const kis_track
         clear_time_sec();
 
     if (in.has_time_usec())
-        set_time_usec(in.get_only_time_sec());
+        set_time_usec(in.get_only_time_usec());
     else
         clear_time_usec();
 
@@ -262,6 +272,11 @@ kis_tracked_location_full& kis_tracked_location_full::operator= (const kis_track
     else
         clear_magheading();
 
+    if (in.has_heading_valid())
+        set_heading_valid(in.get_only_heading_valid());
+    else
+        clear_heading_valid();
+
     return *this;
 }
 
@@ -276,6 +291,10 @@ void kis_tracked_location_full::register_fields() {
 
     magheading_id =
         register_dynamic_field<tracker_element_float>("kismet.common.location.magheading", "magnetic heading (degrees)");
+
+    heading_valid_id =
+        register_dynamic_field<tracker_element_uint8>("kismet.common.location.heading_valid",
+                "1 when the heading is known; absent when it isn't (the heading, often 0, then means nothing)");
 }
 
 void kis_tracked_location_full::reserve_fields(std::shared_ptr<tracker_element_map> e) {
@@ -332,13 +351,13 @@ kis_tracked_location::kis_tracked_location(const kis_tracked_location *p) :
 }
 
 void kis_tracked_location::add_loc_with_avg(double in_lat, double in_lon, double in_alt,
-        unsigned int fix, double in_speed, double in_heading) {
+        unsigned int fix, double in_speed, std::optional<double> in_heading, const struct timeval *tv) {
 
     if (fix < 2) {
         return;
     }
 
-    add_loc(in_lat, in_lon, in_alt, fix, in_speed, in_heading);
+    add_loc(in_lat, in_lon, in_alt, fix, in_speed, in_heading, tv);
 
     if (avg_loc == nullptr) {
         // We probably have a last location; set the ID anyhow to make sure; if we don't,
@@ -387,7 +406,7 @@ void kis_tracked_location::add_loc_with_avg(double in_lat, double in_lon, double
 }
 
 void kis_tracked_location::add_loc(double in_lat, double in_lon, double in_alt,
-        unsigned int fix, double in_speed, double in_heading) {
+        unsigned int fix, double in_speed, std::optional<double> in_heading, const struct timeval *tv) {
 
     if (fix < 2) {
         return;
@@ -419,7 +438,14 @@ void kis_tracked_location::add_loc(double in_lat, double in_lon, double in_alt,
     last_loc->set_alt(in_alt);
     last_loc->set_fix(fix);
     last_loc->set_speed(in_speed);
-    last_loc->set_heading(in_heading);
+    last_loc->set_heading_known(in_heading);
+    if (tv != nullptr && tv->tv_sec != 0) {
+        last_loc->set_time_sec(tv->tv_sec);
+        last_loc->set_time_usec(tv->tv_usec);
+    } else {
+        last_loc->set_time_sec(Globalreg::globalreg->last_tv_sec);
+        last_loc->clear_time_usec();
+    }
 
 	if (in_lat != 0 && in_lon != 0) {
 		double min_lat = min_loc->get_lat();

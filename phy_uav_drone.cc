@@ -19,6 +19,7 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "devicetracker.h"
@@ -27,52 +28,11 @@
 #include "messagebus.h"
 #include "phy_80211.h"
 #include "phy_uav_drone.h"
+#include "timetracker.h"
 
 void uav_manuf_match::set_uav_manuf_ssid_regex(const std::string& in_regexstr) {
-#if defined(HAVE_LIBPCRE1)
-    const char *compile_error, *study_error;
-    int erroroffset;
-    std::ostringstream errordesc;
-
-    re = pcre_compile(in_regexstr.c_str(), 0, &compile_error, &erroroffset, NULL);
-
-    if (re == NULL) {
-        errordesc << "Could not parse PCRE expression: " << compile_error << 
-            "at character " << erroroffset << " (" << in_regexstr.substr(erroroffset, 5) <<
-            ")";
-        throw std::runtime_error(errordesc.str());
-    }
-
-    study = pcre_study(re, 0, &study_error);
-    
-    if (study_error != NULL) {
-        errordesc << "Could not parse PCRE expression, optimization failure: " << study_error;
-        throw std::runtime_error(errordesc.str());
-    }
-#elif defined(HAVE_LIBPCRE2)
-    PCRE2_SIZE erroroffset;
-    int errornumber;
-
-    re = NULL;
-    match_data = NULL;
-
-    re = pcre2_compile((PCRE2_SPTR8) in_regexstr.c_str(),
-       PCRE2_ZERO_TERMINATED, 0, &errornumber, &erroroffset, NULL);
-
-    if (re == nullptr) {
-        PCRE2_UCHAR buffer[256];
-        pcre2_get_error_message(errornumber, buffer, sizeof(buffer));
-        const auto e = fmt::format("Could not parse PCRE regex: {} at {}",
-                (int) erroroffset, (char *) buffer);
-        throw std::runtime_error(e);
-    }
-
-	match_data = pcre2_match_data_create_from_pattern(re, NULL);
-#else
-    throw std::runtime_error("Cannot set PCRE match for SSID; Kismet was not compiled with PCRE "
-            "support");
-#endif
-
+    // Without PCRE this throws, so an ssid rule is refused rather than never matching
+    re.emplace(in_regexstr);
     uav_manuf_ssid_regex->set(in_regexstr);
 }
 
@@ -119,7 +79,8 @@ void uav_tracked_remoteid::add_auth_page(const odid::auth_msg& a) {
     auth_page_mask = 0;
 }
 
-bool uav_manuf_match::match_record(const mac_addr& in_mac, const std::string& in_ssid) {
+bool uav_manuf_match::match_record(const mac_addr& in_mac, const std::string& in_ssid,
+        kis_regex::skip_log& skips) {
     if (get_uav_manuf_mac().longmac != 0) {
         if (get_uav_manuf_mac() == in_mac) {
             if (get_uav_manuf_partial() || get_uav_manuf_ssid_regex() == "")
@@ -129,22 +90,7 @@ bool uav_manuf_match::match_record(const mac_addr& in_mac, const std::string& in
         }
     }
 
-#if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
-    int r;
-#if defined(HAVE_LIBPCRE1)
-    int ovector[128];
-
-    r = pcre_exec(re, study, in_ssid.c_str(), in_ssid.length(), 0, 0, ovector, 128);
-#elif defined(HAVE_LIBPCRE2)
-    r = pcre2_match(re, (PCRE2_SPTR8) in_ssid.c_str(), in_ssid.length(), 
-            0, 0, match_data, NULL);
-#endif
-
-    if (r >= 0)
-        return true;
-#endif
-
-    return false;
+    return re && kis_regex::match_packet_text(*re, in_ssid, skips);
 }
 
 
@@ -180,6 +126,11 @@ kis_uav_phy::kis_uav_phy(int in_phyid) :
     dji_manuf =
         Globalreg::globalreg->manufdb->make_manuf("DJI");
 
+    // Drones seen over Wi-Fi or BTLE keep their phy's type and are shown as drones
+    devicetracker->get_cached_display_type("DRONEID", "Drone / UAV");
+    devtype_uav = devicetracker->get_cached_display_type("Drone / UAV");
+    devtype_dji = devicetracker->get_cached_display_type("DJI UAV");
+
     // Tag into the packet chain at the very end so we've gotten all the other tracker
     // elements already
     packetchain->register_handler(kis_uav_phy::common_classifier, this, CHAINPOS_TRACKER, 65535);
@@ -190,9 +141,22 @@ kis_uav_phy::kis_uav_phy(int in_phyid) :
     httpregistry->register_js_module("kismet_ui_uav", "js/kismet.ui.uav.js");
 
     // Parse the ssid regex options
-    auto uav_lines = Globalreg::globalreg->kismet_config->fetch_opt_vec("uav_match");
+    auto uav_lines = Globalreg::globalreg->kismet_config->fetch_opt_vec("uav.match");
     for (auto l : uav_lines)
         parse_manuf_definition(l);
+
+    const bool any_ssid = std::any_of(manuf_match_vec->begin(), manuf_match_vec->end(), [](const auto& m) {
+            return std::static_pointer_cast<uav_manuf_match>(m)->get_uav_manuf_ssid_regex() != "";
+        });
+
+    if (any_ssid)
+        regex_skip_timer = Globalreg::fetch_mandatory_global_as<time_tracker>()->register_timer(
+                SERVER_TIMESLICES_SEC * 10, nullptr, 1, [this](int) -> int {
+                    if (const auto n = uav_skips.take(); n != 0)
+                        _MSG_ERROR("uav.match: {} SSID matches hit the regex limits in the last minute and "
+                                "were treated as not matching; a rule's ssid regex is too costly", n);
+                    return 1;
+                });
 
     auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
 
@@ -202,7 +166,11 @@ kis_uav_phy::kis_uav_phy(int in_phyid) :
 }
 
 kis_uav_phy::~kis_uav_phy() {
-
+    if (regex_skip_timer >= 0) {
+        auto timetracker = Globalreg::fetch_global_as<time_tracker>(time_tracker::global_name());
+        if (timetracker != nullptr)
+            timetracker->remove_timer(regex_skip_timer);
+    }
 }
 
 
@@ -245,10 +213,19 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
             if (basedev == nullptr || basedev->get_macaddr() != remoteid->device_mac)
                 continue;
 
-            kis_device_lock dlk(basedev, false);
-            uavphy->handle_remoteid(basedev, remoteid, in_pack);
+            {
+                kis_device_lock dlk(basedev, false);
+                uavphy->handle_remoteid(basedev, remoteid, in_pack);
+            }
+
+            if (dot11info != nullptr)
+                uavphy->add_remoteid_wifi(remoteid->device_mac);
+
             break;
         }
+    } else if (dot11info != nullptr && devinfo != nullptr &&
+            uavphy->remoteid_wifi_any.load(std::memory_order_relaxed)) {
+        uavphy->retype_remoteid_wifi(devinfo);
     }
 
     // Handle JSON packets from droneid rf
@@ -293,7 +270,8 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
             in_pack->common_info.phyid = uavphy->fetch_phy_id();
             in_pack->common_info.datasize = 0;
 
-            in_pack->common_info.freq_khz = freq * 1000;
+            if (freq_bounds::khz_valid(freq * 1000))
+                in_pack->common_info.freq_khz = freq * 1000;
 
             in_pack->common_info.source = dronemac;
             in_pack->common_info.transmitter = dronemac;
@@ -316,9 +294,10 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
                 // vector for 2d speed over ground here
                 double speed = std::sqrt((speed_e * speed_e) + (speed_n * speed_n));
 
-                // Absolute altitude of drone, not height from takeoff
+                // Absolute altitude of drone, not height from takeoff; a drone that isn't
+                // moving has no course
                 in_pack->reported_gps.set_reported(drone_lat, drone_lon, drone_alt,
-                        speed, heading, 0, in_pack->ts);
+                        speed, speed > 0 ? std::optional<double>(heading) : std::nullopt, 0, in_pack->ts);
 
                 flags |= UCD_UPDATE_REPORTED_LOCATION;
             }
@@ -334,7 +313,7 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
             kis_device_lock dlk(basedev, false);
 
             basedev->set_manuf(uavphy->dji_manuf);
-            basedev->set_tracker_type_string(uavphy->devicetracker->get_cached_devicetype("DJI UAV"));
+            basedev->set_display_type(uavphy->devtype_dji);
             basedev->set_devicename(fmt::format("{}-{}", dev_type, serial_no));
 
             auto uavdev = basedev->get_sub_as<uav_tracked_device>(uavphy->uav_device_id);
@@ -350,7 +329,7 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
                 uavdev->set_uav_match_type("DroneID RF");
                 uavdev->set_uav_serialnumber(serial_no);
 
-                _MSG_INFO("Detected new DJI DroneID RF UAV {} serial {}", dev_type, serial_no);
+                _MSG_INFO("Detected new DJI DroneID RF UAV {} serial {}", dev_type, censor::ident(serial_no));
             }
 
             if (home_lat != 0 && home_lon != 0) {
@@ -469,23 +448,9 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
                     if (uavdev->get_uav_manufacturer() == "")
                         uavdev->set_uav_manufacturer("DJI");
 
-                    if (uavdev->get_uav_model() == "")
-                        uavdev->set_uav_model(flightinfo->product_type_str());
-
-                    // Set the home location
-                    if (flightinfo->home_lat() != 0 && flightinfo->home_lon() != 0) {
-                        auto homeloc = uavdev->get_home_location();
-                        homeloc->set_location(flightinfo->home_lat(), flightinfo->home_lon());
-                        homeloc->set_fix(2);
-                    }
-
-                    if (flightinfo->app_lat() != 0 && flightinfo->app_lon() != 0) {
-                        auto apploc = uavdev->get_app_location();
-                        apploc->set_location(flightinfo->app_lat(), flightinfo->app_lon());
-                        apploc->set_fix(2);
-                    }
-
-                } 
+                    // Product type and the home and app locations aren't decoded from the
+                    // flight reg record, so they don't set the model or locations
+                }
                
                 auto flightpurpose = dot11info->droneid->flight_purpose_record();
                 if (flightpurpose != NULL) {
@@ -515,7 +480,7 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
             for (auto mi : *(uavphy->manuf_match_vec)) {
                 auto m = std::static_pointer_cast<uav_manuf_match>(mi);
 
-                if (m->match_record(dot11info->bssid_mac, dot11info->ssid)) {
+                if (m->match_record(dot11info->bssid_mac, dot11info->ssid, uavphy->uav_skips)) {
                     auto uavdev =
                         basedev->get_sub_as<uav_tracked_device>(uavphy->uav_device_id);
 
@@ -541,6 +506,41 @@ int kis_uav_phy::common_classifier(CHAINCALL_PARMS) {
     return 1;
 }
 
+void kis_uav_phy::add_remoteid_wifi(const mac_addr& mac) {
+    {
+        std::shared_lock lk(remoteid_wifi_mutex);
+        if (remoteid_wifi_macs.contains(mac))
+            return;
+    }
+
+    std::unique_lock lk(remoteid_wifi_mutex);
+    if (remoteid_wifi_macs.size() >= max_remoteid_wifi)
+        return;
+    remoteid_wifi_macs.insert(mac);
+    remoteid_wifi_any.store(true, std::memory_order_relaxed);
+}
+
+void kis_uav_phy::retype_remoteid_wifi(const std::shared_ptr<kis_tracked_device_info>& devinfo) {
+    std::array<kis_tracked_device_base *, 4> found{};
+    size_t nfound = 0;
+
+    {
+        std::shared_lock lk(remoteid_wifi_mutex);
+        for (const auto& di : devinfo->devrefs) {
+            if (di.second != nullptr && nfound < found.size() &&
+                    remoteid_wifi_macs.contains(di.second->get_macaddr()))
+                found[nfound++] = di.second.get();
+        }
+    }
+
+    // devinfo holds the devices for the rest of the packet
+    for (size_t i = 0; i < nfound; i++) {
+        kis_device_lock dlk(found[i], false);
+        if (found[i]->get_sub_as<uav_tracked_device>(uav_device_id) != nullptr)
+            found[i]->set_display_type(devtype_uav);
+    }
+}
+
 void kis_uav_phy::handle_remoteid(const std::shared_ptr<kis_tracked_device_base>& basedev,
         const std::shared_ptr<uav_remoteid_packinfo>& rid, const std::shared_ptr<kis_packet>& in_pack) {
     auto uavdev = basedev->get_sub_as<uav_tracked_device>(uav_device_id);
@@ -555,8 +555,8 @@ void kis_uav_phy::handle_remoteid(const std::shared_ptr<kis_tracked_device_base>
     if (rec == nullptr)
         return;
 
-    // Every packet, since the Wi-Fi phy re-types beaconing devices as access points
-    basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Drone / UAV"));
+    // Every packet, since the Wi-Fi phy shows beaconing devices as access points
+    basedev->set_display_type(devtype_uav);
 
     // Announce once the first UAS ID arrives; location messages often come first
     auto uas_id = [&rec]() -> std::string {
@@ -695,10 +695,10 @@ void kis_uav_phy::handle_remoteid(const std::shared_ptr<kis_tracked_device_base>
                 // The drone's position is also its reported location (speed
                 // in km/h, like every gps record); the caller holds the device lock
                 in_pack->reported_gps.set_reported(l.lat, l.lon, l.alt_geo_valid ? l.alt_geo : 0,
-                        l.speed_valid ? l.speed_h * 3.6 : 0, l.direction_valid ? l.direction : 0,
+                        l.speed_valid ? l.speed_h * 3.6 : 0,
+                        l.direction_valid ? std::optional<double>(l.direction) : std::nullopt,
                         l.alt_geo_valid ? 3 : 2, in_pack->ts);
-                devicetracker->update_location_set(basedev->get_reported_location(), in_pack->reported_gps,
-                        in_pack, [&basedev]() { return basedev->get_reported_location_cloud(); });
+                devicetracker->update_reported_location(basedev, "UAV", in_pack);
 
                 auto tvec = uavdev->get_uav_telem_history();
                 tvec->push_back(telem);
@@ -778,7 +778,7 @@ void kis_uav_phy::handle_remoteid(const std::shared_ptr<kis_tracked_device_base>
 
     if (!had_id && uas_id().length() != 0)
         _MSG_INFO("Detected new Remote ID UAV {} ({}) ID '{}'", basedev->get_macaddr(),
-                rid->transport != nullptr ? rid->transport : "unknown", uas_id());
+                rid->transport != nullptr ? rid->transport : "unknown", censor::ident(uas_id()));
 }
 
 bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
@@ -787,7 +787,7 @@ bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
     size_t cpos = in_def.find(':');
 
     if (cpos == std::string::npos) {
-        _MSG("Invalid 'uav_match' configuration line, expected 'name:option1=\"...\","  
+        _MSG("Invalid 'uav.match' configuration line, expected 'name:option1=\"...\","
                 "option2=\"...\" but got '" + in_def + "'", MSGFLAG_ERROR);
         return false;
     }
@@ -798,7 +798,7 @@ bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
         auto mi = std::static_pointer_cast<uav_manuf_match>(i);
 
         if (mi->get_uav_match_name() == name) {
-            _MSG_INFO("Invalid 'uav_match=' configuration line, match name '{}' already in use.",
+            _MSG_INFO("Invalid 'uav.match=' configuration line, match name '{}' already in use.",
                     name);
             return false;
         }
@@ -814,7 +814,7 @@ bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
     bool matchany = fetch_opt_bool("match_any", &optvec, false);
 
     if (manuf_name == "") {
-        _MSG("Invalid 'uav_match' configuration line, expected 'name=\"...\"' in definition, "
+        _MSG("Invalid 'uav.match' configuration line, expected 'name=\"...\"' in definition, "
                 "but got '" + in_def + "'", MSGFLAG_ERROR);
         return false;
     }
@@ -825,7 +825,7 @@ bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
         mac = mac_addr(macstr);
 
         if (mac.state.error) {
-            _MSG("Invalid 'uav_match' configuration line, expected 'mac=macaddr' in definition, "
+            _MSG("Invalid 'uav.match' configuration line, expected 'mac=macaddr' in definition, "
                     "but got an invalid mac in '" + in_def + "'", MSGFLAG_ERROR);
             return false;
         }
@@ -849,7 +849,7 @@ bool kis_uav_phy::parse_manuf_definition(std::string in_def) {
 
         manufmatch->set_uav_manuf_partial(matchany);
     } catch (const std::exception& e) {
-        _MSG_ERROR("Invalid 'uav_match=' configuration line: {} in devinition '{}'",
+        _MSG_ERROR("Invalid 'uav.match=' configuration line: {} in devinition '{}'",
                 e.what(), in_def);
         return false;
     }

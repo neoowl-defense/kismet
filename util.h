@@ -38,7 +38,9 @@
 #include <math.h>
 #include <string.h>
 
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <string>
 #include <map>
 #include <vector>
@@ -54,8 +56,12 @@
 #include <sstream>
 #include <future>
 #include <exception>
+#include <optional>
 #include <string_view>
+#include <limits>
+#include <memory>
 #include <type_traits>
+#include <utility>
 
 #include <sys/time.h>
 
@@ -78,6 +84,16 @@
 // a pure ascii string if we can't confirm that it's UTF8
 std::string munge_to_printable(const std::string& in_str) noexcept;
 std::string munge_to_printable(const char *begin, size_t len) noexcept;
+
+// Text for logs and display, from at most the first max_len bytes cut back to a character
+// boundary ("..." appended when cut): valid UTF-8 is kept, controls and hidden code points
+// become \uXXXX and invalid bytes \xNN.  Quotes and backslashes are left as they are for
+// the output encoder (JSON, kismetdb) to escape.
+std::string munge_to_display(std::string_view in_str, size_t max_len);
+
+// A device ipdata IPv4 address (first octet in the top byte, on every host) as dotted text
+// in buf; the view points into buf
+std::string_view ipv4_text(uint32_t addr, std::array<char, 16>& buf);
 
 std::string str_lower(const std::string& in_str);
 std::string str_upper(const std::string& in_str);
@@ -178,6 +194,10 @@ std::string fetch_opt(const std::string& in_key, std::vector<opt_pair> *in_vec,
 int fetch_opt_bool(const std::string& in_key, std::vector<opt_pair> *in_vec, int dvalue);
 std::vector<std::string> fetch_opt_vec(const std::string& in_key, std::vector<opt_pair> *in_vec);
 
+std::string fetch_opt(const std::string& in_key, const std::vector<opt_pair>& in_vec,
+        const std::string& d_value = "");
+std::vector<std::string> fetch_opt_vec(const std::string& in_key, const std::vector<opt_pair>& in_vec);
+
 // Quick fetch of strings from a map of options
 std::string fetch_opt(const std::string& in_key, const std::map<std::string, std::string>& in_map, 
         std::string dvalue = "");
@@ -185,33 +205,79 @@ int fetch_opt_bool(const std::string& in_key, const std::map<std::string, std::s
         int dvalue = 0);
 
 int string_to_opts(const std::string& in_line, const std::string& in_sep, std::vector<opt_pair> *in_vec);
-void append_to_opts(const std::string& opt, const std::string& val, std::vector<opt_pair> *in_vec);
-void replace_all_opts(const std::string& opt, const std::string& val, std::vector<opt_pair> *in_vec);
 
+// A string_to_n value that isn't a valid T.  The text never includes the value, which may
+// come from a web request; the web server answers one thrown from an endpoint with a 400
+struct string_parse_error : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Parse all of s, apart from surrounding whitespace, as a T or throw string_parse_error.
+// Integers allow one leading '+' and, in base 16, a 0x prefix; '-' on an unsigned type,
+// trailing text and out-of-range values are errors.  Other types use their operator>>.
 template<typename T>
-T string_to_n(const std::string& s, std::ios_base&(*base)(std::ios_base &) = nullptr) {
-    std::stringstream ss(s);
-    T t;
+T string_to_n(std::string_view s, int base = 10) {
+    constexpr std::string_view ws{" \t\r\n\v\f"};
+    const auto first = s.find_first_not_of(ws);
+    const auto trimmed = first == std::string_view::npos ? std::string_view{} :
+        s.substr(first, s.find_last_not_of(ws) - first + 1);
 
-    if (base != nullptr)
-        ss >> base;
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool> &&
+            !std::is_same_v<T, char> && !std::is_same_v<T, signed char> &&
+            !std::is_same_v<T, unsigned char>) {
+        auto v = trimmed;
+        bool prefixed = false;
 
-    ss >> t;
+        if (v.starts_with('+')) {
+            v.remove_prefix(1);
+            prefixed = true;
+        }
 
-    if (ss.fail())
-        throw std::runtime_error(fmt::format("unable to parse string value '{}' as {}", s,
-                    typeid(T).name()));
+        if (base == 16 && (v.starts_with("0x") || v.starts_with("0X"))) {
+            v.remove_prefix(2);
+            prefixed = true;
+        }
 
-    return t;
+        T t{};
+        const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), t, base);
+
+        if (!v.empty() && !(prefixed && v.starts_with('-')) && ec == std::errc{} &&
+                end == v.data() + v.size())
+            return t;
+    } else {
+        std::istringstream ss{std::string{trimmed}};
+        T t;
+
+        if (base == 16)
+            ss >> std::hex;
+
+        if (ss >> t) {
+            ss >> std::ws;
+            if (ss.eof())
+                return t;
+        }
+    }
+
+    throw string_parse_error("invalid value");
 }
 
 template<typename T>
-T string_to_n_dfl(const std::string& s, T dvalue) {
+T string_to_n_dfl(std::string_view s, T dvalue) {
     try {
         return string_to_n<T>(s);
     } catch (const std::exception& e) {
         return dvalue;
     }
+}
+
+// First element of a page of results; saturates so a hostile page or length can't wrap
+constexpr unsigned int page_window_start(unsigned int page, unsigned int len) {
+    auto start = static_cast<uint64_t>(page) * len;
+
+    if (start > std::numeric_limits<unsigned int>::max())
+        return std::numeric_limits<unsigned int>::max();
+
+    return static_cast<unsigned int>(start);
 }
 
 // String compare, 1 true 0 false -1 unknown, or default value as provided
@@ -253,7 +319,10 @@ std::vector<smart_word_token> base_str_tokenize(const std::string& in_str,
 // of the token, no abc"def ghi"
 std::vector<std::string> quote_str_tokenize(const std::string& in_str, const std::string& in_split);
 
-// Smart tokenizer that uses zero-copy string views
+// Smart tokenizer that uses zero-copy string views.  Empty fields are kept, including
+// a trailing one ("a," gives "a" and ""); an empty input gives no fields, and an empty
+// in_split returns the whole input as one field.  A field may be wrapped in in_quote;
+// a missing closing quote or text after it other than in_split throws runtime_error.
 std::vector<std::string_view> base_sv_tokenize(const std::string_view& in_str,
         const std::string& in_split, const std::string& in_quote);
 
@@ -263,10 +332,6 @@ std::vector<std::string_view> quote_sv_tokenize(const std::string_view& in_str,
 std::string in_line_wrap(const std::string& in_txt, unsigned int in_hdr_len, unsigned int in_max_len);
 std::vector<std::string> line_wrap(const std::string& in_txt, unsigned int in_hdr_len, unsigned int in_maxlen);
 
-#ifdef SYS_LINUX
-int fetch_sys_loadavg(uint8_t *in_avgmaj, uint8_t *in_avgmin);
-#endif
-
 // Adler-32 incremental checksum, performs a non-contiguous checksum over 
 // multiple records.
 // Caller must set s1 and s2 to 0 for the initial call and provide them for
@@ -275,30 +340,8 @@ uint32_t adler32_append_checksum(const void *in_buf, size_t in_len, uint32_t cs)
 uint32_t adler32_checksum(const void *in_buf, size_t in_len);
 uint32_t adler32_checksum(const std::string& in_buf);
 
-// 802.11 checksum functions, derived from the BBN USRP 802.11 code
+// 802.11 FCS polynomial
 #define IEEE_802_3_CRC32_POLY	0xEDB88320
-unsigned int update_crc32_80211(unsigned int crc, const unsigned char *data,
-        int len, unsigned int poly);
-void crc32_init_table_80211(unsigned int *crc32_table);
-unsigned int crc32_le_80211(unsigned int *crc32_table, const unsigned char *buf,
-        int len);
-
-
-// Simple lexer for "advanced" filter stuff and other tools
-#define _kis_lex_none			0
-#define _kis_lex_string			1
-#define _kis_lex_quotestring	2
-#define _kis_lex_popen			3
-#define _kis_lex_pclose			4
-#define _kis_lex_negate			5
-#define _kis_lex_delim			6
-
-typedef struct {
-    int type;
-    std::string data;
-} _kis_lex_rec;
-
-std::list<_kis_lex_rec> LexString(std::string in_line, std::string& errstr);
 
 #define LAT_CONVERSION_FACTOR 10000000
 #define LON_CONVERSION_FACTOR 10000000
@@ -311,7 +354,6 @@ std::list<_kis_lex_rec> LexString(std::string in_line, std::string& errstr);
  * Documentation on these formats can be found in the PPI-GEOLOCATION specification
  */
 double fixed3_7_to_double(u_int32_t in);
-double fixed3_6_to_double(u_int32_t in);
 double fixed6_4_to_double(u_int32_t in);
 
 u_int32_t double_to_fixed3_7(double in);
@@ -320,9 +362,7 @@ u_int32_t double_to_fixed6_4(double in);
 
 /*
  * Some values are encoded as 32-bit unsigned nano-second counters.
- * Usually we want to display these values as doubles.
  */
-double    ns_to_double(u_int32_t in);
 u_int32_t double_to_ns(double in);
 
 // Utility class for doing conditional thread locking; allows one thread to wait
@@ -439,6 +479,18 @@ struct membuf : public std::streambuf {
 // Local copy of strerror_r because glibc did such an amazingly poor job of it
 std::string kis_strerror_r(int errnum);
 
+// Replace a file with data and the given mode, via a uniquely named temp file beside it,
+// synced and renamed over it, then the directory synced; a crash never leaves half a file,
+// and nothing planted at the temp path is followed or truncated.  False and err on failure
+bool write_file_atomic(const std::string& path, const std::string& data, mode_t mode,
+        std::string& err);
+
+// write_file_atomic, readable only by the user
+bool write_private_file(const std::string& path, const std::string& data, std::string& err);
+
+// realpath() as a string, or nullopt when the path can't be resolved (errno is set)
+std::optional<std::string> realpath_string(const std::string& path);
+
 double ts_to_double(struct timeval ts);
 double ts_now_to_double();
 
@@ -449,6 +501,11 @@ std::string hex_to_bytes(const std::string& in);
 size_t hex_to_bytes(const std::string_view& in, uint8_t *buf_begin, size_t buf_len);
 
 void thread_set_process_name(const std::string& name);
+
+// Without blocking or reading anything, whether the peer of a connected socket has
+// closed it, reset it, or shut down its sending side; data waiting to be read (such as
+// a pipelined request) doesn't count as closed
+bool socket_peer_closed(int fd);
 
 // Closure promise; executes a function as it leaves scope
 class closure_promise {
@@ -461,6 +518,47 @@ public:
     }
 protected:
     std::function<void (void)> promise;
+};
+
+// A callback that runs once when an event fires, on whichever side comes second: fire()
+// runs the callback already set, and set() after fire() runs its callback at once.  The
+// callback always runs outside the lock.
+class closure_once {
+public:
+    // Store cb, or run it now when fire() already happened or run_now is set.  Replaces a
+    // callback set earlier and not yet run.
+    void set(std::function<void ()> cb, bool run_now = false) {
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+
+            if (!fired_ && !run_now) {
+                cb_ = std::move(cb);
+                return;
+            }
+        }
+
+        if (cb)
+            cb();
+    }
+
+    // Run the stored callback, if any; every later set() runs its own at once
+    void fire() {
+        std::function<void ()> cb;
+
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            fired_ = true;
+            cb = std::exchange(cb_, nullptr);
+        }
+
+        if (cb)
+            cb();
+    }
+
+protected:
+    std::mutex mutex_;
+    bool fired_{false};
+    std::function<void ()> cb_;
 };
 
 // Basic constant-time string compare for passwords and session keys
@@ -495,115 +593,12 @@ struct constant_time_string_compare_ne {
 
 };
 
-struct future_stringbuf_timeout : public std::exception {
-    const char *what() const throw () {
-        return "timed out";
-    }
-};
-
-struct future_stringbuf : public std::stringbuf {
-public:
-    future_stringbuf(size_t chunk = 1024) :
-        std::stringbuf{},
-        chunk{chunk}, 
-        blocking{false},
-        done{true} { }
-
-    bool is_complete() const { return done; }
-    void complet() {
-        done = true;
-        sync();
-    }
-
-    void cancel() {
-        done = true;
-        sync();
-    }
-
-    size_t size() const { return str().size(); }
-
-    void wait() {
-        if (blocking)
-            throw std::runtime_error("future_stream already blocking");
-
-        if (done || str().size())
-            return;
-
-        blocking = true;
-
-        data_available_pm = std::promise<bool>();
-
-        auto ft = data_available_pm.get_future();
-
-        ft.wait();
-
-        blocking = false;
-    }
-
-    template<class Rep, class Period>
-    void wait_for(const std::chrono::duration<Rep, Period>& timeout) {
-        if (blocking)
-            throw std::runtime_error("future_stream already blocking");
-
-        if (done || str().size())
-            return;
-
-        blocking = true;
-
-        data_available_pm = std::promise<bool>();
-
-        auto ft = data_available_pm.get_future();
-
-        auto r = ft.wait_for(timeout);
-        if (r == std::future_status::timeout)
-            throw future_stringbuf_timeout();
-        else if (r == std::future_status::deferred)
-            throw std::runtime_error("future_stream blocked with no future");
-
-        blocking = false;
-    }
-
-    virtual std::streamsize xsputn(const char_type *s, std::streamsize n) override {
-        auto r = std::stringbuf::xsputn(s, n);
-
-        if (str().length() >= chunk)
-            sync();
-
-        return r;
-    }
-
-    virtual int_type overflow(int_type ch) override {
-        auto r = std::stringbuf::overflow(ch);
-
-        if (str().length() >= chunk)
-            sync();
-
-        return r;
-    }
-
-    virtual int sync() override {
-        auto r = std::stringbuf::sync();
-
-        if (blocking) {
-            try {
-                data_available_pm.set_value(true);
-            } catch (const std::future_error& e) {
-                ;
-            }
-        }
-
-        return r;
-    }
-
-
-protected:
-    size_t chunk;
-    std::atomic<bool> blocking;
-    std::atomic<bool> done;
-    std::promise<bool> data_available_pm;
-};
-
+bool is_valid_utf8(const char *subject, size_t length);
 bool is_valid_utf8(const std::string& subject);
+
+// Well-formed UTF-8 with no C0 controls and no hidden code points (kis_l3::hidden_codepoint:
+// DEL, C1, bidi and zero-width marks...)
+bool is_printable_utf8(std::string_view subject);
 
 bool iequals(const std::string& a, const std::string& b);
 uint64_t human_to_freq_khz(const std::string&);
@@ -695,10 +690,6 @@ void string_vector_inline_filter(D& destination, S *filter,
         std::function<bool (const std::string& a, const std::string& b)> match_fn) {
     return string_vector_inline_filter<D, S>(&destination, filter, match_fn);
 }
-
-// an inefficient regex compare that has to compile the regex each time; only call from
-// queries that aren't high load
-bool regex_string_compare(const std::string& restr, const std::string& content);
 
 template <typename E>
 constexpr auto to_underlying(E e) noexcept {

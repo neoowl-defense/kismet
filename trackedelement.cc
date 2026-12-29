@@ -18,8 +18,10 @@
 
 #include "config.h"
 
-#include <vector>
+#include <span>
 #include <stdexcept>
+#include <type_traits>
+#include <vector>
 
 #include "util.h"
 
@@ -51,12 +53,6 @@ device_key::device_key() {
     spkey = 0;
     dkey = 0;
     error = true;
-}
-
-device_key::device_key(const device_key& k) {
-    spkey = k.spkey;
-    dkey = k.dkey;
-    error = k.error;
 }
 
 device_key::device_key(uint32_t in_pkey, uint64_t in_dkey) {
@@ -98,21 +94,10 @@ uint32_t device_key::gen_pkey(std::string phy) {
 }
 
 uint64_t device_key::gen_spkey(uuid s_uuid, std::string phy) {
-    uint64_t uuid32 = adler32_checksum((const char *) s_uuid.hash, sizeof(std::size_t));
+    uint64_t uuid32 = adler32_checksum(reinterpret_cast<const char *>(&s_uuid.hash), sizeof(s_uuid.hash));
     uint64_t phy32 = gen_pkey(phy);
 
     return (uuid32 << 32) | phy32;
-}
-
-bool operator <(const device_key& x, const device_key& y) {
-    if (x.spkey == y.spkey)
-        return x.dkey < y.dkey;
-
-    return x.spkey < y.spkey;
-}
-
-bool operator ==(const device_key& x, const device_key& y) {
-    return (x.spkey == y.spkey && x.dkey == y.dkey);
 }
 
 std::ostream& operator<<(std::ostream& os, const device_key& k) {
@@ -161,6 +146,13 @@ void tracker_element_string::coercive_set(const shared_tracker_element& e) {
 
 bool tracker_element_string::less_than(const tracker_element_string& rhs) const {
     return doj::alphanum_comp(value, rhs.value) < 0;
+}
+
+bool tracker_element_string_ptr::less_than(const tracker_element_string_ptr& rhs) const {
+    if (value == nullptr || rhs.value == nullptr)
+        return value == nullptr && rhs.value != nullptr;
+
+    return doj::alphanum_comp(*value, *rhs.value) < 0;
 }
 
 void tracker_element_uuid::coercive_set(const std::string& in_str) {
@@ -371,77 +363,6 @@ std::string tracker_element::type_to_typestring(tracker_type t) {
     return "TrackerUnknown";
 }
 
-tracker_type tracker_element::typestring_to_type(const std::string& s) {
-    if (s == "tracker_string")
-        return tracker_type::tracker_string;
-    if (s == "tracker_int8")
-        return tracker_type::tracker_int8;
-    if (s == "tracker_uint8")
-        return tracker_type::tracker_uint8;
-    if (s == "tracker_int16")
-        return tracker_type::tracker_int16;
-    if (s == "tracker_uint16")
-        return tracker_type::tracker_uint16;
-    if (s == "tracker_int32")
-        return tracker_type::tracker_int32;
-    if (s == "tracker_uint32")
-        return tracker_type::tracker_uint32;
-    if (s == "tracker_int64")
-        return tracker_type::tracker_int64;
-    if (s == "tracker_uint64")
-        return tracker_type::tracker_uint64;
-    if (s == "tracker_float")
-        return tracker_type::tracker_float;
-    if (s == "tracker_double")
-        return tracker_type::tracker_double;
-    if (s == "tracker_mac_addr")
-        return tracker_type::tracker_mac_addr;
-    if (s == "tracker_vector")
-        return tracker_type::tracker_vector;
-    if (s == "tracker_map")
-        return tracker_type::tracker_map;
-    if (s == "tracker_int_map")
-        return tracker_type::tracker_int_map;
-    if (s == "tracker_uuid")
-        return tracker_type::tracker_uuid;
-    if (s == "tracker_key")
-        return tracker_type::tracker_key;
-    if (s == "tracker_mac_map")
-        return tracker_type::tracker_mac_map;
-    if (s == "tracker_macfilter_map")
-        return tracker_type::tracker_macfilter_map;
-    if (s == "tracker_string_map")
-        return tracker_type::tracker_string_map;
-    if (s == "tracker_double_map")
-        return tracker_type::tracker_double_map;
-    if (s == "tracker_byte_array")
-        return tracker_type::tracker_byte_array;
-    if (s == "tracker_key_map")
-        return tracker_type::tracker_key_map;
-    if (s == "tracker_vector_double")
-        return tracker_type::tracker_vector_double;
-    if (s == "tracker_double_map_double")
-        return tracker_type::tracker_double_map_double;
-    if (s == "tracker_vector_string")
-        return tracker_type::tracker_vector_string;
-    if (s == "tracker_hashkey_map")
-        return tracker_type::tracker_hashkey_map;
-    if (s == "tracker_alias")
-        return tracker_type::tracker_alias;
-    if (s == "tracker_ipv4_addr")
-        return tracker_type::tracker_ipv4_addr;
-    if (s == "tracker_pair_double")
-        return tracker_type::tracker_pair_double;
-    if (s == "tracker_placeholder_missing")
-        return tracker_type::tracker_placeholder_missing;
-    if (s == "tracker_uuid_map")
-        return tracker_type::tracker_uuid_map;
-    if (s == "tracker_string_pointer")
-        return tracker_type::tracker_string_pointer;
-
-    throw std::runtime_error("Unable to interpret tracker type " + s);
-}
-
 std::ostream& operator<<(std::ostream& os, tracker_element& e) {
     os << e.as_string();
     return os;
@@ -465,13 +386,9 @@ template<> std::string get_tracker_value(const shared_tracker_element& e) {
     if (e->is_stringable())
         return e->as_string();
 
-#ifdef TE_TYPE_SAFETY
     const auto es = fmt::format("invalid trackedelement access id {}, cannot use a {} "
             "as a string", e->get_id(), e->get_type_as_string());
     throw std::runtime_error(es);
-#endif
-
-    return "";
 }
 
 template<> uint8_t get_tracker_value(const shared_tracker_element& e) {
@@ -708,7 +625,10 @@ void tracker_element_map::as_json(std::ostream& os, struct json_adapter::opts *o
         }
 
         if (as_vec) {
-            v->as_json(os, opts);
+            if (v == nullptr)
+                fmt::print(os, "0");
+            else
+                v->as_json(os, opts);
         } else {
             std::string tname;
             bool named = false;
@@ -743,8 +663,20 @@ void tracker_element_map::as_json(std::ostream& os, struct json_adapter::opts *o
 
             else
                 tname = json_adapter::sanitize_string(tname);
+
+            fmt::print(os, "\"{}\":", tname);
+
+            if (v == nullptr)
+                fmt::print(os, "0");
+            else
+                v->as_json(os, opts);
         }
     }
+
+    if (as_vec)
+        fmt::print(os, "{}", "]");
+    else
+        fmt::print(os, "{}", "}");
 }
 
 void tracker_element_serializer::pre_serialize_path(const SharedElementSummary& in_summary) {
@@ -976,6 +908,112 @@ shared_tracker_element get_tracker_element_path(const std::vector<int>& in_path,
     return next_elem;
 }
 
+namespace {
+    constexpr int path_skip = -2;
+
+    // Field id of one path component; empty names are skipped, and an unknown name or a
+    // negative id ends the path
+    int path_component_id(const std::string& pe) {
+        if (pe.empty())
+            return path_skip;
+
+        auto id = Globalreg::globalreg->entrytracker->get_field_id(pe[0] == '#' ? pe.substr(1) : pe);
+
+        return id == 0 ? -1 : id;
+    }
+
+    constexpr int path_component_id(int pe) {
+        return pe < 0 ? -1 : pe;
+    }
+
+    template<typename T>
+    void multi_path_into(std::span<const T> path, shared_tracker_element elem,
+            std::vector<shared_tracker_element>& out);
+
+    template<typename C, typename T>
+    void multi_path_each(tracker_element *c, std::span<const T> rest,
+            std::vector<shared_tracker_element>& out) {
+        for (const auto& i : *static_cast<C *>(c)) {
+            if constexpr (std::is_same_v<C, tracker_element_vector>)
+                multi_path_into(rest, i, out);
+            else
+                multi_path_into(rest, i.second, out);
+        }
+    }
+
+    // Containers in the middle of a path are expanded, and the rest of the path is found in
+    // every element of them
+    template<typename T>
+    void multi_path_into(std::span<const T> path, shared_tracker_element elem,
+            std::vector<shared_tracker_element>& out) {
+        if (path.empty() || elem == nullptr)
+            return;
+
+        if (elem->get_type() == tracker_type::tracker_alias)
+            elem = static_cast<tracker_element_alias *>(elem.get())->get();
+
+        shared_tracker_element next_elem;
+
+        for (size_t x = 0; x < path.size(); x++) {
+            auto id = path_component_id(path[x]);
+
+            if (id == path_skip)
+                continue;
+
+            if (id < 0)
+                return;
+
+            auto cur_map = path_as_map(next_elem == nullptr ? elem.get() : next_elem.get());
+
+            if (cur_map == nullptr)
+                return;
+
+            next_elem = cur_map->get_sub(id);
+
+            if (next_elem == nullptr)
+                return;
+
+            if (x + 1 == path.size())
+                break;
+
+            auto rest = path.subspan(x + 1);
+
+            switch (next_elem->get_type()) {
+                case tracker_type::tracker_vector:
+                    multi_path_each<tracker_element_vector>(next_elem.get(), rest, out);
+                    return;
+                case tracker_type::tracker_int_map:
+                    multi_path_each<tracker_element_int_map>(next_elem.get(), rest, out);
+                    return;
+                case tracker_type::tracker_string_map:
+                    multi_path_each<tracker_element_string_map>(next_elem.get(), rest, out);
+                    return;
+                case tracker_type::tracker_mac_map:
+                    multi_path_each<tracker_element_mac_map>(next_elem.get(), rest, out);
+                    return;
+                case tracker_type::tracker_macfilter_map:
+                    multi_path_each<tracker_element_macfilter_map>(next_elem.get(), rest, out);
+                    return;
+                case tracker_type::tracker_double_map:
+                    multi_path_each<tracker_element_double_map>(next_elem.get(), rest, out);
+                    return;
+                case tracker_type::tracker_hashkey_map:
+                    multi_path_each<tracker_element_hashkey_map>(next_elem.get(), rest, out);
+                    return;
+                case tracker_type::tracker_uuid_map:
+                    multi_path_each<tracker_element_uuid_map>(next_elem.get(), rest, out);
+                    return;
+                default:
+                    break;
+            }
+        }
+
+        // A path of only empty names resolves to nothing
+        if (next_elem != nullptr)
+            out.push_back(std::move(next_elem));
+    }
+}
+
 std::vector<shared_tracker_element> get_tracker_element_multi_path(const std::string& in_path,
         shared_tracker_element elem) {
     return get_tracker_element_multi_path(str_tokenize(in_path, "/"), elem);
@@ -983,291 +1021,33 @@ std::vector<shared_tracker_element> get_tracker_element_multi_path(const std::st
 
 std::vector<shared_tracker_element> get_tracker_element_multi_path(const std::vector<std::string>& in_path,
         shared_tracker_element elem) {
-
     std::vector<shared_tracker_element> ret;
-
-    if (in_path.size() < 1)
-        return ret;
-
-    if (elem == nullptr)
-        return ret;
-
-    shared_tracker_element next_elem = NULL;
-
-    bool complex_fulfilled = false;
-
-    // Descend down the alias trail
-    if (elem->get_type() == tracker_type::tracker_alias)
-        elem = static_cast<tracker_element_alias *>(elem.get())->get();
-
-    for (auto x = in_path.begin(); x != in_path.end(); ++x) {
-        // Skip empty path element
-        if (x->length() == 0)
-            continue;
-
-        uint16_t id;
-
-        if ((*x)[0] == '#') {
-            id = Globalreg::globalreg->entrytracker->get_field_id(x->substr(1, x->length() - 1));
-        } else {
-            id = Globalreg::globalreg->entrytracker->get_field_id(*x);
-        }
-
-        if (id == 0) {
-            return ret;
-        }
-
-        auto cur_map = path_as_map(next_elem == nullptr ? elem.get() : next_elem.get());
-
-        if (cur_map == nullptr)
-            return ret;
-
-        next_elem = cur_map->get_sub(id);
-
-        if (next_elem == nullptr) {
-            return ret;
-        }
-
-        // If we're at the termination of the path, we just return the
-        // object.  If we're in the middle of a path, we iterate over the
-        // contents of the container, and find the rest of the path in it
-        if (x != std::next(in_path.end(), -1)) {
-            auto type = next_elem->get_type();
-
-            if (type == tracker_type::tracker_vector) {
-                std::vector<std::string> sub_path(std::next(x, 1), in_path.end());
-
-                for (const auto& i : *static_cast<tracker_element_vector *>(next_elem.get())) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_int_map) {
-                std::vector<std::string> sub_path(std::next(x, 1), in_path.end());
-
-                for (const auto& i : *static_cast<tracker_element_int_map *>(next_elem.get())) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_string_map) {
-                std::vector<std::string> sub_path(std::next(x, 1), in_path.end());
-
-                for (const auto& i : *static_cast<tracker_element_string_map *>(next_elem.get())) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_mac_map) {
-                std::vector<std::string> sub_path(std::next(x, 1), in_path.end());
-
-                for (const auto& i : *static_cast<tracker_element_mac_map *>(next_elem.get())) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_macfilter_map) {
-                std::vector<std::string> sub_path(std::next(x, 1), in_path.end());
-
-                for (const auto& i : *static_cast<tracker_element_macfilter_map *>(next_elem.get())) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_double_map) {
-                std::vector<std::string> sub_path(std::next(x, 1), in_path.end());
-
-                for (const auto& i : *static_cast<tracker_element_double_map *>(next_elem.get())) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_hashkey_map) {
-                std::vector<std::string> sub_path(std::next(x, 1), in_path.end());
-
-                for (const auto& i : *static_cast<tracker_element_hashkey_map *>(next_elem.get())) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_uuid_map) {
-                std::vector<std::string> sub_path(std::next(x, 1), in_path.end());
-
-                for (const auto& i : *static_cast<tracker_element_uuid_map *>(next_elem.get())) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            }
-        }
-    }
-
-    if (!complex_fulfilled)
-        ret.push_back(next_elem);
-
+    multi_path_into(std::span<const std::string>(in_path), std::move(elem), ret);
     return ret;
 }
 
 std::vector<shared_tracker_element> get_tracker_element_multi_path(const std::vector<int>& in_path,
         shared_tracker_element elem) {
-
     std::vector<shared_tracker_element> ret;
+    multi_path_into(std::span<const int>(in_path), std::move(elem), ret);
+    return ret;
+}
 
-    if (in_path.size() < 1)
-        return ret;
+std::vector<int> resolve_tracker_element_path(const std::string& in_path) {
+    std::vector<int> ret;
 
-    if (elem == nullptr)
-        return ret;
+    for (const auto& pe : str_tokenize(in_path, "/")) {
+        auto id = path_component_id(pe);
 
-    shared_tracker_element next_elem = nullptr;
+        if (id == path_skip)
+            continue;
 
-    // Descend down the alias trail
-    if (elem->get_type() == tracker_type::tracker_alias)
-        elem = static_cast<tracker_element_alias *>(elem.get())->get();
+        // An unknown field matches nothing, as it would when looked up per element
+        if (id < 0)
+            return {};
 
-    bool complex_fulfilled = false;
-    for (auto x = in_path.begin(); x != in_path.end(); ++x) {
-        int id = *x;
-
-        if (id < 0) {
-            return ret;
-        }
-
-        auto cur_map = path_as_map(next_elem == nullptr ? elem.get() : next_elem.get());
-
-        if (cur_map == nullptr)
-            return ret;
-
-        next_elem = cur_map->get_sub(id);
-
-        if (next_elem == nullptr) {
-            return ret;
-        }
-
-        // If we're at the termination of the path, we just return the
-        // object.  If we're in the middle of a path, we iterate over the
-        // contents of the container, and find the rest of the path in it
-        if (x != std::next(in_path.end(), -1)) {
-            auto type = next_elem->get_type();
-
-            if (type == tracker_type::tracker_vector) {
-                std::vector<int> sub_path(std::next(x, 1), in_path.end());
-
-                auto cn = std::static_pointer_cast<tracker_element_vector>(next_elem);
-
-                for (const auto& i : *cn) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_int_map) {
-                std::vector<int> sub_path(std::next(x, 1), in_path.end());
-
-                auto cn = std::static_pointer_cast<tracker_element_int_map>(next_elem);
-
-                for (const auto &i : *cn) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_string_map) {
-                std::vector<int> sub_path(std::next(x, 1), in_path.end());
-
-                auto cn = std::static_pointer_cast<tracker_element_string_map>(next_elem);
-
-                for (const auto& i : *cn) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_mac_map) {
-                std::vector<int> sub_path(std::next(x, 1), in_path.end());
-
-                auto cn = std::static_pointer_cast<tracker_element_mac_map>(next_elem);
-
-                for (const auto& i : *cn) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_macfilter_map) {
-                std::vector<int> sub_path(std::next(x, 1), in_path.end());
-
-                auto cn = std::static_pointer_cast<tracker_element_macfilter_map>(next_elem);
-
-                for (const auto& i : *cn) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_double_map) {
-                std::vector<int> sub_path(std::next(x, 1), in_path.end());
-
-                auto cn = std::static_pointer_cast<tracker_element_double_map>(next_elem);
-
-                for (const auto& i : *cn) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_hashkey_map) {
-                std::vector<int> sub_path(std::next(x, 1), in_path.end());
-
-                auto cn = std::static_pointer_cast<tracker_element_hashkey_map>(next_elem);
-
-                for (const auto& i : *cn) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            } else if (type == tracker_type::tracker_uuid_map) {
-                std::vector<int> sub_path(std::next(x, 1), in_path.end());
-
-                auto cn = std::static_pointer_cast<tracker_element_uuid_map>(next_elem);
-
-                for (const auto& i : *cn) {
-                    std::vector<shared_tracker_element> subret = get_tracker_element_multi_path(sub_path, i.second);
-                    ret.insert(ret.end(), subret.begin(), subret.end());
-                }
-
-                complex_fulfilled = true;
-                break;
-            }
-        }
+        ret.push_back(id);
     }
-
-    if (!complex_fulfilled)
-        ret.push_back(next_elem);
 
     return ret;
 }
@@ -1582,76 +1362,6 @@ std::shared_ptr<tracker_element> summarize_tracker_element_with_json(std::shared
     return summarize_tracker_element(data, summary_vec, rename_map);
 }
 
-bool sort_tracker_element_less(const std::shared_ptr<tracker_element> lhs,
-        const std::shared_ptr<tracker_element> rhs) {
-
-    // Only allow equal compares
-    if (lhs->get_type() != rhs->get_type()) {
-        const auto e = fmt::format("Attempted to compare two non-equal field types, "
-                "{} < {}", lhs->get_type_as_string(), rhs->get_type_as_string());
-        throw std::runtime_error(e);
-    }
-
-    switch (lhs->get_type()) {
-        case tracker_type::tracker_string:
-            return static_cast<const tracker_element_string *>(lhs.get())->less_than(*static_cast<const tracker_element_string *>(rhs.get()));
-        case tracker_type::tracker_int8:
-            return static_cast<const tracker_element_int8 *>(lhs.get())->less_than(*static_cast<const tracker_element_int8 *>(rhs.get()));
-        case tracker_type::tracker_uint8:
-            return static_cast<const tracker_element_uint8 *>(lhs.get())->less_than(*static_cast<const tracker_element_uint8 *>(rhs.get()));
-        case tracker_type::tracker_int16:
-            return static_cast<const tracker_element_int16 *>(lhs.get())->less_than(*static_cast<const tracker_element_int16 *>(rhs.get()));
-        case tracker_type::tracker_uint16:
-            return static_cast<const tracker_element_uint16 *>(lhs.get())->less_than(*static_cast<const tracker_element_uint16 *>(rhs.get()));
-        case tracker_type::tracker_int32:
-            return static_cast<const tracker_element_int32 *>(lhs.get())->less_than(*static_cast<const tracker_element_int32 *>(rhs.get()));
-        case tracker_type::tracker_uint32:
-            return static_cast<const tracker_element_uint32 *>(lhs.get())->less_than(*static_cast<const tracker_element_uint32 *>(rhs.get()));
-        case tracker_type::tracker_int64:
-            return static_cast<const tracker_element_int64 *>(lhs.get())->less_than(*static_cast<const tracker_element_int64 *>(rhs.get()));
-        case tracker_type::tracker_uint64:
-            return static_cast<const tracker_element_uint64 *>(lhs.get())->less_than(*static_cast<const tracker_element_uint64 *>(rhs.get()));
-        case tracker_type::tracker_float:
-            return static_cast<const tracker_element_float *>(lhs.get())->less_than(*static_cast<const tracker_element_float *>(rhs.get()));
-        case tracker_type::tracker_double:
-            return static_cast<const tracker_element_double *>(lhs.get())->less_than(*static_cast<const tracker_element_double *>(rhs.get()));
-        case tracker_type::tracker_mac_addr:
-            return static_cast<const tracker_element_mac_addr *>(lhs.get())->less_than(*static_cast<const tracker_element_mac_addr *>(rhs.get()));
-        case tracker_type::tracker_uuid:
-            return static_cast<const tracker_element_uuid *>(lhs.get())->less_than(*static_cast<const tracker_element_uuid *>(rhs.get()));
-        case tracker_type::tracker_byte_array:
-            return static_cast<const tracker_element_byte_array *>(lhs.get())->less_than(*static_cast<const tracker_element_byte_array *>(rhs.get()));
-        case tracker_type::tracker_ipv4_addr:
-            return static_cast<const tracker_element_ipv4_addr *>(lhs.get())->less_than(*static_cast<const tracker_element_ipv4_addr *>(rhs.get()));
-        case tracker_type::tracker_atomic_uint64:
-            return static_cast<const tracker_element_atomic_uint64 *>(lhs.get())->less_than(*static_cast<const tracker_element_atomic_uint64 *>(rhs.get()));
-        case tracker_type::tracker_unassigned:
-        case tracker_type::tracker_key:
-        case tracker_type::tracker_vector:
-        case tracker_type::tracker_map:
-        case tracker_type::tracker_int_map:
-        case tracker_type::tracker_mac_map:
-        case tracker_type::tracker_macfilter_map:
-        case tracker_type::tracker_string_map:
-        case tracker_type::tracker_double_map:
-        case tracker_type::tracker_key_map:
-        case tracker_type::tracker_vector_double:
-        case tracker_type::tracker_double_map_double:
-        case tracker_type::tracker_vector_string:
-        case tracker_type::tracker_hashkey_map:
-        case tracker_type::tracker_uuid_map:
-        case tracker_type::tracker_alias:
-        case tracker_type::tracker_pair_double:
-        case tracker_type::tracker_placeholder_missing:
-        case tracker_type::tracker_summary_mapvec:
-        case tracker_type::tracker_string_pointer:
-            const auto e = fmt::format("Attempted to compare a complex field type, {}", lhs->get_type_as_string());
-            throw std::runtime_error(e);
-    }
-
-    return false;
-}
-
 template<typename T>
 static std::shared_ptr<tracker_element> clone_scalar_value(const std::shared_ptr<tracker_element>& e) {
     auto r = std::make_shared<T>();
@@ -1702,6 +1412,18 @@ std::shared_ptr<tracker_element> clone_sortable_tracker_element(const std::share
             return clone_scalar_value<tracker_element_uuid>(e);
         case tracker_type::tracker_atomic_uint64:
             return clone_scalar_value<tracker_element_atomic_uint64>(e);
+        case tracker_type::tracker_vector_string: {
+            // A list of strings (such as tags) sorts as its values joined
+            auto r = std::make_shared<tracker_element_string>();
+            std::string joined;
+            for (const auto& s : *static_cast<const tracker_element_vector_string *>(e.get())) {
+                if (!joined.empty())
+                    joined += ", ";
+                joined += s;
+            }
+            r->set(joined);
+            return r;
+        }
         default:
             // Never compared by value; the type alone decides.  (tracker_element_ipv4_addr
             // is never instantiated, so there are no ipv4 fields to sort on.)

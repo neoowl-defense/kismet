@@ -23,6 +23,7 @@
 #include "config.h"
 
 #include <map>
+#include <optional>
 #include <iomanip>
 #include <ctime>
 #include <iostream>
@@ -42,6 +43,8 @@
 #include "getopt.h"
 #include "nlohmann/json.hpp"
 #include "sqlite3_cpp11.h"
+#include "kis_database_journal.h"
+#include "kismetdb_location.h"
 #include "fmt.h"
 #include "packet_ieee80211.h"
 
@@ -73,6 +76,53 @@ std::string MungeForXML(const std::string& in_data) {
 	return ret;
 }
 
+// A cell's summary line for its description: the fields a Cellular device
+// keeps under cellular.device. Empty for any other phy.
+std::string CellDescription(const nlohmann::json& dev, const std::string& sep) {
+    auto c = dev.find("cellular.device");
+    if (c == dev.end() || !c->is_object())
+        return "";
+
+    auto str = [&](const char *k) -> std::string {
+        auto i = c->find(k);
+        if (i == c->end())
+            return "";
+        if (i->is_string())
+            return i->get<std::string>();
+        if (i->is_number())
+            return i->dump();
+        return "";
+    };
+
+    std::string ret;
+    auto key = str("cellular.cell.key");
+    if (key.length() > 0)
+        ret += sep + "Cell:" + MungeForXML(key);
+
+    auto op = str("cellular.cell.operator");
+    if (op.length() == 0)
+        op = str("cellular.cell.resolved_operator");
+    if (op.length() == 0)
+        op = str("cellular.cell.plmn");
+    if (op.length() > 0)
+        ret += sep + "Operator:" + MungeForXML(op);
+
+    // 0 is "never measured": a real RSRP is -44 to -140 dBm
+    auto rsrp = c->find("cellular.cell.rsrp");
+    if (rsrp != c->end() && rsrp->is_number() && rsrp->get<double>() != 0)
+        ret += sep + fmt::format("RSRP:{} dBm", rsrp->get<double>());
+
+    auto ident = str("cellular.cell.identity_level");
+    if (ident.length() > 0)
+        ret += sep + "Identity:" + MungeForXML(ident);
+
+    auto obs = c->find("cellular.cell.observation_count");
+    if (obs != c->end() && obs->is_number_integer())
+        ret += sep + "Observations:" + obs->dump();
+
+    return ret;
+}
+
 // Some conversion functions from Kismet for Wi-Fi channels
 int FrequencyToWifiChannel(double in_freq) {
     if (in_freq == 0)
@@ -92,24 +142,6 @@ int FrequencyToWifiChannel(double in_freq) {
         return (in_freq - 56160) / 2160;
     else
         return in_freq;
-}
-
-// we can't do this is as a sqlite function, as cool as that would be, because sqlite functions
-// can't be part of a `where`, only a `having`, which introduces tons of problems.
-double distance_meters(double lat0, double lon0, double lat1, double lon1) {
-    lat0 = (M_PI / 180) * lat0;
-    lon0 = (M_PI / 180) * lon0;
-    lat1 = (M_PI / 180) * lat1;
-    lon1 = (M_PI / 180) * lon1;
-
-    double diff_lon = lon1 - lon0;
-    double diff_lat = lat1 - lat0;
-
-    double ret = 
-        (2 * asin(sqrt(pow(sin(diff_lat / 2), 2) +
-                       cos(lat0) * cos(lat1) * pow(sin(diff_lon / 2), 2)))) * 6731000.0f;
-
-    return ret;
 }
 
 std::string WifiCryptToString(unsigned long cryptset) {
@@ -170,14 +202,13 @@ public:
 // Placemark cache
 class gpx_waypoint {
 public:
-    // Running lat, lon, and alt, if we're computing it
-    double avg_lat, avg_lon, avg_alt;
-    double avg_2d_num, avg_alt_num;
-
-    double lat, lon, alt;
+    double lat = 0, lon = 0, alt = 0;
 
     // Name (last known name, user name, or mac address)
     std::string name;
+
+    // Description, already escaped; empty for most phys
+    std::string desc;
 };
 
 void print_help(char *argv) {
@@ -226,10 +257,9 @@ int main(int argc, char *argv[]) {
     bool basiclocation = false;
     bool heard_at = false;
 
-    std::vector<std::tuple<double, double, double>> exclusion_zones;
+    kismetdb_location::zones exclusion_zones;
 
     int sql_r = 0;
-    char *sql_errmsg = NULL;
     sqlite3 *db = NULL;
 
     FILE *ofile = NULL;
@@ -315,11 +345,14 @@ int main(int argc, char *argv[]) {
         if (verbose)
             fmt::print(stderr, "* Preparing input database '{}'...\n", in_fname);
 
+        std::string skipped, vacuum_err;
+        sql_r = kismetdb_journal::vacuum_if_finished(db, skipped, vacuum_err);
 
-        sql_r = sqlite3_exec(db, "VACUUM;", NULL, NULL, &sql_errmsg);
+        if (!skipped.empty())
+            fmt::print(stderr, "* Not cleaning '{}': {}\n", in_fname, skipped);
 
         if (sql_r != SQLITE_OK) {
-            fmt::print(stderr, "ERROR:  Unable to clean up (vacuum) database before copying: {}\n", sql_errmsg);
+            fmt::print(stderr, "ERROR:  Unable to clean up (vacuum) database before copying: {}\n", vacuum_err);
             sqlite3_close(db);
             exit(1);
         }
@@ -330,12 +363,6 @@ int main(int argc, char *argv[]) {
     using namespace kissqlite3;
 
     int db_version = 0;
-    long int n_total_packets_db = 0L;
-    long int n_packets_db = 0L;
-    long int n_devices_db = 0L;
-    long int n_devices_gps_db = 0L;
-    long int n_data_gps_db = 0L;
-
     try {
         // Get the version
         auto version_query = _SELECT(db, "KISMET", {"db_version"});
@@ -350,54 +377,14 @@ int main(int argc, char *argv[]) {
         if (verbose)
             fmt::print(stderr, "* Found KismetDB version {}\n", db_version);
 
-        // Get the total counts
-        auto npackets_q = _SELECT(db, "packets", 
-                {"count(*), sum(case when (sourcemac != '00:00:00:00:00:00' "
-                "and lat != 0 and lon != 0) then 1 else 0 end)"});
-        auto npackets_ret = npackets_q.begin();
-        if (npackets_ret == npackets_q.end()) {
-            fmt::print(stderr, "ERROR:  Unable to fetch packet count.\n");
-            sqlite3_close(db);
-            exit(1);
-        }
-        n_total_packets_db = sqlite3_column_as<unsigned long>(*npackets_ret, 0);
-        n_packets_db = sqlite3_column_as<unsigned long>(*npackets_ret, 1);
+        const auto info = kismetdb_location::inspect(db, db_version, heard_at, basiclocation, verbose);
+        kismetdb_location::scan(db, "SELECT lat, lon FROM snapshots WHERE snaptype = 'GPS' LIMIT 0",
+                [](sqlite3_stmt *) {});
+        if (verbose)
+            fmt::print(stderr, "* Found {} devices, {} devices with gps, {} usable packets, {} total packets\n",
+                    info.devices, info.located_devices, info.located_packets, info.packets);
 
-        auto ndata_q = _SELECT(db, "data", {"count(*)"}, _WHERE("lat", NEQ, 0, AND, "lon", NEQ, 0));
-        auto ndata_ret = ndata_q.begin();
-        if (npackets_ret == npackets_q.end()) {
-            fmt::print(stderr, "ERROR:  Unable to fetch data count.\n");
-            sqlite3_close(db);
-            exit(1);
-        }
-        n_data_gps_db = sqlite3_column_as<unsigned long>(*ndata_ret, 0);
-
-        auto ndevices_q = _SELECT(db, "devices", {"count(*)"});
-        auto ndevices_ret = ndevices_q.begin();
-        if (ndevices_ret == ndevices_q.end()) {
-            fmt::print(stderr, "ERROR:  Unable to fetch device count.\n");
-            sqlite3_close(db);
-            exit(1);
-        }
-        n_devices_db = sqlite3_column_as<unsigned long>(*ndevices_ret, 0);
-
-        auto ndevices_gps_q = _SELECT(db, "devices", {"count(*)"}, 
-                _WHERE("avg_lat", NEQ, 0,
-                    AND,
-                    "avg_lon", NEQ, 0));
-        auto ndevices_gps_ret = ndevices_gps_q.begin();
-        if (ndevices_gps_ret == ndevices_gps_q.end()) {
-            fmt::print(stderr, "ERROR: Unable to fetch device-with-gps count.\n");
-            sqlite3_close(db);
-            exit(1);
-        }
-        n_devices_gps_db = sqlite3_column_as<unsigned long>(*ndevices_gps_ret, 0);
-
-        if (verbose) 
-            fmt::print(stderr, "* Found {} devices, {} devices with gps, {} usable packets, {} total packets\n", 
-                    n_devices_db, n_devices_gps_db, n_packets_db, n_total_packets_db);
-
-        if (n_devices_gps_db == 0 && basiclocation) {
+        if (!info.usable && basiclocation) {
             fmt::print(stderr, "ERROR:  No usable devices in the log file; devices must have GPS information\n"
                                "        to be usable with GPX.  You can try without --basic-location to use the\n"
                                "        packets to derive a more precise location, but you may have no GPS data\n"
@@ -406,7 +393,7 @@ int main(int argc, char *argv[]) {
             exit(1);
         }
 
-        if (n_packets_db == 0 && n_data_gps_db == 0 && !basiclocation) {
+        if (!info.usable && !basiclocation) {
             fmt::print(stderr, "ERROR:  No usable packets in the log file; packets must have GPS information\n"
                                "        to be usable with GPX.  You can try with --basic-location to use the\n"
                                "        device averages.\n");
@@ -415,7 +402,8 @@ int main(int argc, char *argv[]) {
         }
     } catch (const std::exception& e) {
         fmt::print(stderr, "ERROR:  Could not get database information from '{}': {}\n", in_fname, e.what());
-        exit(0);
+        sqlite3_close(db);
+        return 1;
     }
 
     if (out_fname == "-") {
@@ -466,18 +454,8 @@ int main(int argc, char *argv[]) {
             if (avg_lat == 0 && avg_lon == 0)
                 continue;
 
-            // Check to see if we lie in any exclusion zones
-            bool violates_exclusion = false;
-            for (auto ez : exclusion_zones) {
-                if (distance_meters(avg_lat, avg_lon, std::get<0>(ez), std::get<1>(ez)) <= std::get<2>(ez)) {
-                    violates_exclusion = true;
-                    break;
-                }
-            }
-
-            if (violates_exclusion) {
+            if (kismetdb_location::excluded(exclusion_zones, avg_lat, avg_lon))
                 continue;
-            }
 
             nlohmann::json json;
             std::stringstream ss(sqlite3_column_as<std::string>(d, 6));
@@ -490,6 +468,7 @@ int main(int argc, char *argv[]) {
 
                 gpx_waypoint pl;
                 pl.name = json["kismet.device.base.commonname"].get<std::string>();
+                pl.desc = CellDescription(json, "; ");
                 pl.lat = avg_lat;
                 pl.lon = avg_lon;
                 pl.alt = 0;
@@ -503,25 +482,16 @@ int main(int argc, char *argv[]) {
 
         }
     } else {
-        auto basic_q = 
-            _SELECT(db, "devices", {"phyname", "devmac", "device"});
+        std::optional<kismetdb_location::device_locations> locations;
+        auto basic_q = _SELECT(db, "devices", {"phyname", "devmac", "device", "avg_lat", "avg_lon"});
 
         for (auto d : basic_q) {
-            // Prep the packet list for different kismetdb versions
-            std::list<std::string> packet_fields;
-
-            // Where kismet heard it, unless the device reports its own
-            // position (since version 11) and we weren't asked for heard-at
-            std::string lat_col = "lat", lon_col = "lon", alt_col = "alt";
-
-            if (db_version < 5) {
-                packet_fields = std::list<std::string>{"lat", "lon" };
-            } else {
-                packet_fields = std::list<std::string>{"lat", "lon", "alt"};
-            }
-
             auto phyname = sqlite3_column_as<std::string>(d, 0);
-            auto devmac = sqlite3_column_as<std::string>(d, 1);
+
+            // Wired devices have no location; their packets carry the sensor's
+            if (phyname == "IEEE802.3")
+                continue;
+
             nlohmann::json json;
 
             std::stringstream ss(sqlite3_column_as<std::string>(d, 2));
@@ -531,120 +501,35 @@ int main(int argc, char *argv[]) {
             try {
                 ss >> json;
                 pl.name = json["kismet.device.base.commonname"].get<std::string>();
+                pl.desc = CellDescription(json, "; ");
             } catch (const std::exception& e) {
                 fmt::print(stderr, "WARNING:  Could not process device info for '{}', skipping\n", json.dump());
                 continue;
             }
 
-            if (db_version >= 11 && !heard_at && json.contains("kismet.device.base.reported_location")) {
-                lat_col = "reported_lat";
-                lon_col = "reported_lon";
-                alt_col = "reported_alt";
-                packet_fields = std::list<std::string>{lat_col, lon_col, alt_col};
-            }
-
-            pl.avg_alt = 0;
-            pl.avg_lat = 0;
-            pl.avg_lon = 0;
-            pl.avg_2d_num = 0;
-            pl.avg_alt = 0;
-
-            auto packet_q = _SELECT(db, "packets", packet_fields,
-                    _WHERE("sourcemac", EQ, devmac, AND, "phyname", EQ, phyname, AND, lat_col, NEQ, 0, AND, lon_col, NEQ, 0));
-
-            for (auto p : packet_q) {
-                double lat, lon, alt;
-
-                // Handle the different versions
-                if (db_version < 5) {
-                    lat = sqlite3_column_as<double>(p, 0) / 100000;
-                    lon = sqlite3_column_as<double>(p, 1) / 100000;
-                    alt = 0;
-                } else {
-                    lat = sqlite3_column_as<double>(p, 0);
-                    lon = sqlite3_column_as<double>(p, 1);
-                    alt = sqlite3_column_as<double>(p, 2);
-                }
-
-                if (lat == 0 || lon == 0)
-                    continue;
-
-                // Check to see if we lie in any exclusion zones
-                bool violates_exclusion = false;
-                for (auto ez : exclusion_zones) {
-                    if (distance_meters(lat, lon, std::get<0>(ez), std::get<1>(ez)) <= std::get<2>(ez)) {
-                        violates_exclusion = true;
-                        break;
-                    }
-                }
-
-                if (violates_exclusion) {
-                    continue;
-                }
-
-                pl.avg_lat += lat;
-                pl.avg_lon += lon;
-                pl.avg_2d_num++;
-
-                if (alt != 0) {
-                    pl.avg_alt += alt;
-                    pl.avg_alt_num++;
+            // Keep the device cursor open while reading observations so all
+            // three tables come from the same snapshot of a live log.
+            if (!locations) {
+                try {
+                    locations.emplace(db, db_version, heard_at, exclusion_zones);
+                } catch (const std::exception& e) {
+                    fmt::print(stderr, "ERROR:  Could not read locations: {}\n", e.what());
+                    if (ofile != stdout)
+                        fclose(ofile);
+                    sqlite3_close_v2(db);
+                    return 1;
                 }
             }
 
-            auto data_q = _SELECT(db, "data", packet_fields,
-                    _WHERE("devmac", EQ, devmac, AND, "phyname", EQ, phyname, AND, lat_col, NEQ, 0, AND, lon_col, NEQ, 0));
-
-            for (auto p : data_q) {
-                double lat, lon, alt;
-
-                // Handle the different versions
-                if (db_version < 5) {
-                    lat = sqlite3_column_as<double>(p, 0) / 100000;
-                    lon = sqlite3_column_as<double>(p, 1) / 100000;
-                    alt = 0;
-                } else {
-                    lat = sqlite3_column_as<double>(p, 0);
-                    lon = sqlite3_column_as<double>(p, 1);
-                    alt = sqlite3_column_as<double>(p, 2);
-                }
-
-                if (lat == 0 || lon == 0)
-                    continue;
-
-                // Check to see if we lie in any exclusion zones
-                bool violates_exclusion = false;
-                for (auto ez : exclusion_zones) {
-                    if (distance_meters(lat, lon, std::get<0>(ez), std::get<1>(ez)) <= std::get<2>(ez)) {
-                        violates_exclusion = true;
-                        break;
-                    }
-                }
-
-                if (violates_exclusion) {
-                    continue;
-                }
-
-                pl.avg_lat += lat;
-                pl.avg_lon += lon;
-                pl.avg_2d_num++;
-
-                if (alt != 0) {
-                    pl.avg_alt += alt;
-                    pl.avg_alt_num++;
-                }
-            }
-
-            if (pl.avg_2d_num == 0) {
+            auto pos = locations->average(d.get(), json.contains("kismet.device.base.reported_location"));
+            if (!pos) {
                 fmt::print(stderr, "WARNING:  No packets with GPS info for '{}', skipping\n", pl.name);
                 continue;
             }
 
-            pl.lat = pl.avg_lat / pl.avg_2d_num;
-            pl.lon = pl.avg_lon / pl.avg_2d_num;
-
-            if (pl.avg_alt_num)
-                pl.alt = pl.avg_alt / pl.avg_alt_num;
+            pl.lat = pos->lat;
+            pl.lon = pos->lon;
+            pl.alt = pos->alt;
 
             waypoint_vec.push_back(pl);
         }
@@ -660,6 +545,8 @@ int main(int argc, char *argv[]) {
         fmt::print(ofile, "<wpt lat=\"{}\" lon=\"{}\">\n", pl.lat, pl.lon);
         fmt::print(ofile, "<ele>{}</ele>\n", pl.alt);
         fmt::print(ofile, "<name>{}</name>", MungeForXML(pl.name));
+        if (pl.desc.length() > 0)
+            fmt::print(ofile, "<desc>{}</desc>", pl.desc.substr(2));
         fmt::print(ofile, "</wpt>");
     }
 

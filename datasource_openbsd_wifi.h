@@ -21,8 +21,6 @@
 
 #include "config.h"
 
-#define HAVE_OPENBSD_WIFI_DATASOURCE
-
 #include "kis_datasource.h"
 
 class kis_datasource_openbsd_wifi;
@@ -36,7 +34,7 @@ public:
         // Set the capture binary
         set_int_source_ipc_binary("kismet_cap_openbsd_wifi");
 
-        auto opts_override = get_config_overrides("dot11_datasource_opt");
+        auto opts_override = get_config_overrides("dot11.sources.option");
         for (const auto& opt : opts_override) {
             append_source_definition(opt.first, opt.second);
         }

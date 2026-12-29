@@ -18,13 +18,18 @@
 
 #include "config.h"
 
+#include <algorithm>
+#include <optional>
+
 #ifdef HAVE_CPP17_PARALLEL
 #include <execution>
 #endif
 
 #include "devicetracker_view.h"
 #include "devicetracker.h"
+#include "device_rules.h"
 #include "devicetracker_component.h"
+#include "devicetracker_view_search.h"
 #include "util.h"
 
 #include "kis_mutex.h"
@@ -79,10 +84,14 @@ device_tracker_view::device_tracker_view(const std::string& in_id, const std::st
     if (in_aux_path.size() == 0)
         return;
 
-    // Concatenate the alternate endpoints and register the same endpoint handlers
+    // Join the alternate path elements and register the same endpoint handlers there;
+    // register_urls adds the slash before "devices"
     std::stringstream ss;
-    for (const auto& i : in_aux_path)
-        ss << i << "/";
+    for (size_t i = 0; i < in_aux_path.size(); i++) {
+        if (i > 0)
+            ss << "/";
+        ss << in_aux_path[i];
+    }
 
     register_urls(ss.str());
 }
@@ -159,7 +168,14 @@ void device_tracker_view::register_urls(const std::string& in_id) {
                                 if (dev_r != "*" && dev_k.get_error() && dev_m.error())
                                     throw std::runtime_error("invalid device reference");
 
-                                unsigned int rate = json["rate"];
+                                auto rate = json["rate"].get<int>();
+                                if (rate < device_monitor_rate_min || rate > device_monitor_rate_max)
+                                    throw std::runtime_error("invalid monitor rate");
+
+                                // Each request is a timer for the life of the socket
+                                if (key_timer_map.find(req_id) == key_timer_map.end() &&
+                                        key_timer_map.size() >= device_monitor_max_requests)
+                                    throw std::runtime_error("too many monitor requests on one connection");
 
                                 // Remove any existing request under this ID
                                 auto kt_v = key_timer_map.find(req_id);
@@ -207,7 +223,7 @@ void device_tracker_view::register_urls(const std::string& in_id) {
                                                         {
                                                             kis_view_lock vlk(view_mutex, true);
                                                             auto pk = device_presence_map.find(i->get_key());
-                                                            if (pk == device_presence_map.end() || pk->second == false)
+                                                            if (pk == device_presence_map.end())
                                                                 continue;
                                                         }
 
@@ -280,6 +296,40 @@ std::shared_ptr<tracker_element_vector> device_tracker_view::do_readonly_device_
     }
 
     return do_readonly_device_work(worker, immutable_copy);
+}
+
+std::shared_ptr<tracker_element_vector> device_tracker_view::copy_devices() {
+    auto ret = std::make_shared<tracker_element_vector>();
+
+    kis_view_lock vlk(view_mutex, true);
+    ret->reserve(device_list->size() - list_holes);
+    for (const auto& d : *device_list)
+        if (d != nullptr)
+            ret->push_back(d);
+
+    return ret;
+}
+
+bool device_tracker_view::copy_devices_batch(walk_cursor& c, size_t max_slots,
+        std::vector<std::shared_ptr<kis_tracked_device_base>>& out) {
+    out.clear();
+
+    kis_view_lock vlk(view_mutex, true);
+
+    // A device's key is set before it joins a view and never changes
+    return view_walk::batch(c, device_list->get(), slots_squeezed, max_slots,
+            [this](const device_key& k) -> std::optional<view_walk::place> {
+                const auto pi = device_presence_map.find(k);
+                if (pi == device_presence_map.end())
+                    return std::nullopt;
+                return pi->second;
+            },
+            [](const shared_tracker_element& e) {
+                return static_cast<kis_tracked_device_base *>(e.get())->get_key();
+            },
+            [&out](const shared_tracker_element& e) {
+                out.push_back(std::static_pointer_cast<kis_tracked_device_base>(e));
+            });
 }
 
 std::shared_ptr<tracker_element_vector> device_tracker_view::do_device_work(device_tracker_view_worker& worker,
@@ -358,7 +408,7 @@ std::shared_ptr<kis_tracked_device_base> device_tracker_view::fetch_device(devic
 
         auto present_itr = device_presence_map.find(in_key);
 
-        if (present_itr == device_presence_map.end() || present_itr->second == false)
+        if (present_itr == device_presence_map.end())
             return nullptr;
     }
 
@@ -370,17 +420,31 @@ void device_tracker_view::set_present(const std::shared_ptr<kis_tracked_device_b
     auto dpmi = device_presence_map.find(device->get_key());
 
     if (present && dpmi == device_presence_map.end()) {
-        device_presence_map[device->get_key()] = true;
+        // Serials wrap; the walk compares them for equality only
+        device_presence_map[device->get_key()] =
+            view_walk::place{static_cast<uint32_t>(device_list->size()), next_join_serial++};
         device_list->push_back(device);
     } else if (!present && dpmi != device_presence_map.end()) {
-        // Removing from the vector is expensive, but rare
+        (*device_list)[dpmi->second.slot] = nullptr;
         device_presence_map.erase(dpmi);
+        list_holes++;
 
-        for (auto vi = device_list->begin(); vi != device_list->end(); ++vi) {
-            if (*vi == device) {
-                device_list->erase(vi);
-                break;
+        // Squeeze out the holes in one pass, re-indexing what's left
+        constexpr size_t min_holes = 256;
+        if (list_holes >= min_holes && list_holes * 4 >= device_list->size()) {
+            auto& v = device_list->get();
+            size_t w = 0;
+            for (size_t r = 0; r < v.size(); r++) {
+                if (v[r] == nullptr)
+                    continue;
+                if (w != r)
+                    v[w] = std::move(v[r]);
+                device_presence_map[static_cast<kis_tracked_device_base *>(v[w].get())->get_key()].slot = static_cast<uint32_t>(w);
+                w++;
             }
+            slots_squeezed += v.size() - w;
+            v.resize(w);
+            list_holes = 0;
         }
     } else {
         return;
@@ -389,7 +453,17 @@ void device_tracker_view::set_present(const std::shared_ptr<kis_tracked_device_b
     if (tracks_membership_on_device())
         device->set_in_view(view_index, present);
 
-    list_sz->set(device_list->size());
+    if (track_periodic_changes)
+        devicetracker->record_view_change(*device);
+
+    list_sz->set(device_list->size() - list_holes);
+}
+
+void device_tracker_view::set_present_direct(const std::shared_ptr<kis_tracked_device_base>& device, bool present) {
+    set_present(device, present);
+    // Reconcile direct changes with the view predicate on the next packet.
+    if (fixed_membership)
+        device->view_membership_changed.store(true, std::memory_order_release);
 }
 
 void device_tracker_view::new_device(std::shared_ptr<kis_tracked_device_base> device) {
@@ -397,6 +471,11 @@ void device_tracker_view::new_device(std::shared_ptr<kis_tracked_device_base> de
         // Hold the device through the membership change so a concurrent update can't
         // apply a stale filter result
         kis_device_lock dlk(device, true);
+
+        // Forgotten before the new device event reached the views; set_removed runs under
+        // the device's write lock before it's removed from the views, so this can't miss
+        if (device->get_removed())
+            return;
 
         if (new_cb(device)) {
             kis_view_lock vlk(view_mutex, false);
@@ -413,6 +492,9 @@ void device_tracker_view::update_device(std::shared_ptr<kis_tracked_device_base>
     // Hold the device through the membership change so a concurrent update can't apply
     // a stale filter result
     kis_device_lock dlk(device, true);
+
+    if (device->get_removed())
+        return;
 
     bool retain = update_cb(device);
 
@@ -434,28 +516,32 @@ void device_tracker_view::update_device(std::shared_ptr<kis_tracked_device_base>
 
 void device_tracker_view::remove_device(std::shared_ptr<kis_tracked_device_base> device) {
     kis_view_lock vlk(view_mutex, false);
-    set_present(device, false);
+    set_present_direct(device, false);
 }
 
 void device_tracker_view::add_device_direct(std::shared_ptr<kis_tracked_device_base> device) {
     KIS_CHECK_NO_DEVICE_LOCKS("device_tracker_view add_device_direct");
     kis_lock_guard<kis_mutex> lk(devicetracker->get_devicelist_mutex());
+
+    // A device timed out after the caller looked it up would never leave the view
+    if (device->get_removed())
+        return;
+
     kis_view_lock vlk(view_mutex, false);
-    set_present(device, true);
+    set_present_direct(device, true);
 }
 
 void device_tracker_view::remove_device_direct(std::shared_ptr<kis_tracked_device_base> device) {
     KIS_CHECK_NO_DEVICE_LOCKS("device_tracker_view remove_device_direct");
     kis_lock_guard<kis_mutex> lk(devicetracker->get_devicelist_mutex());
     kis_view_lock vlk(view_mutex, false);
-    set_present(device, false);
+    set_present_direct(device, false);
 }
 
 std::shared_ptr<tracker_element>
 device_tracker_view::device_time_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con,
         bool modified) {
     auto ret = Globalreg::new_from_pool<tracker_element_vector>();
-    std::ostream os(&con->response_stream());
 
     auto tv_k = con->uri_params().find(":timestamp");
     auto tv = string_to_n_dfl<int64_t>(tv_k->second, 0);
@@ -467,8 +553,9 @@ device_tracker_view::device_time_endpoint(std::shared_ptr<kis_net_beast_httpd_co
         ts = tv;
     }
 
-    // Regular expression terms, if any
-    auto regex = con->json()["regex"];
+    // Regular expression terms, if any; find() doesn't insert into the request
+    const auto& req_json = con->json();
+    const auto regex = req_json.find("regex");
 
     auto worker =
         device_tracker_view_function_worker([&](std::shared_ptr<kis_tracked_device_base> dev) -> bool {
@@ -482,16 +569,14 @@ device_tracker_view::device_time_endpoint(std::shared_ptr<kis_net_beast_httpd_co
     auto next_work_vec = do_device_work(worker);
 
     // Apply a regex filter
-    if (!regex.is_null()) {
+    if (regex != req_json.end() && !regex->is_null()) {
         try {
-            auto worker =
-                device_tracker_view_regex_worker(regex);
-            auto r_vec = do_readonly_device_work(worker, next_work_vec);
-            next_work_vec = r_vec;
-        } catch (const std::exception& e) {
-            con->set_status(400);
-            os << "Invalid regex: " << e.what() << "\n";
-            return nullptr;
+            auto worker = device_tracker_view_regex_worker(*regex,
+                    std::chrono::steady_clock::now() + kis_regex::max_filter_time);
+            next_work_vec = do_readonly_device_work(worker, next_work_vec);
+            worker.report_skipped();
+        } catch (const kis_regex::regex_error& e) {
+            throw kis_net_web_request_error(e.what());
         }
     }
 
@@ -516,11 +601,31 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     // Search paths, if any
     auto search_paths = std::vector<std::vector<int>>{};
 
+    // Fields searched by the plain search and text() but not returned; their paths may
+    // cross containers
+    auto search_fields = std::vector<std::string>{};
+    auto search_list_paths = std::vector<std::vector<int>>{};
+
     // Order path
     auto order_field = std::vector<int>{};
 
-    // Regular expression terms, if any
-    auto regex = con->json()["regex"];
+    // Sort from the device rules, which replaces the order path
+    auto rule_sort = std::string{};
+
+    // Device list filter and sort keys in the device rules language; text() in the
+    // filter searches the requested fields
+    auto filter = std::string{};
+    auto filter_sort = std::string{};
+    auto text_fields = std::vector<std::string>{};
+
+    // A request without a body is null; the value() lookups below need an object
+    auto& req_json = con->json();
+    if (req_json.is_null())
+        req_json = nlohmann::json::object();
+
+    // Regular expression terms, if any; find() doesn't insert into the request
+    const auto regex_k = req_json.find("regex");
+    const auto regex = regex_k != req_json.end() ? *regex_k : nlohmann::json{};
 
     // Wrapper, if any, we insert under
     std::shared_ptr<tracker_element_string_map> wrapper_elem;
@@ -551,25 +656,36 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
         for (const auto& i : fields) {
             if (i.is_string()) {
                 summary_vec.push_back(std::make_shared<tracker_element_summary>(i.get<std::string>()));
+                text_fields.push_back(i.get<std::string>());
             } else if (i.is_array()) {
                 if (i.size() != 2)
                     throw std::runtime_error("Invalid field map, expected [field, rename]");
 
                 summary_vec.push_back(std::make_shared<tracker_element_summary>(i[0].get<std::string>(), i[1].get<std::string>()));
+                text_fields.push_back(i[0].get<std::string>());
             } else {
                 throw std::runtime_error("Invalid field map, exected field or [field, rename]");
             }
         }
 
+        auto sf = con->json().find("search_fields");
+        if (sf != con->json().end()) {
+            std::string err;
+            if (!parse_search_fields(*sf, search_fields, err))
+                throw std::runtime_error(err);
+        }
+
         // Capture timestamp and negative-offset timestamp
-        uint64_t raw_ts = con->json().value("last_time", 0);
+        auto raw_ts = con->json().value("last_time", static_cast<int64_t>(0));
         if (raw_ts < 0)
             timestamp_min = time(0) + raw_ts;
         else
             timestamp_min = raw_ts;
-    } catch (const std::runtime_error& e) {
+    } catch (const std::exception& e) {
         con->set_status(400);
+        con->set_mime_type("text/plain");
         os << "Invalid request: " << e.what() << "\n";
+        return;
     }
 
     // Input fields from variables
@@ -579,10 +695,30 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     std::string in_order_column_num;
     unsigned int in_order_direction = 0;
 
+    const auto search_too_long = "search is longer than " + std::to_string(max_search_term_len) + " bytes";
+
     // Parse datatables sub-data for windowing, etc
     try {
         // Extract the column number -> column fieldpath data
         auto column_number_map = con->json()["colmap"];
+
+        auto rule_sort_k = con->http_variables().find("rule_sort");
+        if (rule_sort_k != con->http_variables().end())
+            rule_sort = rule_sort_k->second;
+        else
+            rule_sort = con->json().value("rule_sort", std::string{});
+
+        auto filter_k = con->http_variables().find("filter");
+        if (filter_k != con->http_variables().end())
+            filter = filter_k->second;
+        else
+            filter = con->json().value("filter", std::string{});
+
+        auto filter_sort_k = con->http_variables().find("filter_sort");
+        if (filter_sort_k != con->http_variables().end())
+            filter_sort = filter_sort_k->second;
+        else
+            filter_sort = con->json().value("filter_sort", std::string{});
 
         // Generic pagination
         auto start_k = con->http_variables().find("page");
@@ -593,13 +729,13 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
             if (length_k != con->http_variables().end()) {
                 in_window_len = string_to_n<unsigned int>(length_k->second);
 
-                in_window_start *= in_window_len;
+                in_window_start = page_window_start(in_window_start, in_window_len);
             } else {
                 length_k = con->http_variables().find("size");
                 if (length_k != con->http_variables().end())
                     in_window_len = string_to_n<unsigned int>(length_k->second);
 
-                in_window_start *= in_window_len;
+                in_window_start = page_window_start(in_window_start, in_window_len);
             }
 
             // Set the window elements for datatables
@@ -637,6 +773,9 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
             auto search_k = con->http_variables().find("search[value]");
             if (search_k != con->http_variables().end())
                 search_term = search_k->second;
+
+            if (search_term.length() > max_search_term_len)
+                throw std::runtime_error(search_too_long);
 
             // Search every field we return
             if (search_term.length() != 0)
@@ -711,6 +850,9 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
             if (search_k != con->http_variables().end())
                 search_term = search_k->second;
 
+            if (search_term.length() > max_search_term_len)
+                throw std::runtime_error(search_too_long);
+
             // Search every field we return
             if (search_term.length() != 0)
                 for (const auto& svi : summary_vec)
@@ -719,6 +861,7 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
         }
     } catch (const std::exception& e) {
         con->set_status(400);
+        con->set_mime_type("text/plain");
         os << "Invalid request: " << e.what() << "\n";
         return;
     }
@@ -726,13 +869,46 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     // Next vector we do work on
     auto next_work_vec = std::make_shared<tracker_element_vector>();
 
-    // Copy the entire vector list, under lock, to the next work vector; this makes it an independent copy
-    // we can sort and manipulate
-    {
+    auto snapshot = [&](std::optional<uint64_t> exact_mac) {
+        if (exact_mac) {
+            mac_addr mac;
+            mac.longmac = *exact_mac;
+
+            // Keep the MAC index and view membership consistent across removal
+            // and reinsertion. Release both locks before evaluating any device.
+            kis_lock_guard<kis_mutex> lk(devicetracker->get_devicelist_mutex(), "view filter by MAC");
+            const auto candidates = devicetracker->fetch_devices(mac);
+            kis_view_lock vlk(view_mutex, true);
+            total_sz_elem->set(device_list->size() - list_holes);
+
+            // The same MAC can occur on several PHYs. View join order is the
+            // default output order and breaks ties in a requested sort.
+            std::vector<uint32_t> slots;
+            slots.reserve(candidates.size());
+            for (const auto& d : candidates) {
+                const auto it = device_presence_map.find(d->get_key());
+                if (it != device_presence_map.end() && (*device_list)[it->second.slot] == d)
+                    slots.push_back(it->second.slot);
+            }
+            std::sort(slots.begin(), slots.end());
+            for (auto slot : slots)
+                next_work_vec->push_back((*device_list)[slot]);
+            return;
+        }
+
         kis_view_lock vlk(view_mutex, true);
-        next_work_vec->set(device_list->begin(), device_list->end());
-    }
-    total_sz_elem->set(next_work_vec->size());
+        next_work_vec->reserve(device_list->size() - list_holes);
+        for (const auto& d : *device_list)
+            if (d != nullptr)
+                next_work_vec->push_back(d);
+        total_sz_elem->set(next_work_vec->size());
+    };
+
+    // Keep earlier filters and their errors in the same order. When the rule
+    // is first, take the snapshot after compiling it, before evaluating it.
+    const bool filter_first = !filter.empty() && timestamp_min <= 0 && search_term.empty() && regex.is_null();
+    if (!filter_first)
+        snapshot(std::nullopt);
 
     // If we have a time filter, apply that first, it's the fastest.
     if (timestamp_min > 0) {
@@ -749,30 +925,91 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     }
 
     // Apply a string filter
-    if (search_term.length() > 0 && search_paths.size() > 0) {
+    if (search_term.length() > 0) {
+        // A search field that doesn't resolve matches nothing
+        for (const auto& f : search_fields) {
+            auto p = resolve_tracker_element_path(f);
+            if (!p.empty())
+                search_list_paths.push_back(std::move(p));
+        }
+    }
+
+    if (search_term.length() > 0 && (search_paths.size() > 0 || search_list_paths.size() > 0)) {
         auto worker =
-            device_tracker_view_icasestringmatch_worker(search_term, search_paths);
+            device_tracker_view_icasestringmatch_worker(search_term, search_paths, search_list_paths,
+                    std::chrono::steady_clock::now() + device_rules::max_query_time);
         auto s_vec = do_readonly_device_work(worker, next_work_vec);
+
+        if (worker.timed_out()) {
+            con->set_status(400);
+            os << "Invalid search: the search took longer than " << device_rules::max_query_time.count() <<
+                " seconds\n";
+            return;
+        }
+
         next_work_vec->set(s_vec->begin(), s_vec->end());
     }
 
     // Apply a regex filter
     if (!regex.is_null()) {
         try {
-            auto worker =
-                device_tracker_view_regex_worker(regex);
-            auto r_vec = do_readonly_device_work(worker, next_work_vec);
-            next_work_vec = r_vec;
-            // next_work_vec->set(r_vec->begin(), r_vec->end());
-        } catch (const std::exception& e) {
+            auto worker = device_tracker_view_regex_worker(regex,
+                    std::chrono::steady_clock::now() + kis_regex::max_filter_time);
+            next_work_vec = do_readonly_device_work(worker, next_work_vec);
+            worker.report_skipped();
+        } catch (const kis_regex::regex_error& e) {
+            throw kis_net_web_request_error(e.what());
+        }
+    }
+
+    // A rules sort only has to order the devices up to the end of the window
+    const size_t sort_first = in_window_len > 0 ?
+        (size_t) in_window_start + (size_t) in_window_len : SIZE_MAX;
+
+    // Filters and their sorts replace the vector, so they go before the window is
+    // taken from it
+    if (filter.length() > 0 || filter_sort.length() > 0) {
+        auto rules = Globalreg::fetch_global_as<device_rules>();
+
+        if (rules == nullptr) {
             con->set_status(400);
-            os << "Invalid regex: " << e.what() << "\n";
+            os << nlohmann::json{{"ok", false}, {"error", "device rules aren't available"}}.dump();
             return;
         }
+
+        try {
+            auto query = rules->compile_query(filter, filter_sort, text_fields, search_fields);
+            if (filter_first)
+                snapshot(query->filter_mac());
+            rules->filter_devices(*query, next_work_vec, sort_first);
+        } catch (const devicerules::parse_error& e) {
+            con->set_status(400);
+            con->set_mime_type("application/json");
+            os << nlohmann::json{{"ok", false}, {"error", e.what()}, {"line", e.line}, {"col", e.col},
+                {"in", e.origin}}.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            return;
+        }
+
+        if (filter_sort.length() > 0)
+            order_field.clear();
     }
 
     // Apply the filtered length
     filtered_sz_elem->set(next_work_vec->size());
+
+    // Rule sorts replace the vector, so they go before the window is taken from it
+    if (rule_sort.length() > 0) {
+        auto rules = Globalreg::fetch_global_as<device_rules>();
+        std::string err = "device rules aren't available";
+
+        if (rules == nullptr || !rules->sort_devices(rule_sort, next_work_vec, err, sort_first)) {
+            con->set_status(400);
+            os << "Invalid rule_sort: " << err << "\n";
+            return;
+        }
+
+        order_field.clear();
+    }
 
     if (in_window_len > 0) {
         max_page_elem->set(ceil(((float) next_work_vec->size()) / in_window_len));
@@ -788,7 +1025,7 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     tracker_element_vector::iterator si = std::next(next_work_vec->begin(), in_window_start);
     tracker_element_vector::iterator ei;
 
-    if (in_window_len + in_window_start >= next_work_vec->size() || in_window_len == 0)
+    if (in_window_len == 0 || in_window_len >= next_work_vec->size() - in_window_start)
         ei = next_work_vec->end();
     else
         ei = std::next(next_work_vec->begin(), in_window_start + in_window_len);
@@ -825,11 +1062,11 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
                 const auto& fa = a.first;
                 const auto& fb = b.first;
 
-                if (fa == nullptr)
-                    return in_order_direction == 0;
-
-                if (fb == nullptr)
-                    return in_order_direction != 0;
+                if (fa == nullptr || fb == nullptr) {
+                    if (fa == fb)
+                        return false;
+                    return (fa == nullptr) == (in_order_direction == 0);
+                }
 
                 if (in_order_direction == 0)
                     return fast_sort_tracker_element_less(fa, fb);
@@ -841,10 +1078,20 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
             (*next_work_vec)[i] = keyed[i].second;
     }
 
+    // A full list holds about its output size in memory until it's sent; the server only
+    // builds so many at once, and stops one whose client has gone away
+    concurrency_limit::slot list_slot;
+
+    if (!con->claim_list_slot(static_cast<size_t>(std::distance(si, ei)), list_slot))
+        return;
+
     // Summarize into the output element
     auto final_devices_vec = std::make_shared<tracker_element_vector>();
 
     for (auto i = si; i != ei; ++i) {
+        if (con->cancelled())
+            return;
+
         final_devices_vec->push_back(*i);
         output_devices_elem->push_back(summarize_tracker_element(*i, summary_vec, rename_map));
     }
@@ -853,6 +1100,9 @@ void device_tracker_view::device_endpoint_handler(std::shared_ptr<kis_net_beast_
     // If the transmit wasn't assigned to a wrapper...
     if (transmit == nullptr)
         transmit = output_devices_elem;
+
+    // A cancelled stream throws out of the serializer instead of writing the rest
+    os.exceptions(std::ios::badbit);
 
     // Done
     Globalreg::globalreg->entrytracker->serialize(static_cast<std::string>(con->uri()), os, transmit, rename_map);

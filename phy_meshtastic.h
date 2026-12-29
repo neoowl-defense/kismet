@@ -31,6 +31,7 @@
 #include "devicetracker.h"
 #include "devicetracker_component.h"
 #include "globalregistry.h"
+#include "wire_order.h"
 #include "json_adapter_v2.h"
 #include "kis_mutex.h"
 #include "kis_net_beast_httpd.h"
@@ -177,7 +178,7 @@ public:
     __Proxy(licensed, uint8_t, bool, bool, licensed_);
 
     __Proxy(telem_ts, uint64_t, uint64_t, uint64_t, telem_ts_);
-    __Proxy(telem_battery_perc, uint8_t, uint8_t, uint8_t, telem_battery_perc_);
+    __Proxy(telem_battery_perc, uint16_t, uint8_t, uint8_t, telem_battery_perc_);
     __Proxy(telem_battery_voltage, float, float, float, telem_battery_voltage_);
     __Proxy(telem_channel_util, float, float, float, telem_chan_util_);
     __Proxy(telem_channel_tx_util, float, float, float, telem_chan_tx_util_);
@@ -401,8 +402,8 @@ public:
         auto sv_comma = opts->next_key_comma;
         opts->next_key_comma = false;
 
+        // The channel PSK is never exported; read-only logins can list channels
         json_adapter_v2::json_encode_keyed<std::string>{}(os, "meshtastic.channel.channel", opts, channel());
-        json_adapter_v2::json_encode_keyed<std::string>{}(os, "meshtastic.channel.key", opts, key());
         json_adapter_v2::json_encode_keyed_array<messages_iter_t>{}(os, "meshtastic.channel.messages", opts, messages_.begin(), messages_.end());
 
         opts->next_key_comma = sv_comma;
@@ -427,9 +428,6 @@ public:
             switch (json_adapter_v2::consthash(f.first)) {
                 case json_adapter_v2::consthash("meshtastic.channel.channel"):
                     json_adapter_v2::json_encode_keyed<std::string>{}(os, f.second.rename, opts, channel());
-                    break;
-                case json_adapter_v2::consthash("meshtastic.channel.key"):
-                    json_adapter_v2::json_encode_keyed<std::string>{}(os, f.second.rename, opts, key());
                     break;
                 case json_adapter_v2::consthash("meshtastic.channel.messages"):
                     json_adapter_v2::group_fields(f.second.subfields, subgroup);
@@ -507,16 +505,10 @@ protected:
     uint16_t mesh_node_id;
 
     const static mac_addr mesh_to_mac(uint32_t meshid) {
-        struct {
-            uint8_t prefix_[2];
-            uint32_t meshid_;
-        } __attribute__((packed)) macbytes;
+        uint8_t macbytes[6] = {0x02, 0x00};
+        kismet::store_le<uint32_t>(macbytes + 2, meshid);
 
-        macbytes.prefix_[0] = 0x2;
-        macbytes.prefix_[1] = 0;
-        macbytes.meshid_ = meshid;
-
-        return mac_addr((uint8_t *) &macbytes, 6);
+        return mac_addr(macbytes, 6);
     }
 
     void handle_telemetry_pb(const std::string_view& pbuf,
@@ -532,10 +524,6 @@ protected:
             std::shared_ptr<kis_tracked_device_base> base,
             std::shared_ptr<tracked_meshtastic_node> node);
     void handle_user_pb(const std::string_view& pbuf,
-            const std::shared_ptr<kis_packet>& packet,
-            std::shared_ptr<kis_tracked_device_base> base,
-            std::shared_ptr<tracked_meshtastic_node> node);
-    void handle_nodeinfo_pb(const std::string_view& pbuf,
             const std::shared_ptr<kis_packet>& packet,
             std::shared_ptr<kis_tracked_device_base> base,
             std::shared_ptr<tracked_meshtastic_node> node);

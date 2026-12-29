@@ -60,6 +60,8 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
+#include <time.h>
+
 #include <unistd.h>
 #include <errno.h>
 
@@ -76,9 +78,60 @@ typedef struct {
 
     int realtime;
     struct timeval last_ts;
+    /* Monotonic time (usec) the next record is due at in realtime replay */
+    int64_t replay_due;
 
     unsigned int pps_throttle;
 } local_pcap_t;
+
+/* Realtime replay delay before a record: how far it is past the latest timestamp so
+ * far.  Timestamps come from the file, so a huge or malformed jump is clamped instead
+ * of stalling the replay.  A record older than that (several sources merged by arrival)
+ * is sent right away and doesn't move the latest timestamp back, or the next record
+ * would be waited for again. */
+static unsigned long replay_delay_usec(local_pcap_t *local_pcap, int64_t ts_sec, int64_t ts_usec) {
+    const int64_t max_delay = 10 * 1000000LL;
+    int64_t delay = 0;
+    int64_t last_usec = local_pcap->last_ts.tv_usec;
+
+    if (ts_usec < 0 || ts_usec > 999999)
+        ts_usec = 0;
+    if (last_usec < 0 || last_usec > 999999)
+        last_usec = 0;
+
+    if ((local_pcap->last_ts.tv_sec != 0 || local_pcap->last_ts.tv_usec != 0) &&
+            ts_sec >= (int64_t) local_pcap->last_ts.tv_sec) {
+        /* unsigned difference can't overflow */
+        uint64_t dsec = (uint64_t) ts_sec - (uint64_t) (int64_t) local_pcap->last_ts.tv_sec;
+
+        if (dsec > 10)
+            delay = max_delay;
+        else
+            delay = (int64_t) dsec * 1000000LL + (ts_usec - last_usec);
+    }
+
+    if (delay < 0)
+        return 0;
+
+    /* Far behind the latest is a clock step or a bad timestamp, not a late source;
+     * pace from this record again so the rest of the file isn't sent all at once */
+    if (ts_sec < (int64_t) local_pcap->last_ts.tv_sec &&
+            (uint64_t) (int64_t) local_pcap->last_ts.tv_sec - (uint64_t) ts_sec > 10) {
+        local_pcap->last_ts.tv_sec = ts_sec;
+        local_pcap->last_ts.tv_usec = ts_usec;
+        return 0;
+    }
+
+    if ((local_pcap->last_ts.tv_sec == 0 && local_pcap->last_ts.tv_usec == 0) ||
+            ts_sec >= (int64_t) local_pcap->last_ts.tv_sec) {
+        local_pcap->last_ts.tv_sec = ts_sec;
+        local_pcap->last_ts.tv_usec = ts_usec;
+    }
+    if (delay > max_delay)
+        return max_delay;
+
+    return (unsigned long) delay;
+}
 
 int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
         char *definition,
@@ -115,25 +168,33 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
 
     pcapfname = strndup(placeholder, placeholder_len);
 
+    if (pcapfname == NULL)
+        return 0;
+
     if (stat(pcapfname, &sbuf) < 0) {
+        free(pcapfname);
         return 0;
     }
 
     if (!S_ISREG(sbuf.st_mode)) {
         snprintf(msg, STATUS_MAX, "File '%s' is not a regular file", pcapfname);
+        free(pcapfname);
         return 0;
     }
 
     pd = pcap_open_offline(pcapfname, errstr);
-    if (strlen(errstr) > 0) {
+    if (pd == NULL || strlen(errstr) > 0) {
         snprintf(msg, STATUS_MAX, "%s", errstr);
+        if (pd != NULL)
+            pcap_close(pd);
+        free(pcapfname);
         return -1;
     }
 
     pcap_close(pd);
 
     if ((placeholder_len = cf_find_flag(&placeholder, "uuid", definition)) > 0) {
-        *uuid = strdup(placeholder);
+        *uuid = strndup(placeholder, placeholder_len);
     } else {
         /* Kluge a UUID out of the name */
         snprintf(errstr, PCAP_ERRBUF_SIZE, "%08X-0000-0000-0000-0000%08X",
@@ -143,6 +204,8 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
                     strlen(pcapfname)) & 0xFFFFFFFF);
         *uuid = strdup(errstr);
     }
+
+    free(pcapfname);
 
     return 1;
 }
@@ -221,7 +284,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno,
     snprintf(msg, STATUS_MAX, "Opened pcapfile '%s' for playback", pcapfname);
 
     if ((placeholder_len = cf_find_flag(&placeholder, "realtime", definition)) > 0) {
-        if (strncasecmp(placeholder, "true", placeholder_len) == 0) {
+        if (placeholder_len == 4 && strncasecmp(placeholder, "true", 4) == 0) {
             snprintf(errstr, PCAP_ERRBUF_SIZE,
                     "Pcapfile '%s' will replay in realtime", pcapfname);
             cf_send_message(caph, errstr, MSGFLAG_INFO);
@@ -254,31 +317,24 @@ void pcap_dispatch_cb(u_char *user, const struct pcap_pkthdr *header,
      * simulates blocking IO for capturing from hardware, too.
      */
     if (local_pcap->realtime) {
-        if (local_pcap->last_ts.tv_sec == 0 && local_pcap->last_ts.tv_usec == 0) {
-            delay_usec = 0;
-        } else {
-            /* Catch corrupt pcaps w/ inconsistent times */
-            if (header->ts.tv_sec < local_pcap->last_ts.tv_sec) {
-                delay_usec = 0;
-            } else {
-                delay_usec = (header->ts.tv_sec - local_pcap->last_ts.tv_sec) * 1000000L;
-            }
+        /* Sleep until the record is due rather than for the gap to the previous one; the time
+         * spent sending and the sleep overshoot would otherwise add up with every record and
+         * stretch the replay */
+        struct timespec mono;
+        int64_t now;
 
-            if (header->ts.tv_usec < local_pcap->last_ts.tv_usec) {
-                delay_usec += (1000000L - local_pcap->last_ts.tv_usec) +
-                    header->ts.tv_usec;
-            } else {
-                delay_usec += header->ts.tv_usec - local_pcap->last_ts.tv_usec;
-            }
+        clock_gettime(CLOCK_MONOTONIC, &mono);
+        now = (int64_t) mono.tv_sec * 1000000LL + mono.tv_nsec / 1000;
 
-        }
+        delay_usec = replay_delay_usec(local_pcap, header->ts.tv_sec, header->ts.tv_usec);
 
-        local_pcap->last_ts.tv_sec = header->ts.tv_sec;
-        local_pcap->last_ts.tv_usec = header->ts.tv_usec;
+        if (local_pcap->replay_due == 0)
+            local_pcap->replay_due = now;
 
-        if (delay_usec != 0) {
-            usleep(delay_usec);
-        }
+        local_pcap->replay_due += delay_usec;
+
+        if (local_pcap->replay_due > now)
+            usleep((useconds_t) (local_pcap->replay_due - now));
     }
 
     /* If we're doing 'packet per second' throttling, delay accordingly */
@@ -315,6 +371,7 @@ void pcap_dispatch_cb(u_char *user, const struct pcap_pkthdr *header,
             pcap_breakloop(local_pcap->pd);
             cf_send_error(caph, 0, "unable to send DATA frame");
             cf_handler_spindown(caph);
+            break;
         } else if (ret == 0) {
             /* Go into a wait for the write buffer to get flushed */
             // fprintf(stderr, "debug - pcapfile - dispatch_cb - no room in write buffer - waiting for it to have more space\n");
@@ -365,15 +422,9 @@ int main(int argc, char *argv[]) {
         .realtime = 0,
         .last_ts.tv_sec = 0,
         .last_ts.tv_usec = 0,
+        .replay_due = 0,
         .pps_throttle = 0,
     };
-
-#if 0
-    /* Remap stderr so we can log debugging to a file */
-    FILE *sterr;
-    sterr = fopen("/tmp/capture_pcapfile.stderr", "a");
-    dup2(fileno(sterr), STDERR_FILENO);
-#endif
 
     /* fprintf(stderr, "CAPTURE_PCAPFILE launched on pid %d\n", getpid()); */
 

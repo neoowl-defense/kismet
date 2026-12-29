@@ -1,0 +1,128 @@
+# Kismet device rules for notable devices
+#
+# These rules tag devices the web UI highlights by default, by phy, and collect them
+# in device views.  They're read before kismet_device_rules.txt, so a rule there with
+# the same name replaces one here; leave a rule out with device_rule_disable=<name> in
+# kismet_site.conf.  A rule's color is its tag's default row color in the web UI,
+# which can be changed under Settings > Appearance > Device Highlights.
+#
+# The rules language is described in kismet_device_rules.txt.
+
+# Wi-Fi
+
+# A complete enough WPA handshake to recover the key from: messages 1 and 2, or 2
+# and 3.  The messages may be from different clients of the network.
+rule wpa-handshake {
+    description "Captured WPA handshakes"
+    when dot11.device/dot11.device.wpa_handshake_list/dot11.eapol.message_num == 2 and
+        dot11.device/dot11.device.wpa_handshake_list/dot11.eapol.message_num in [1, 3]
+    tag "handshake"
+    color "#ff0000"
+    view "WPA Handshakes"
+}
+
+rule pmkid {
+    description "Captured RSN PMKIDs"
+    when exists(dot11.device/dot11.device.pmkid_packet)
+    tag "pmkid"
+    color "#ff5555"
+    view "RSN PMKID"
+}
+
+# 802.15.4 / Zigbee
+
+# Traffic encrypted with a known or exposed key, such as the Zigbee default keys
+rule zigbee-known-key {
+    description "Zigbee traffic with a known or exposed key"
+    when phy == "802.15.4" and 802154.device/802154.device.key_state == 2
+    tag "zigbee key"
+    color "#ff6666"
+    view "Zigbee Known Keys"
+}
+
+# ADS-B
+
+# Aircraft owned by government agencies, police, and the military
+rule adsb-government {
+    description "Government, police, and military aircraft"
+    when phy == "ADSB" and
+        ((adsb.device/adsb.device.icao_record/adsb.icao.owner matches
+            "(?i)(department|police|agency|dep|gov|federal|royal|force|state|army|navy|patrol|sqdn|city of|sheriff)" and
+          not adsb.device/adsb.device.icao_record/adsb.icao.owner matches "(?i)(express|air freight)") or
+         adsb.device/adsb.device.icao matches
+            "(?i)^(acf181|a980fa|a7fb8f|ae4bd7|a47604|a03bc8|a0b8d6|a0d9f2|a12d51|a15f1d|a169d7|a16c6d|a193c1|a32524|a328db|a32c92|a33049|a33dc3|a3c1be|a3c92c|a3e6e3|a3e6e4|a410bc|a4182a|a44360|a4724d|a483df|a4bc36|a4bfed|a51a10|a51dc7|a54b56|a54f0d|a552c4|a5ed09|a5f9f7|a64217|a645ce|a64985|a64d3c|a654aa|aac551|abaf9c|ac742b|ac7b99)$")
+    tag "government"
+    color "#ffb3b3"
+    view "ADS-B Government Aircraft"
+}
+
+# AIS
+
+# Search and rescue transponders, man overboard devices, and emergency beacons
+rule ais-emergency {
+    description "Search and rescue and emergency beacons"
+    when phy == "AIS" and ais.device/ais.device.class in ["AIS-SART", "AIS-MOB", "AIS-EPIRB"]
+    tag "ais emergency"
+    color "#ff6666"
+    view "AIS Emergency"
+}
+
+# Bluetooth
+
+# Rotating random addresses replaced by a newer address advertising the same payload,
+# as when a device moves to its next address; needs btle_related in kismet_filter.conf
+rule btle-related-old-address {
+    description "BTLE addresses replaced by a newer address with the same payload"
+    when btle.device/btle.device.old_address == 1
+    tag "old address"
+    exclude
+}
+
+# Rotating random addresses whose payload no other address shares; only set with
+# btle_random=hide_unmatched in kismet_filter.conf
+rule btle-related-unmatched {
+    description "Rotating BTLE random addresses no other address matches"
+    when btle.device/btle.device.unmatched_random == 1
+    exclude
+}
+
+# Apple devices sending Continuity messages (Nearby, Handoff, AirDrop, AirPods
+# pairing, Find My...), over BTLE or Bluetooth.  These are common, so the web UI
+# leaves their row color off until it's turned on.
+rule apple-continuity {
+    description "Apple Continuity devices"
+    when exists(btle.device/btle.device.adv/bluetooth.adv.continuity) or
+        exists(bluetooth.device/bluetooth.device.adv/bluetooth.adv.continuity)
+    tag "apple continuity"
+    color "#c9f2c0"
+    view "Apple Continuity Devices"
+}
+
+# Any phy
+
+# Drones Kismet recognizes, on any phy
+rule uav {
+    description "Drones"
+    when exists(uav.device)
+    tag "uav"
+    color "#f49e42"
+    view "UAV / Drones"
+}
+
+# Body cameras, by their Wi-Fi or Bluetooth address or name
+rule bodycam {
+    description "Body cameras"
+    when mac in [00:25:df, 12:20:13] or name startswith "Axon-X"
+    tag "bodycam"
+    color "#0089ff"
+    view "Bodycams"
+}
+
+# Devices heard in the last 10 seconds; off by default
+#
+# rule active {
+#     description "Heard in the last 10 seconds"
+#     when age(last_time) < 10s
+#     tag "active"
+#     color "#cee1ff"
+# }

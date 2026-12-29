@@ -31,6 +31,7 @@
 
 #include "globalregistry.h"
 #include "kis_mutex.h"
+#include "uuid.h"
 
 /* Kismet Databases
  *
@@ -38,8 +39,8 @@
  * simplicity.
  *
  * Each database contains one core table which contains information about
- * the primary module manipulating state, the database version, and the kismet
- * version which last accessed the file.
+ * the primary module manipulating state, the database version, the kismet
+ * version which last accessed the file, and a random uuid unique to the file.
  *
  * Database versions are monotonically incrementing numbers; a module is
  * expected to detect when the codebase is newer than the database file and
@@ -74,11 +75,17 @@ public:
 
     virtual unsigned int database_get_db_version();
 
+    // Per-file uuid, generated when the database is created; error/empty
+    // for older files which predate it
+    uuid database_get_db_uuid();
+
     // Upgrade a database which doesn't match our version
     virtual int database_upgrade_db() = 0;
 
 protected:
     virtual bool database_create_master_table();
+
+    void database_load_db_uuid();
 
     // Force-set db version, to be called after upgrading the db or
     // creating a new db
@@ -89,79 +96,11 @@ protected:
 
     std::string ds_dbfile;
 
+    uuid ds_db_uuid;
+
     kis_mutex ds_mutex;
 
     sqlite3 *db;
-};
-
-/* Dynamic database query binder */
-class kis_database_binder {
-public:
-    kis_database_binder() { }
-
-    template<typename T>
-    void bind_field(const std::string& in_query, const T& in_value,
-            std::function<int (sqlite3_stmt *, int, T)> in_binder) {
-        auto b = std::make_shared<binding<T>>(in_query, in_value, in_binder);
-        bindings.push_back(b);
-    }
-
-    sqlite3_stmt *make_query(sqlite3 *db, std::string base); 
-
-    template<typename T>
-    static int bind_numeric(sqlite3_stmt *stmt, int index, const double& value, 
-            std::function<int (sqlite3_stmt *, int, T)> binder) {
-        return binder(stmt, index, value);
-    }
-
-    static int bind_string(sqlite3_stmt *stmt, int index, std::string value) {
-        return sqlite3_bind_text(stmt, index, value.data(), value.length(), 0);
-    }
-
-    static int bind_blob(sqlite3_stmt *stmt, int index, std::string value) {
-        return sqlite3_bind_blob(stmt, index, value.data(), value.length(), 0);
-    }
-
-protected:
-    class binding_interface {
-    public:
-        virtual ~binding_interface() { }
-
-        virtual std::string get_query() = 0;
-        virtual int bind_query(sqlite3_stmt *, int) = 0;
-    };
-
-    template<typename T>
-    class binding : public binding_interface {
-    public:
-        binding(const std::string& in_query, const T& in_value,
-                std::function<int (sqlite3_stmt *, int, T)> in_binder) :
-            query {in_query},
-            value {in_value},
-            binder {in_binder} { }
-        virtual ~binding() { }
-
-        virtual std::string get_query() override {
-            return query;
-        }
-
-        virtual int bind_query(sqlite3_stmt *stmt, int pos) override {
-            if (binder == nullptr)
-                throw std::runtime_error("no sqlite binding function provided");
-
-            if (stmt == nullptr)
-                throw std::runtime_error("null sqlite prepared statement provided");
-
-            return binder(stmt, pos, value);
-        }
-        
-        std::string query;
-        const T value;
-        std::function<int (sqlite3_stmt *, int, T)> binder;
-    };
-
-    std::vector<std::shared_ptr<binding_interface>> bindings;
-
 };
 
 #endif

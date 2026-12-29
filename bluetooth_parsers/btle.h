@@ -27,6 +27,28 @@
 #include "macaddr.h"
 #include "multi_constexpr.h"
 
+// The kind of random address, from its two most significant bits: static addresses last
+// until the device restarts, resolvable private addresses rotate and can be resolved by
+// bonded devices, non-resolvable ones rotate and can't
+inline constexpr const char *btle_random_address_type(uint8_t msb) {
+    switch (msb >> 6) {
+        case 0x03:
+            return "static";
+        case 0x01:
+            return "resolvable";
+        case 0x00:
+            return "non-resolvable";
+        default:
+            return "reserved";
+    }
+}
+
+// Whether a random address changes over time: every kind but static (reserved ones too,
+// since they aren't a valid static address)
+inline constexpr bool btle_random_address_rotates(uint8_t msb) {
+    return (msb >> 6) != 0x03;
+}
+
 class bluetooth_btle {
 public:
     class bluetooth_btle_advdata;
@@ -36,6 +58,12 @@ public:
     ~bluetooth_btle() { }
 
     void parse(std::shared_ptr<kaitai::kstream> p_io);
+
+    // An advertisement a host controller reported instead of a radio frame: no length
+    // limit on the advertising data, which a host may merge from a scan response or
+    // reassemble from extended advertising
+    void from_report(const mac_addr& address, bool random, uint8_t pdu_type, bool extended,
+            const std::string& advdata);
 
     constexpr17 uint32_t access_address() const {
         return m_access_address;
@@ -113,11 +141,56 @@ public:
         return m_advertised_data;
     }
 
+    // SCAN_REQ and CONNECT_IND name the advertiser being scanned or connected to, and
+    // ADV_DIRECT_IND its target
+    constexpr17 bool has_peer_address() const {
+        return m_has_peer_address;
+    }
+
+    mac_addr peer_address() const {
+        if (!m_has_peer_address)
+            return mac_addr{};
+        return mac_addr(m_peer_address.data(), 6);
+    }
+
+    constexpr17 bool is_rxaddr_random() const {
+        return (packet_header() & 0x80);
+    }
+
+    // CONNECT_IND link layer parameters, in the spec's units: interval 1.25ms, supervision
+    // timeout 10ms
+    struct connect_params {
+        uint32_t access_address = 0;
+        uint16_t interval = 0;
+        uint16_t latency = 0;
+        uint16_t timeout = 0;
+        uint8_t hop = 0;
+    };
+
+    constexpr17 bool has_connect_params() const {
+        return m_has_connect_params;
+    }
+
+    const connect_params& connect_parameters() const {
+        return m_connect_params;
+    }
+
+    // Advertising set ID from the extended header's ADI
+    constexpr17 bool has_adv_sid() const {
+        return m_has_adv_sid;
+    }
+
+    constexpr17 uint8_t adv_sid() const {
+        return m_adv_sid;
+    }
+
 protected:
     void set_address(const std::string& payload, size_t offt);
 
     // Returns the offset of the advertising data
     size_t parse_extended_header(const std::string& payload);
+
+    void parse_advdata(const std::string& payload, size_t adv_off);
 
     uint32_t m_access_address;
     uint8_t m_packet_header;
@@ -126,6 +199,15 @@ protected:
     bool m_has_advertising_address = false;
     bool m_extended = false;
     bool m_has_aux_ptr = false;
+
+    std::string m_peer_address;
+    bool m_has_peer_address = false;
+
+    connect_params m_connect_params;
+    bool m_has_connect_params = false;
+
+    uint8_t m_adv_sid = 0;
+    bool m_has_adv_sid = false;
 
     std::shared_ptr<shared_advdata_vector> m_advertised_data;
 
