@@ -318,6 +318,9 @@ void kis_pcapng_ring_logfile::register_snapshot_route() {
                     }
                 });
 
+    // After a write error the failed log keeps its route until it's closed, and the first
+    // route registered wins; a ring started in its place takes over
+    httpd->remove_route("/logging/pcapng_ring/snapshot/:label");
     httpd->register_route("/logging/pcapng_ring/snapshot/:label",
             {"POST"}, httpd->LOGON_ROLE, {"cmd"}, snapshot_route);
 }
