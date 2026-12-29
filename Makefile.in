@@ -6,11 +6,19 @@ CONFIGFILES = \
 	kismet_alerts.conf \
 	kismet_memory.conf \
 	kismet_meshtastic.conf \
+	kismet_zigbee.conf \
+	kismet_device_rules.conf \
+	kismet_device_rules.txt \
+	kismet_device_rules_highlights.txt \
+	kismet_baseline_rules.conf \
+	kismet_baseline_rules.txt \
+	kismet_webhooks.conf \
 	kismet_meshcore.conf \
 	kismet_logging.conf \
 	kismet_filter.conf \
 	kismet_uav.conf \
 	kismet_80211.conf \
+	kismet_wired.conf \
 	kismet_wardrive.conf
 
 # Parsers (modeled on former Kaitai model)
@@ -29,6 +37,7 @@ PARSERS = \
 	dot11_parsers/dot11_ie_55_fastbss.cc.o \
 	dot11_parsers/dot11_ie_61_ht_op.cc.o \
 	dot11_parsers/dot11_ie_70_rm_capabilities.cc.o \
+	dot11_parsers/dot11_ie_71_mbssid.cc.o \
 	dot11_parsers/dot11_ie_113_mesh_config.cc.o \
 	dot11_parsers/dot11_ie_133_cisco_ccx.cc.o \
 	dot11_parsers/dot11_ie_150_vendor.cc.o \
@@ -59,6 +68,15 @@ PARSERS = \
 	dot11_parsers/dot11_p2p_ie.cc.o \
 	dot11_parsers/dot11_s1g.cc.o \
 	bluetooth_parsers/btle.cc.o \
+	bluetooth_parsers/btle_tracker.cc.o \
+	bluetooth_parsers/btle_battery.cc.o \
+	bluetooth_parsers/btle_ranging.cc.o \
+	bluetooth_parsers/btle_beacon.cc.o \
+	bluetooth_parsers/bt_assigned.cc.o \
+	bluetooth_parsers/btle_vendor.cc.o \
+	bluetooth_parsers/btle_sensor.cc.o \
+	bluetooth_parsers/btle_continuity.cc.o \
+	bluetooth_parsers/btle_adtypes.cc.o \
 	uav_parsers/opendroneid.cc.o
 
 # To prevent a deps problem, we define these targets via autoconf to reference
@@ -82,8 +100,13 @@ PROTOBUF_CPP_H = \
 # Common pure-c code for capturesource binaries
 DATASOURCE_COMMON_C_O = \
     mpack/mpack.c.o \
-	simple_ringbuf_c.c.o version.c.o capture_framework.c.o firmware_file.c.o
+	simple_ringbuf_c.c.o version.c.o capture_framework.c.o firmware_file.c.o device_open.c.o \
+	capture_hwid.c.o
 DATASOURCE_COMMON_A = libkismetdatasource.a
+
+# Wi-Fi channel code shared by several capture tools, built here once so their
+# sub-makes don't build the same object at the same time
+DATASOURCE_WIFI_C_O = interface_control.c.o wifi_ht_channels.c.o
 
 CAPTURE_PCAPFILE_O = \
 	capture_pcapfile.c.o
@@ -101,37 +124,29 @@ BUILD_CAPTURE_LINUX_WIFI = @BUILD_CAPTURE_LINUX_WIFI@
 CAPTURE_OPENBSD_WIFI	= capture_openbsd_wifi/kismet_cap_openbsd_wifi
 BUILD_CAPTURE_OPENBSD_WIFI = @BUILD_CAPTURE_OPENBSD_WIFI@
 
-CAPTURE_HACKRF_SWEEP_O = \
-	capture_hackrf_sweep.c.o
-CAPTURE_HACKRF_SWEEP = kismet_cap_hackrf_sweep
-BUILD_CAPTURE_HACKRF_SWEEP = @BUILD_CAPTURE_HACKRF_SWEEP@
-
 CAPTURE_LINUX_BLUETOOTH = capture_linux_bluetooth/kismet_cap_linux_bluetooth
 BUILD_CAPTURE_LINUX_BLUETOOTH = @BUILD_CAPTURE_LINUX_BLUETOOTH@
+
+CAPTURE_WIRED = capture_wired/kismet_cap_wired
+BUILD_CAPTURE_WIRED = @BUILD_CAPTURE_WIRED@
 
 CAPTURE_OSX_COREWLAN = capture_osx_corewlan_wifi/kismet_cap_osx_corewlan_wifi
 BUILD_CAPTURE_OSX_COREWLAN = @BUILD_CAPTURE_OSX_COREWLAN@
 
-# CAPTURE_SDR_RTL433 = capture_sdr_rtl433/kismet_cap_sdr_rtl433
-# BUILD_CAPTURE_SDR_RTL433 = @BUILD_CAPTURE_SDR_RTL433@
-
-# CAPTURE_SDR_RTLAMR = capture_sdr_rtlamr/kismet_cap_sdr_rtlamr
-# BUILD_CAPTURE_SDR_RTLAMR = @BUILD_CAPTURE_SDR_RTLAMR@
-
-# CAPTURE_SDR_RTLADSB = capture_sdr_rtladsb/kismet_cap_sdr_rtladsb
-# BUILD_CAPTURE_SDR_RTLADSB = @BUILD_CAPTURE_SDR_RTLADSB@
-
-# CAPTURE_BT_GEIGER = capture_bt_geiger/kismet_cap_bt_geiger
-# BUILD_CAPTURE_BT_GEIGER = @BUILD_CAPTURE_BT_GEIGER@
-#
 CAPTURE_SDR_RTL433V2 = capture_sdr_rtl433_v2/kismet_cap_sdr_rtl433
 BUILD_CAPTURE_SDR_RTL433V2 = @BUILD_CAPTURE_SDR_RTL433V2@
 
 CAPTURE_SDR_RTLADSBV2 = capture_sdr_rtladsb_v2/kismet_cap_sdr_rtladsb
 BUILD_CAPTURE_SDR_RTLADSBV2 = @BUILD_CAPTURE_SDR_RTLADSBV2@
 
+CAPTURE_SDR_ZIGBEE900 = capture_sdr_zigbee900/kismet_cap_sdr_zigbee900
+BUILD_CAPTURE_SDR_ZIGBEE900 = @BUILD_CAPTURE_SDR_ZIGBEE900@
+
 CAPTURE_SDR_RTLAIS = capture_sdr_rtlais/kismet_cap_sdr_rtlais
 BUILD_CAPTURE_SDR_RTLAIS = @BUILD_CAPTURE_SDR_RTLAIS@
+
+CAPTURE_SDR_RTLAISADSB = capture_sdr_rtlaisadsb/kismet_cap_sdr_rtlaisadsb
+BUILD_CAPTURE_SDR_RTLAISADSB = @BUILD_CAPTURE_SDR_RTLAISADSB@
 
 CAPTURE_FREAKLABS_ZIGBEEV2 = capture_freaklabs_zigbee_v2/kismet_cap_freaklabs_zigbee
 BUILD_CAPTURE_FREAKLABS_ZIGBEEV2 = @BUILD_CAPTURE_FREAKLABS_ZIGBEEV2@
@@ -168,6 +183,8 @@ BUILD_CAPTURE_HAK5_COCONUT = @BUILD_CAPTURE_HAK5_COCONUT@
 
 CAPTURE_USBWIFI = capture_userspace_usb_wifi/kismet_cap_usbwifi
 BUILD_CAPTURE_USBWIFI = @BUILD_CAPTURE_USBWIFI@
+# Not a data source: switches adapters out of their driver install CD; built with usbwifi
+USBWIFI_MODESWITCH = capture_userspace_usb_wifi/kismet_cap_usbwifi_modeswitch
 
 CAPTURE_MM8108 = capture_morse_mm8108_usb_halow/kismet_cap_mm8108_halow
 BUILD_CAPTURE_MM8108 = @BUILD_CAPTURE_MM8108@
@@ -193,6 +210,15 @@ BUILD_CAPTURE_LORAPIPE = @BUILD_CAPTURE_LORAPIPE@
 CAPTURE_WCH_BLE_ANALYZER_PRO = capture_wch_ble_analyzer_pro/kismet_cap_wch_ble_analyzer_pro
 BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO = @BUILD_CAPTURE_WCH_BLE_ANALYZER_PRO@
 
+CAPTURE_CELL_AT = capture_cell_at/kismet_cap_cell_at
+BUILD_CAPTURE_CELL_AT = @BUILD_CAPTURE_CELL_AT@
+
+CAPTURE_CELL_DIAG = capture_cell_diag/kismet_cap_cell_diag
+BUILD_CAPTURE_CELL_DIAG = @BUILD_CAPTURE_CELL_DIAG@
+
+CAPTURE_CELL_QMI = capture_cell_qmi/kismet_cap_cell_qmi
+BUILD_CAPTURE_CELL_QMI = @BUILD_CAPTURE_CELL_QMI@
+
 # Capture binaries to build
 DATASOURCE_BINS = @DATASOURCE_BINS@
 
@@ -201,40 +227,724 @@ LOGTOOL_KISMETDB_STRIP_O = \
 	log_tools/kismetdb_strip_packet_content.c.o
 
 LOGTOOL_KISMETDB_WIGLE = log_tools/kismetdb_to_wiglecsv
+# phy_cell_decisions.cc.o: the offline exporter builds the SAME cell key the
+# live PHY does, from the same function, so the two WiGLE writers cannot drift
+# apart. It is deliberately free of tracker/Globalreg deps for
+# exactly this reason -- see phy_cell_decisions.h.  censor.cc.o is its
+# marked alert text, also dependency-free.
 LOGTOOL_KISMETDB_WIGLE_O = \
 	version.c.o \
 	log_tools/kismetdb_to_wiglecsv.cc.o \
-	sqlite3_cpp11.cc.o 
+	phy_cell_decisions.cc.o censor.cc.o \
+	sqlite3_cpp11.cc.o kis_database_journal.cc.o
 
-LOGTOOL_KISMETDB_JSON = log_tools/kismetdb_dump_devices
+# The cell phy decision tests; built on request (make test/cell_decisions/decisions_test),
+# not by 'all'
+TEST_CELL_DECISIONS = test/cell_decisions/decisions_test
+TEST_CELL_DECISIONS_O = \
+	test/cell_decisions/decisions_test.cc.o \
+	phy_cell_decisions.cc.o censor.cc.o \
+	diagspec/enrichment/cpp/lte_band.cpp.o
+
+# The randomized address linker tests; built on request
+TEST_RANDOMIZED_ALIAS = test/randomized_alias/linker_test
+TEST_RANDOMIZED_ALIAS_O = \
+	test/randomized_alias/linker_test.cc.o \
+	test/randomized_alias/device_key_stub.cc.o \
+	randomized_alias.cc.o
+
+# The BTLE co-rotation tests; built on request
+TEST_BTLE_COROTATION = test/btle_corotation/corotation_test
+TEST_BTLE_COROTATION_O = \
+	test/btle_corotation/corotation_test.cc.o \
+	test/randomized_alias/device_key_stub.cc.o \
+	btle_corotation.cc.o
+
+# The BTLE related group tests; built on request
+TEST_BTLE_RELATED = test/btle_related/related_test
+TEST_BTLE_RELATED_O = \
+	test/btle_related/related_test.cc.o \
+	test/randomized_alias/device_key_stub.cc.o \
+	btle_related.cc.o
+
+# The BTLE rotating random address expiry tests; built on request
+TEST_BTLE_EXPIRE = test/btle_expire/expire_test
+TEST_BTLE_EXPIRE_O = \
+	test/btle_expire/expire_test.cc.o
+
+# The 802.11 shared sequence counter detection tests; built on request
+TEST_DOT11_SEQSTREAM = test/dot11_seqstream/seqstream_test
+TEST_DOT11_SEQSTREAM_O = \
+	test/dot11_seqstream/seqstream_test.cc.o
+
+# The 802.11 karma / mana detection tests; built on request
+TEST_DOT11_KARMA = test/dot11_karma/karma_test
+TEST_DOT11_KARMA_O = \
+	test/dot11_karma/karma_test.cc.o
+
+# The 802.1X header length check behind the RTL8195 alert; built on request
+TEST_DOT11_EAPOL_HEADER = test/dot11_eapol/header_test
+TEST_DOT11_EAPOL_HEADER_O = \
+	test/dot11_eapol/header_test.cc.o dot11_parsers/dot11_wpa_eap.cc.o kaitaistream.cc.o
+
+# The 802.11 data frame header lengths, HT Control included; built on request
+TEST_DOT11_DATA_HTC_HEADER = test/dot11_data_htc/header_test
+TEST_DOT11_DATA_HTC_HEADER_O = \
+	test/dot11_data_htc/header_test.cc.o
+
+# The 802.11 directed beacon detection and BSSID list tests; built on request
+TEST_DOT11_DIRECTED_BEACON = test/dot11_directed_beacon/directed_beacon_test
+TEST_DOT11_DIRECTED_BEACON_O = \
+	test/dot11_directed_beacon/directed_beacon_test.cc.o util.cc.o
+
+# The 802.11 ad-hoc / access point conflict checks; built on request
+TEST_DOT11_ADHOC_CONFLICT = test/dot11_adhoc_conflict/adhoc_conflict_test
+TEST_DOT11_ADHOC_CONFLICT_O = \
+	test/dot11_adhoc_conflict/adhoc_conflict_test.cc.o
+
+# The 802.11 OCB (802.11p) frame and station decisions; built on request
+TEST_ITS_CLASSIFY = test/its/its_classify_test
+TEST_ITS_CLASSIFY_O = \
+	test/its/its_classify_test.cc.o its_uper.cc.o its_hazard.cc.o
+
+# The decisions for beacons and probe responses captured short; built on request
+TEST_DOT11_CUT_FRAME = test/dot11_cut_frames/cut_frame_test
+TEST_DOT11_CUT_FRAME_O = \
+	test/dot11_cut_frames/cut_frame_test.cc.o
+
+# Which channel a Wi-Fi device shows when it moves; built on request
+TEST_DOT11_CHANNEL = test/dot11_channel/channel_test
+TEST_DOT11_CHANNEL_O = \
+	test/dot11_channel/channel_test.cc.o
+
+# The names of changed encryption bits in the ADVCRYPTCHANGE alert; built on request
+TEST_DOT11_CRYPT_CHANGE = test/dot11_crypt_change/crypt_change_test
+TEST_DOT11_CRYPT_CHANGE_O = \
+	test/dot11_crypt_change/crypt_change_test.cc.o
+
+# The 802.11 pending alert queue tests; built on request
+TEST_DOT11_PENDING_ALERT = test/dot11_mtwifi/pending_alert_test
+TEST_DOT11_PENDING_ALERT_O = \
+	test/dot11_mtwifi/pending_alert_test.cc.o util.cc.o
+
+# The SAEnguine single-frame check tests; built on request
+TEST_DOT11_ASSOCIDS = test/dot11_mtwifi/associds_test
+TEST_DOT11_ASSOCIDS_O = \
+	test/dot11_mtwifi/associds_test.cc.o
+
+# The OWE public key curve check tests; built on request
+TEST_DOT11_OWE_POINT = test/dot11_mtwifi/owe_point_test
+TEST_DOT11_OWE_POINT_O = \
+	test/dot11_mtwifi/owe_point_test.cc.o dot11_owe_point.cc.o
+
+# The UTF-8 validation tests; built on request
+TEST_UTIL_UTF8 = test/util_utf8/utf8_test
+TEST_UTIL_UTF8_O = \
+	test/util_utf8/utf8_test.cc.o util.cc.o
+
+# REST filter and config regex limit tests; built on request
+TEST_REGEX_FILTER = test/regex_filter/bounded_regex_test
+TEST_REGEX_FILTER_O = \
+	test/regex_filter/bounded_regex_test.cc.o regex_filter.cc.o
+
+# DHCP device name tests and the seeded run of its fuzz harness; built on request
+TEST_DHCP_NAME = test/dhcp_name/name_test
+TEST_DHCP_NAME_O = \
+	test/dhcp_name/name_test.cc.o dhcp_name.cc.o util.cc.o
+TEST_DHCP_NAME_FUZZ = test/dhcp_name/name_fuzz
+TEST_DHCP_NAME_FUZZ_O = \
+	test/dhcp_name/name_fuzz.cc.o dhcp_name.cc.o util.cc.o kis_l3_parse.cc.o
+
+# IPv4 address text tests; built on request
+TEST_UTIL_IPV4 = test/util_ipv4/ipv4_text_test
+TEST_UTIL_IPV4_O = \
+	test/util_ipv4/ipv4_text_test.cc.o util.cc.o
+
+# Case conversion of bytes >= 0x80 and bounded regex error text tests; built on request
+TEST_UTIL_CASE = test/util_case/case_regex_test
+TEST_UTIL_CASE_O = \
+	test/util_case/case_regex_test.cc.o test/util_case/ctype_probe.cc.o util.cc.o regex_filter.cc.o
+
+# Line and value stripping (CRLF, blank values) tests; built on request
+TEST_UTIL_STRIP = test/util_strip/strip_test
+TEST_UTIL_STRIP_O = \
+	test/util_strip/strip_test.cc.o util.cc.o uuid.cc.o macaddr.cc.o
+
+# Packet thread count from kismet.packets.threads tests; built on request
+TEST_PACKET_THREADS = test/packet_threads/threads_test
+TEST_PACKET_THREADS_O = \
+	test/packet_threads/threads_test.cc.o util.cc.o
+
+# String view tokenizer tests and the seeded run of its fuzz harness; built on request
+TEST_UTIL_SV_TOKENIZE = test/util_sv_tokenize/sv_tokenize_test
+TEST_UTIL_SV_TOKENIZE_O = \
+	test/util_sv_tokenize/sv_tokenize_test.cc.o util.cc.o
+TEST_UTIL_SV_TOKENIZE_FUZZ = test/util_sv_tokenize/sv_tokenize_fuzz
+TEST_UTIL_SV_TOKENIZE_FUZZ_O = \
+	test/util_sv_tokenize/sv_tokenize_fuzz.cc.o util.cc.o
+
+# Device list search_fields request tests; built on request
+TEST_DEVICE_SEARCH = test/device_search/search_fields_test
+TEST_DEVICE_SEARCH_O = \
+	test/device_search/search_fields_test.cc.o devicetracker_view_search.cc.o
+
+TEST_DEVICE_PERIODIC = test/device_periodic/periodic_test
+
+# The http client abort and large list limit tests; built on request
+TEST_HTTPD_ABORT = test/httpd_abort/abort_test
+TEST_HTTPD_ABORT_O = \
+	test/httpd_abort/abort_test.cc.o util.cc.o
+
+# The crash signal handlers' alternate stack lives as long as the process; built on request
+TEST_CRASH_SIGNALS = test/crash_signals/altstack_test
+TEST_CRASH_SIGNALS_O = test/crash_signals/altstack_test.cc.o
+
+# The per-address limit on failed web login passwords; built on request
+TEST_HTTPD_LOGIN_LIMIT = test/httpd_login_limit/login_limit_test
+TEST_HTTPD_LOGIN_LIMIT_O = \
+	test/httpd_login_limit/login_limit_test.cc.o kis_net_login_limit.cc.o
+
+# The http request decoders and their limits, and the seeded run of their fuzz harness; built on request
+TEST_HTTPD_DECODE = test/httpd_decode/decode_test
+TEST_HTTPD_DECODE_O = \
+	test/httpd_decode/decode_test.cc.o kis_net_httpd_decode.cc.o
+TEST_HTTPD_DECODE_FUZZ = test/httpd_decode/decode_fuzz
+TEST_HTTPD_DECODE_FUZZ_O = \
+	test/httpd_decode/decode_fuzz.cc.o kis_net_httpd_decode.cc.o
+
+# Web route matching against the regex it replaced, over every registered route, and the
+# seeded run of its differential fuzz harness; built on request
+TEST_HTTPD_ROUTE = test/httpd_route/route_test
+TEST_HTTPD_ROUTE_O = \
+	test/httpd_route/route_test.cc.o kis_net_httpd_route.cc.o
+TEST_HTTPD_ROUTE_FUZZ = test/httpd_route/route_fuzz
+TEST_HTTPD_ROUTE_FUZZ_O = \
+	test/httpd_route/route_fuzz.cc.o kis_net_httpd_route.cc.o
+
+# Whether each http endpoint constructor takes the endpoint mutex; built on request
+TEST_HTTPD_ENDPOINT = test/httpd_endpoint/endpoint_init_test
+TEST_HTTPD_ENDPOINT_O = \
+	test/httpd_endpoint/endpoint_init_test.cc.o
+
+# Class and packet MAC filter set and remove requests, checked whole before any is applied; built on request
+TEST_MAC_FILTER_REQUEST = test/mac_filter_request/request_test
+TEST_MAC_FILTER_REQUEST_O = \
+	test/mac_filter_request/request_test.cc.o macaddr.cc.o
+
+# uuid::from_string: exact 8-4-4-4-12 text, all fields zero on an error; built on request
+TEST_UUID = test/uuid/uuid_test
+TEST_UUID_O = \
+	test/uuid/uuid_test.cc.o uuid.cc.o
+
+# Time UUIDs from many threads at once: distinct and time ordered; built on request
+TEST_UUID_CLOCK = test/uuid/clock_test
+TEST_UUID_CLOCK_O = \
+	test/uuid/clock_test.cc.o uuid.cc.o
+
+# Source UUIDs from capture tools: refused when malformed or all zero; built on request
+TEST_EXTERNAL_UUID = test/external_uuid/reported_uuid_test
+TEST_EXTERNAL_UUID_O = \
+	test/external_uuid/reported_uuid_test.cc.o uuid.cc.o util.cc.o
+
+# Config option names: the name table, and old and new names through config_file; built on request
+TEST_CONFIG_NAMES = test/config_names/names_test
+TEST_CONFIG_NAMES_O = \
+	test/config_names/names_test.cc.o
+TEST_CONFIG_NAMES_FILE = test/config_names/config_test
+TEST_CONFIG_NAMES_FILE_O = \
+	test/config_names/config_test.cc.o configfile.cc.o config_definition.cc.o alert_config.cc.o regex_filter.cc.o util.cc.o censor.cc.o \
+	globalregistry.cc.o \
+	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
+	timetracker.cc.o macaddr.cc.o uuid.cc.o
+TEST_CONFIG_NAMES_GOLDEN = test/config_names/golden_test
+TEST_CONFIG_NAMES_GOLDEN_O = \
+	test/config_names/golden_test.cc.o configfile.cc.o config_definition.cc.o alert_config.cc.o regex_filter.cc.o util.cc.o censor.cc.o \
+	globalregistry.cc.o \
+	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
+	timetracker.cc.o macaddr.cc.o uuid.cc.o
+# Include loops and include depth refused by config_file
+TEST_CONFIG_NAMES_INCLUDE = test/config_names/include_test
+TEST_CONFIG_NAMES_INCLUDE_O = \
+	test/config_names/include_test.cc.o configfile.cc.o config_definition.cc.o alert_config.cc.o regex_filter.cc.o util.cc.o censor.cc.o \
+	globalregistry.cc.o \
+	trackedelement.cc.o trackedcomponent.cc.o entrytracker.cc.o eventbus.cc.o json_adapter.cc.o \
+	timetracker.cc.o macaddr.cc.o uuid.cc.o
+# Every option name the source passes to config_file is a namespaced name; run from the tree
+TEST_CONFIG_NAMES_LINT = test/config_names/lint_test
+TEST_CONFIG_NAMES_LINT_O = \
+	test/config_names/lint_test.cc.o
+
+# Source and GPS definitions split as every reader splits them, and the seeded run of their fuzz
+# harness; built on request
+TEST_CONFIG_DEFINITION = test/config_definition/definition_test
+TEST_CONFIG_DEFINITION_O = \
+	test/config_definition/definition_test.cc.o config_definition.cc.o util.cc.o
+TEST_CONFIG_DEFINITION_FUZZ = test/config_definition/definition_fuzz
+TEST_CONFIG_DEFINITION_FUZZ_O = \
+	test/config_definition/definition_fuzz.cc.o config_definition.cc.o util.cc.o
+TEST_CONFIG_DEFINITION_GROUP = test/config_definition/group_test
+TEST_CONFIG_DEFINITION_GROUP_O = \
+	test/config_definition/group_test.cc.o config_definition.cc.o util.cc.o
+TEST_CONFIG_DEFINITION_READER = test/config_definition/reader_test
+TEST_CONFIG_DEFINITION_READER_O = \
+	test/config_definition/reader_test.cc.o config_definition.cc.o util.cc.o
+TEST_CONFIG_DEFINITION_STRAY = test/config_definition/stray_test
+TEST_CONFIG_DEFINITION_STRAY_O = \
+	test/config_definition/stray_test.cc.o config_definition.cc.o util.cc.o
+
+# Alert rates read as before in either form, the seeded run of their fuzz harness, and every
+# shipped alerts.rate naming an alert the source raises; built on request
+TEST_ALERT_CONFIG_RATE = test/alert_config/rate_test
+TEST_ALERT_CONFIG_RATE_O = \
+	test/alert_config/rate_test.cc.o alert_config.cc.o config_definition.cc.o util.cc.o regex_filter.cc.o
+TEST_ALERT_CONFIG_RATE_FUZZ = test/alert_config/rate_fuzz
+TEST_ALERT_CONFIG_RATE_FUZZ_O = \
+	test/alert_config/rate_fuzz.cc.o alert_config.cc.o config_definition.cc.o util.cc.o regex_filter.cc.o
+TEST_ALERT_CONFIG_NAMES_LINT = test/alert_config/names_lint_test
+TEST_ALERT_CONFIG_NAMES_LINT_O = \
+	test/alert_config/names_lint_test.cc.o
+# APSPOOF and SSIDCANARY rules read as before in either form, and the seeded run of their fuzz
+# harness; built on request
+TEST_ALERT_CONFIG_RULE = test/alert_config/rule_test
+TEST_ALERT_CONFIG_RULE_O = \
+	test/alert_config/rule_test.cc.o alert_config.cc.o config_definition.cc.o util.cc.o regex_filter.cc.o
+TEST_ALERT_CONFIG_RULE_FUZZ = test/alert_config/rule_fuzz
+TEST_ALERT_CONFIG_RULE_FUZZ_O = \
+	test/alert_config/rule_fuzz.cc.o alert_config.cc.o config_definition.cc.o util.cc.o regex_filter.cc.o
+# The define_alert REST body refused when a field is missing, of the wrong type or out of range;
+# built on request
+TEST_ALERT_CONFIG_API = test/alert_config/api_test
+TEST_ALERT_CONFIG_API_O = \
+	test/alert_config/api_test.cc.o alert_config.cc.o config_definition.cc.o util.cc.o regex_filter.cc.o
+
+# The external protocol command policy and plugin route/header checks; built on request
+TEST_EXTERNAL_POLICY = test/external_policy/policy_test
+TEST_EXTERNAL_POLICY_O = \
+	test/external_policy/policy_test.cc.o kis_external_policy.cc.o kis_net_httpd_route.cc.o
+
+# A capture tool's v3 ERROR: its text, and what a datasource keeps and logs of it; built on request
+TEST_EXTERNAL_ERROR_TEXT = test/external_error/error_text_test
+TEST_EXTERNAL_ERROR_TEXT_O = \
+	test/external_error/error_text_test.cc.o kis_external_frame_text.cc.o util.cc.o mpack/mpack.c.o
+TEST_EXTERNAL_ERROR_SLOT = test/external_error/error_slot_test
+TEST_EXTERNAL_ERROR_SLOT_O = \
+	test/external_error/error_slot_test.cc.o kis_external_policy.cc.o
+# Seeded random frames through the ERROR text decoder (a libFuzzer target under unit.sh)
+TEST_EXTERNAL_ERROR_TEXT_FUZZ = test/external_error/error_text_fuzz
+TEST_EXTERNAL_ERROR_TEXT_FUZZ_O = \
+	test/external_error/error_text_fuzz.cc.o kis_external_frame_text.cc.o util.cc.o mpack/mpack.c.o
+
+# Local helper processes: the child table, exit reasons and how an exit closes the stream;
+# built on request
+TEST_IPC_CHILD_TABLE = test/ipc_child/child_table_test
+TEST_IPC_CHILD_TABLE_O = test/ipc_child/child_table_test.cc.o kis_ipc_child.cc.o
+TEST_IPC_CHILD_EXIT_TEXT = test/ipc_child/exit_text_test
+TEST_IPC_CHILD_EXIT_TEXT_O = test/ipc_child/exit_text_test.cc.o kis_ipc_child.cc.o
+TEST_IPC_CHILD_EXIT_STATE = test/ipc_child/exit_state_test
+TEST_IPC_CHILD_EXIT_STATE_O = test/ipc_child/exit_state_test.cc.o kis_ipc_child.cc.o
+TEST_IPC_CHILD_SIGCHLD = test/ipc_child/sigchld_test
+TEST_IPC_CHILD_SIGCHLD_O = test/ipc_child/sigchld_test.cc.o kis_ipc_child.cc.o
+TEST_IPC_CHILD_TERMINATE = test/ipc_child/terminate_test
+TEST_IPC_CHILD_TERMINATE_O = test/ipc_child/terminate_test.cc.o kis_ipc_child.cc.o
+TEST_IPC_CHILD_EXIT_WAIT = test/ipc_child/exit_wait_test
+TEST_IPC_CHILD_EXIT_WAIT_O = test/ipc_child/exit_wait_test.cc.o kis_ipc_child.cc.o
+
+# Splitting a capture stream or websocket message into frames; built on request
+TEST_EXTERNAL_FRAME_SCAN = test/external_frame/frame_scan_test
+TEST_EXTERNAL_FRAME_SCAN_O = \
+	test/external_frame/frame_scan_test.cc.o
+# Seeded random frames through the frame scanner (a libFuzzer target under unit.sh)
+TEST_EXTERNAL_FRAME_SCAN_FUZZ = test/external_frame/frame_scan_fuzz
+TEST_EXTERNAL_FRAME_SCAN_FUZZ_O = \
+	test/external_frame/frame_scan_fuzz.cc.o
+
+# The channel request a datasource restores on re-open and remote reconnect; built on request
+TEST_DATASOURCE_CHANNEL_LOCK = test/datasource_channel_lock/lock_test
+TEST_DATASOURCE_CHANNEL_LOCK_O = \
+	test/datasource_channel_lock/lock_test.cc.o
+
+# Clearing update_definition overrides: what each key reverts to; built on request
+TEST_DATASOURCE_DEF_OVERRIDE = test/datasource_def_override/override_test
+TEST_DATASOURCE_DEF_OVERRIDE_O = \
+	test/datasource_def_override/override_test.cc.o
+
+# The LISTREPORT decoder and the hardware id rules it uses, for links without the server's objects
+LISTREPORT_O = kis_external_listreport.cc.o datasource_hwid.cc.o
+
+# Hardware attachment ids from capture tools and the keys shown for them; built on request
+TEST_DATASOURCE_HWID = test/datasource_hwid/hwid_key_test
+TEST_DATASOURCE_HWID_O = \
+	test/datasource_hwid/hwid_key_test.cc.o datasource_hwid.cc.o
+# Seeded random ids through the grammar (a libFuzzer target under unit.sh); built on request
+TEST_DATASOURCE_HWID_FUZZ = test/datasource_hwid/hwid_fuzz
+TEST_DATASOURCE_HWID_FUZZ_O = \
+	test/datasource_hwid/hwid_fuzz.cc.o datasource_hwid.cc.o
+
+# A capture tool's LISTREPORT decoded as the server and kismet_list_sources take it; built on request
+TEST_EXTERNAL_LISTREPORT = test/external_listreport/listreport_test
+TEST_EXTERNAL_LISTREPORT_O = \
+	test/external_listreport/listreport_test.cc.o $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
+
+# Closing inherited descriptors in a forked child; built on request
+TEST_FD_CLOSE = test/fd_close/fd_close_test
+TEST_FD_CLOSE_O = \
+	test/fd_close/fd_close_test.cc.o kis_fd_close.cc.o
+
+# Seeded random reports through the LISTREPORT decoder (a libFuzzer target under unit.sh); built on request
+TEST_EXTERNAL_LISTREPORT_FUZZ = test/external_listreport/listreport_fuzz
+TEST_EXTERNAL_LISTREPORT_FUZZ_O = \
+	test/external_listreport/listreport_fuzz.cc.o $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
+
+# kismet_list_sources: frames, the per-tool state machine and path checks, and its output; built on request
+LIST_SOURCES_UNITS_O = \
+	tools/list_sources_frame.cc.o tools/list_sources_run.cc.o tools/list_sources_output.cc.o \
+	kis_external_frame_text.cc.o
+TEST_LIST_SOURCES_FRAME = test/list_sources/frame_test
+TEST_LIST_SOURCES_FRAME_O = \
+	test/list_sources/frame_test.cc.o tools/list_sources_frame.cc.o kis_external_frame_text.cc.o \
+	util.cc.o mpack/mpack.c.o
+TEST_LIST_SOURCES_RUN = test/list_sources/run_test
+TEST_LIST_SOURCES_RUN_O = \
+	test/list_sources/run_test.cc.o $(LIST_SOURCES_UNITS_O) $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
+TEST_LIST_SOURCES_OUTPUT = test/list_sources/output_test
+TEST_LIST_SOURCES_OUTPUT_O = \
+	test/list_sources/output_test.cc.o $(LIST_SOURCES_UNITS_O) $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
+# Seeded random frames through the splitter and state machine (a libFuzzer target under unit.sh)
+TEST_LIST_SOURCES_FRAME_FUZZ = test/list_sources/frame_fuzz
+TEST_LIST_SOURCES_FRAME_FUZZ_O = \
+	test/list_sources/frame_fuzz.cc.o $(LIST_SOURCES_UNITS_O) $(LISTREPORT_O) util.cc.o mpack/mpack.c.o
+
+# The wired frame decoder and flow table tests; built on request
+TEST_ETHERNET = test/ethernet/l3_parse_test
+TEST_ETHERNET_O = \
+	test/ethernet/l3_parse_test.cc.o \
+	kis_l3_parse.cc.o wired_flow_tracker.cc.o wired_flow_history.cc.o
+
+# The wired flow history tests; built on request
+TEST_FLOW_HISTORY = test/ethernet/flow_history_test
+TEST_FLOW_HISTORY_O = \
+	test/ethernet/flow_history_test.cc.o \
+	kis_l3_parse.cc.o wired_flow_tracker.cc.o wired_flow_history.cc.o
+
+# The flow table's totals and rates tests; built on request
+TEST_FLOW_RATES = test/ethernet/flow_rates_test
+TEST_FLOW_RATES_O = \
+	test/ethernet/flow_rates_test.cc.o \
+	kis_l3_parse.cc.o wired_flow_tracker.cc.o wired_flow_history.cc.o
+
+# ITS-G5 GeoNetworking parser tests and the seeded run of its fuzz harness; built on request
+TEST_ITS_GEONET = test/its/its_geonet_test
+TEST_ITS_GEONET_O = test/its/its_geonet_test.cc.o its_geonet.cc.o
+TEST_ITS_GEONET_FUZZ = test/its/its_geonet_fuzz
+TEST_ITS_GEONET_FUZZ_O = test/its/its_geonet_fuzz.cc.o its_geonet.cc.o
+
+# ITS PDU (CAM / DENM UPER) decoder tests and the seeded run of its fuzz harness; built on request
+TEST_ITS_UPER = test/its/its_uper_test
+TEST_ITS_UPER_O = test/its/its_uper_test.cc.o its_uper.cc.o
+TEST_ITS_UPER_FUZZ = test/its/its_uper_fuzz
+TEST_ITS_UPER_FUZZ_O = test/its/its_uper_fuzz.cc.o its_uper.cc.o
+# ITS hazard warning table tests and the seeded run of its fuzz harness; built on request
+TEST_ITS_HAZARD = test/its/its_hazard_test
+TEST_ITS_HAZARD_O = test/its/its_hazard_test.cc.o its_hazard.cc.o
+TEST_ITS_HAZARD_FUZZ = test/its/its_hazard_fuzz
+TEST_ITS_HAZARD_FUZZ_O = test/its/its_hazard_fuzz.cc.o its_hazard.cc.o
+# Decode benchmark; built on request
+TEST_ITS_UPER_BENCH = test/its/its_uper_bench
+TEST_ITS_UPER_BENCH_O = test/its/its_uper_bench.cc.o its_uper.cc.o
+
+# The wired/Wi-Fi record linking graph tests; built on request
+TEST_ENTITY = test/entity/graph_test
+TEST_ENTITY_O = \
+	test/entity/graph_test.cc.o entity_graph.cc.o
+TEST_VIEW_WALK = test/entity/view_walk_test
+TEST_VIEW_WALK_O = test/entity/view_walk_test.cc.o
+
+# The radiotap header walk tests; built on request
+TEST_RADIOTAP_WALK = test/radiotap/walk_test
+TEST_RADIOTAP_WALK_O = test/radiotap/walk_test.cc.o
+# Without libFuzzer, walk_fuzz runs seeded random headers
+TEST_RADIOTAP_WALK_FUZZ = test/radiotap/walk_fuzz
+TEST_RADIOTAP_WALK_FUZZ_O = test/radiotap/walk_fuzz.cc.o
+
+TEST_DOT11_IE_FRAMING = test/dot11_ie/framing_test
+TEST_DOT11_IE_FRAMING_O = test/dot11_ie/framing_test.cc.o dot11_parsers/dot11_ie.cc.o kaitaistream.cc.o
+TEST_DOT11_IE_VENDOR = test/dot11_ie/vendor_test
+TEST_DOT11_IE_VENDOR_O = test/dot11_ie/vendor_test.cc.o dot11_parsers/dot11_ie_150_vendor.cc.o \
+	dot11_parsers/dot11_ie_221_vendor.cc.o kaitaistream.cc.o
+TEST_DOT11_IE_RSN = test/dot11_ie/rsn_test
+TEST_DOT11_IE_RSN_O = test/dot11_ie/rsn_test.cc.o dot11_parsers/dot11_ie_48_rsn.cc.o kaitaistream.cc.o
+TEST_DOT11_IE_PMKID = test/dot11_ie/pmkid_test
+TEST_DOT11_IE_PMKID_O = test/dot11_ie/pmkid_test.cc.o dot11_parsers/dot11_ie_221_rsn_pmkid.cc.o \
+	dot11_parsers/dot11_ie_221_vendor.cc.o kaitaistream.cc.o
+TEST_DOT11_IE_DRONEID = test/dot11_ie/droneid_test
+TEST_DOT11_IE_DRONEID_O = test/dot11_ie/droneid_test.cc.o dot11_parsers/dot11_ie_221_dji_droneid.cc.o \
+	dot11_parsers/dot11_ie_113_mesh_config.cc.o dot11_parsers/dot11_ie_221_wfa_wpa.cc.o kaitaistream.cc.o
+TEST_DOT11_IE_PARSED = test/dot11_ie/parsed_test
+TEST_DOT11_IE_PARSED_O = test/dot11_ie/parsed_test.cc.o dot11_parsers/dot11_ie_36_supported_channels.cc.o \
+	dot11_parsers/dot11_ie_48_rsn.cc.o dot11_parsers/dot11_ie_54_mobility.cc.o kaitaistream.cc.o
+TEST_DOT11_P2P_NOA = test/dot11_p2p/noa_test
+TEST_DOT11_P2P_NOA_O = test/dot11_p2p/noa_test.cc.o
+
+# The 802.11 PHY rate decoder tests and the per-frame dump for the tshark cross-check; built
+# on request.  Without libFuzzer, decode_fuzz runs seeded random fields
+TEST_DOT11_RATE = test/dot11_rate/rate_test
+TEST_DOT11_RATE_O = test/dot11_rate/rate_test.cc.o dot11_phy_rate.cc.o
+TEST_DOT11_RATE_FUZZ = test/dot11_rate/decode_fuzz
+TEST_DOT11_RATE_FUZZ_O = test/dot11_rate/decode_fuzz.cc.o dot11_phy_rate.cc.o
+TEST_DOT11_RATE_DUMP = test/dot11_rate/rate_dump
+TEST_DOT11_RATE_DUMP_O = test/dot11_rate/rate_dump.cc.o dot11_phy_rate.cc.o
+TEST_DOT11_RATE_HDR_FUZZ = test/dot11_rate/hdr_fuzz
+TEST_DOT11_RATE_HDR_FUZZ_O = test/dot11_rate/hdr_fuzz.cc.o dot11_phy_rate.cc.o
+TEST_DOT11_RATE_HISTORY = test/dot11_rate/history_test
+TEST_DOT11_RATE_HISTORY_O = test/dot11_rate/history_test.cc.o dot11_rate_history.cc.o dot11_phy_rate.cc.o
+TEST_DOT11_RATE_HISTORY_FUZZ = test/dot11_rate/history_fuzz
+TEST_DOT11_RATE_HISTORY_FUZZ_O = test/dot11_rate/history_fuzz.cc.o dot11_rate_history.cc.o dot11_phy_rate.cc.o
+TEST_DOT11_RATE_MODEL_FUZZ = test/dot11_rate/model_fuzz
+TEST_DOT11_RATE_MODEL_FUZZ_O = test/dot11_rate/model_fuzz.cc.o dot11_rate_history.cc.o dot11_phy_rate.cc.o
+TEST_DOT11_RATE_EVICT_FUZZ = test/dot11_rate/evict_fuzz
+TEST_DOT11_RATE_EVICT_FUZZ_O = test/dot11_rate/evict_fuzz.cc.o dot11_rate_history.cc.o dot11_phy_rate.cc.o
+
+# The wired datasource status record tests; built on request
+TEST_WIRED_STATUS = test/wired_helper/status_test
+TEST_WIRED_STATUS_O = \
+	test/wired_helper/status_test.cc.o
+
+# The gpsd JSON TPV field checks; built on request
+TEST_GPSD_TPV = test/gpsd_tpv/tpv_test
+TEST_GPSD_TPV_O = \
+	test/gpsd_tpv/tpv_test.cc.o
+
+# The rtl_433 JSON field and frequency range checks; built on request
+TEST_RTL433_JSON = test/rtl433_json/rtl433_test
+TEST_RTL433_JSON_O = \
+	test/rtl433_json/rtl433_test.cc.o util.cc.o
+
+# The kismetdb log journal: commits with other programs reading the log, WAL checkpoints;
+# built on request
+TEST_KISMETDB_JOURNAL = test/kismetdb_journal/journal_test
+TEST_KISMETDB_JOURNAL_O = \
+	test/kismetdb_journal/journal_test.cc.o kis_database_journal.cc.o
+
+# Packet downloads filtered by source address, built on request
+TEST_PACKET_SOURCE = test/kismetdb_packet/source_test
+TEST_PACKET_SOURCE_O = \
+	test/kismetdb_packet/source_test.cc.o kismetdb_packet_query.cc.o sqlite3_cpp11.cc.o macaddr.cc.o
+
+# Alert pcap downloads: request parsing, the window, address matching and the scan over the
+# packets table and its time index; built on request
+TEST_ALERT_PCAP = test/alert_pcap/alert_pcap_test
+TEST_ALERT_PCAP_O = \
+	test/alert_pcap/alert_pcap_test.cc.o kismetdb_packet_query.cc.o macaddr.cc.o
+# Seeded random request parameters (a libFuzzer target under unit.sh); built on request
+TEST_ALERT_PCAP_FUZZ = test/alert_pcap/alert_param_fuzz
+TEST_ALERT_PCAP_FUZZ_O = \
+	test/alert_pcap/alert_param_fuzz.cc.o kismetdb_packet_query.cc.o macaddr.cc.o
+
+# The device rules baseline grammar tests; built on request
+TEST_DEVICE_RULES = test/device_rules/baseline_test
+TEST_DEVICE_RULES_O = \
+	test/device_rules/baseline_test.cc.o \
+	devicerules/dr_parse.cc.o devicerules/dr_compile.cc.o devicerules/dr_tree.cc.o \
+	devicerules/dr_vm.cc.o devicerules/dr_jit.cc.o devicerules/dr_sort.cc.o devicerules/dr_sljit.c.o \
+	regex_filter.cc.o
+
+# Device rules text(), search fields and IPv4 text tests; built on request
+TEST_DEVICE_RULES_TEXT = test/device_rules/text_test
+TEST_DEVICE_RULES_TEXT_O = \
+	test/device_rules/text_test.cc.o \
+	$(filter-out test/device_rules/baseline_test.cc.o,$(TEST_DEVICE_RULES_O))
+
+# Device rules sort keys from the tree reference, the VM and the JIT compared; built on request
+TEST_DEVICE_RULES_SORT = test/device_rules/sort_test
+TEST_DEVICE_RULES_SORT_O = \
+	test/device_rules/sort_test.cc.o \
+	$(filter-out test/device_rules/baseline_test.cc.o,$(TEST_DEVICE_RULES_O))
+
+# Device rules integer fields as decimal text in contains and friends; built on request
+TEST_DEVICE_RULES_NUMBER_TEXT = test/device_rules/number_text_test
+TEST_DEVICE_RULES_NUMBER_TEXT_O = \
+	test/device_rules/number_text_test.cc.o \
+	$(filter-out test/device_rules/baseline_test.cc.o,$(TEST_DEVICE_RULES_O))
+
+# A device over the 50 ms regex time ceiling matches no regex rule, on every backend; built on request
+TEST_DEVICE_RULES_CEILING = test/device_rules/ceiling_test
+TEST_DEVICE_RULES_CEILING_O = \
+	test/device_rules/ceiling_test.cc.o \
+	$(filter-out test/device_rules/baseline_test.cc.o,$(TEST_DEVICE_RULES_O))
+
+# The probed-interface (list_interfaces) tests; built on request. The
+# objects are what a tracked component needs: the entry tracker and its deps
+TEST_DATASOURCE_PROBED = test/datasource_probed/probed_test
+TEST_DATASOURCE_PROBED_O = \
+	test/datasource_probed/probed_test.cc.o \
+	entrytracker.cc.o globalregistry.cc.o trackedelement.cc.o trackedcomponent.cc.o \
+	censor.cc.o eventbus.cc.o json_adapter.cc.o kis_net_beast_httpd.cc.o kis_net_login_limit.cc.o \
+	kis_net_httpd_decode.cc.o kis_net_httpd_route.cc.o \
+	kis_net_beast_httpd_auth.cc.o kis_net_beast_httpd_connection.cc.o \
+	kis_net_beast_httpd_static.cc.o kis_net_beast_httpd_websocket.cc.o kis_net_beast_httpd_write.cc.o \
+	util.cc.o alertracker.cc.o alert_config.cc.o configfile.cc.o config_definition.cc.o json_adapter_v2.cc.o \
+	kis_httpd_ssl.cc.o \
+	devicetracker.cc.o gpstracker.cc.o packet.cc.o packetchain.cc.o trackedelement_workers.cc.o regex_filter.cc.o \
+	trackedlocation.cc.o crc32.cc.o device_rules.cc.o devicetracker_component.cc.o dhcp_name.cc.o \
+	devicetracker_httpd.cc.o devicetracker_view.cc.o devicetracker_view_workers.cc.o devicetracker_view_search.cc.o \
+	gpscellmodem.cc.o gpsfake.cc.o gpsgpsd_v3.cc.o gpsmeta.cc.o gpsserial_v3.cc.o \
+	gpstcp_v2.cc.o gpsweb.cc.o kis_database.cc.o kis_database_journal.cc.o kis_gps.cc.o macaddr.cc.o \
+	manuf.cc.o range_tracker.cc.o streamtracker.cc.o timetracker.cc.o \
+	uuid.cc.o datasourcetracker.cc.o devicerules/dr_compile.cc.o devicerules/dr_jit.cc.o \
+	devicerules/dr_parse.cc.o devicerules/dr_sort.cc.o devicerules/dr_vm.cc.o \
+	gpsframer_v1.cc.o gpsnmea_v3.cc.o gpssirf_v1.cc.o gpsubx_v1.cc.o webhooks.cc.o \
+	devicerules/dr_sljit.c.o kis_datasource.cc.o kis_external.cc.o kis_external_policy.cc.o \
+	kis_external_frame_text.cc.o mpack/mpack.c.o \
+	$(LISTREPORT_O) kis_fd_close.cc.o \
+	version.c.o ipctracker_v2.cc.o kis_ipc_child.cc.o environment_report.cc.o
+
+# kismet_list_sources --json against the server's own serialization of the same interfaces;
+# built on request, with the same objects
+TEST_LIST_SOURCES_GOLDEN = test/list_sources/golden_test
+TEST_LIST_SOURCES_GOLDEN_O = \
+	test/list_sources/golden_test.cc.o $(LIST_SOURCES_UNITS_O) \
+	$(filter-out test/datasource_probed/probed_test.cc.o kis_external_frame_text.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+# The datasource catalog kismet_list_sources reads, and its comparison with the builders; built
+# on request
+TEST_DATASOURCE_CATALOG = test/datasource_catalog/catalog_test
+TEST_DATASOURCE_CATALOG_O = \
+	test/datasource_catalog/catalog_test.cc.o datasource_catalog.cc.o
+
+# The catalog against the builders the server registers; built on request, with the server's
+# objects but not its main
+TEST_DATASOURCE_BUILTIN = test/datasource_catalog/builtin_test
+TEST_DATASOURCE_BUILTIN_O = \
+	test/datasource_catalog/builtin_test.cc.o \
+	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
+
+# The source and GPS definition readers themselves, against a test source and GPS type; built
+# on request, with the server's objects but not its main
+TEST_DATASOURCE_DEFINITION_READERS = test/datasource_definition/readers_test
+TEST_DATASOURCE_DEFINITION_READERS_O = \
+	test/datasource_definition/readers_test.cc.o \
+	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
+
+# Source probes free themselves and their probing sources when they finish; built on request,
+# with the server's objects but not its main
+TEST_DATASOURCE_PROBE_FREE = test/datasource_probe_free/probe_free_test
+TEST_DATASOURCE_PROBE_FREE_O = \
+	test/datasource_probe_free/probe_free_test.cc.o \
+	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
+
+# The Linux Wi-Fi its= option's hop default and the 10 MHz radiotap width; built on request,
+# with the server's objects but not its main
+TEST_DATASOURCE_LINUX_WIFI_ITS = test/datasource_linux_wifi/its_test
+TEST_DATASOURCE_LINUX_WIFI_ITS_O = \
+	test/datasource_linux_wifi/its_test.cc.o \
+	$(filter-out kismet_server.cc.o,$(PSO)) version.c.o
+
+# Saving and reading back the web login config; built on request, with the same objects
+TEST_HTTPD_LOGIN_CONF = test/httpd_login_conf/login_conf_test
+TEST_HTTPD_LOGIN_CONF_O = \
+	test/httpd_login_conf/login_conf_test.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+# Environmental sensors: report parser, sensor store, sysfs readers, and the capture
+# framework encoder; built on request, with the same objects
+TEST_ENVIRONMENT = test/environment/env_test
+TEST_ENVIRONMENT_O = \
+	test/environment/env_test.cc.o environment.cc.o battery.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+# Wired flow history as JSON, against a real kis_tracked_rrd; built on request, with the
+# same objects
+TEST_FLOW_RRD = test/ethernet/flow_rrd_test
+TEST_FLOW_RRD_O = \
+	test/ethernet/flow_rrd_test.cc.o wired_flow_rrd.cc.o wired_flow_history.cc.o wired_flow_tracker.cc.o kis_l3_parse.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+TEST_JSON_ADAPTER = test/json_adapter/serialize_test
+TEST_JSON_ADAPTER_O = test/json_adapter/serialize_test.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+TEST_RRD_ROLLUP = test/rrd/rollup_test
+TEST_RRD_ROLLUP_O = test/rrd/rollup_test.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+TEST_RRD_V2 = test/rrd/rrd_v2_test
+TEST_RRD_V2_O = test/rrd/rrd_v2_test.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+TEST_RRD_BENCH = test/rrd/rrd_bench
+TEST_RRD_BENCH_O = test/rrd/rrd_bench.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+# The log disk space alert's rates, hysteresis and text; built on request
+TEST_LOG_DISK = test/log_disk/log_disk_test
+TEST_LOG_DISK_O = test/log_disk/log_disk_test.cc.o log_disk_util.cc.o
+
+# Concurrent returns to the packet pools
+TEST_POOL_RETURN = test/packet_content/pool_return_test
+TEST_POOL_RETURN_O = test/packet_content/pool_return_test.cc.o
+
+# Packet dedupe window and radiotap FCS/frame hash reuse; built on request, with the same objects
+TEST_DEDUPE_WINDOW = test/packet_content/dedupe_window_test
+TEST_DEDUPE_WINDOW_O = test/packet_content/dedupe_window_test.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+TEST_PAIRED_WINDOW = test/packet_content/paired_window_test
+TEST_PAIRED_WINDOW_O = test/packet_content/paired_window_test.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+TEST_RADIOTAP_CRC_REUSE = test/radiotap/crc_reuse_test
+TEST_RADIOTAP_CRC_REUSE_O = test/radiotap/crc_reuse_test.cc.o kis_dlt.cc.o kis_dlt_radiotap.cc.o dot11_phy_rate.cc.o \
+	$(filter-out test/datasource_probed/probed_test.cc.o,$(TEST_DATASOURCE_PROBED_O))
+
+TEST_DATA_ENCODING_O = test/capture_framework/data_encoding_test.c.o
+
+LOGTOOL_KISMETDB_JSON =log_tools/kismetdb_dump_devices
 LOGTOOL_KISMETDB_JSON_O = \
 	log_tools/kismetdb_dump_devices.cc.o \
-	sqlite3_cpp11.cc.o
+	sqlite3_cpp11.cc.o kis_database_journal.cc.o
 
 LOGTOOL_KISMETDB_STATS = log_tools/kismetdb_statistics
 LOGTOOL_KISMETDB_STATS_O = \
 	log_tools/kismetdb_statistics.cc.o \
-	sqlite3_cpp11.cc.o 
+	sqlite3_cpp11.cc.o kis_database_journal.cc.o
 
 LOGTOOL_KISMETDB_KML = log_tools/kismetdb_to_kml
 LOGTOOL_KISMETDB_KML_O = \
 	log_tools/kismetdb_to_kml.cc.o \
-	sqlite3_cpp11.cc.o 
+	sqlite3_cpp11.cc.o kis_database_journal.cc.o
 
 LOGTOOL_KISMETDB_GPX = log_tools/kismetdb_to_gpx
 LOGTOOL_KISMETDB_GPX_O = \
 	log_tools/kismetdb_to_gpx.cc.o \
-	sqlite3_cpp11.cc.o 
+	sqlite3_cpp11.cc.o kis_database_journal.cc.o
 
 LOGTOOL_KISMETDB_CLEAN = log_tools/kismetdb_clean
 LOGTOOL_KISMETDB_CLEAN_O = \
 	log_tools/kismetdb_clean.cc.o \
-	sqlite3_cpp11.cc.o 
+	sqlite3_cpp11.cc.o kis_database_journal.cc.o
 
 LOGTOOL_KISMETDB_PCAP = log_tools/kismetdb_to_pcap
 LOGTOOL_KISMETDB_PCAP_O = \
 	log_tools/kismetdb_to_pcap.cc.o \
-	sqlite3_cpp11.cc.o 
+	sqlite3_cpp11.cc.o kis_database_journal.cc.o
+
+LOGTOOL_KISMETDB_CELLNDJSON = log_tools/kismetdb_to_cellndjson
+LOGTOOL_KISMETDB_CELLNDJSON_O = \
+	log_tools/kismetdb_to_cellndjson.cc.o \
+	sqlite3_cpp11.cc.o
+
+LOGTOOL_KISMETDB_ATLOG = log_tools/kismetdb_to_atlog
+LOGTOOL_KISMETDB_ATLOG_O = \
+	log_tools/kismetdb_to_atlog.cc.o \
+	sqlite3_cpp11.cc.o
+
+
+LOGTOOL_KISMETDB_CELLLOG = log_tools/kismetdb_to_celllog
+LOGTOOL_KISMETDB_CELLLOG_O = \
+	log_tools/kismetdb_to_celllog.cc.o \
+	sqlite3_cpp11.cc.o
+
+LOGTOOL_KISMETDB_HDLC = log_tools/kismetdb_to_hdlc
+LOGTOOL_KISMETDB_HDLC_O = \
+	log_tools/kismetdb_to_hdlc.cc.o
 
 LOGTOOL_BINS = \
 	$(LOGTOOL_KISMETDB_STRIP) \
@@ -244,70 +954,95 @@ LOGTOOL_BINS = \
 	$(LOGTOOL_KISMETDB_KML) \
 	$(LOGTOOL_KISMETDB_GPX) \
 	$(LOGTOOL_KISMETDB_CLEAN) \
-	$(LOGTOOL_KISMETDB_PCAP)
+	$(LOGTOOL_KISMETDB_PCAP) \
+	$(CELL_LOGTOOL_BINS)
 
-TOOL_KISMET_DISCOVERY = tools/kismet_discovery
-TOOL_KISMET_DISCOVERY_O = \
-	tools/kismet_discovery.cc.o
+CELL_LOGTOOL_BINS = @CELL_LOGTOOL_BINS@
+
+TOOL_KISMET_LIST_SOURCES = tools/kismet_list_sources
+TOOL_KISMET_LIST_SOURCES_O = \
+	tools/kismet_list_sources.cc.o $(LIST_SOURCES_UNITS_O) \
+	$(LISTREPORT_O) kis_fd_close.cc.o util.cc.o mpack/mpack.c.o
 
 TOOL_BINS = \
-	$(TOOL_KISMET_DISCOVERY)
+	$(TOOL_KISMET_LIST_SOURCES)
 
-PSO	= util.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o xxhash.cc.o boost_like_hash.cc.o \
+TOOL_USBSERIAL = usbserial/kismet_usbserial
+BUILD_USBSERIAL = @BUILD_USBSERIAL@
+USBSERIAL_BINS = @USBSERIAL_BINS@
+
+PSO	= util.cc.o censor.cc.o crc32.cc.o console_tui.cc.o macaddr.cc.o uuid.cc.o xxhash.cc.o boost_like_hash.cc.o \
 	sqlite3_cpp11.cc.o mpack/mpack.c.o \
 	globalregistry.cc.o eventbus.cc.o \
-	packet.cc.o configfile.cc.o \
+	packet.cc.o configfile.cc.o config_definition.cc.o \
 	battery.cc.o \
-	ipctracker_v2.cc.o \
-	$(PROTOBUF_CPP_O_TARGET) kis_external.cc.o \
+	ipctracker_v2.cc.o kis_ipc_child.cc.o \
+	$(PROTOBUF_CPP_O_TARGET) kis_external.cc.o kis_external_policy.cc.o kis_external_frame_text.cc.o \
+	kis_external_listreport.cc.o datasource_hwid.cc.o kis_fd_close.cc.o \
 	dlttracker.cc.o antennatracker.cc.o datasourcetracker.cc.o kis_datasource.cc.o \
-	datasource_linux_bluetooth.cc.o datasource_rtl433.cc.o datasource_rtlamr.cc.o datasource_rtladsb.cc.o datasource_rtlais.cc.o \
+	datasource_builtin.cc.o datasource_catalog.cc.o \
+	datasource_linux_bluetooth.cc.o datasource_rtl433.cc.o datasource_rtl433_options.cc.o \
+	datasource_rtladsb.cc.o datasource_rtlais.cc.o datasource_rtlaisadsb.cc.o \
 	datasource_ti_cc_2540.cc.o datasource_ti_cc_2531.cc.o datasource_ubertooth_one.cc.o datasource_nrf_51822.cc.o \
 	datasource_nxp_kw41z.cc.o datasource_nrf_52840.cc.o datasource_rz_killerbee.cc.o datasource_scan.cc.o \
-	datasource_bt_geiger.cc.o datasource_mqtt.cc.o \
-	datasource_catsniffer_zigbee.cc.o datasource_sniffle_ble.cc.o \
+	datasource_mqtt.cc.o \
+	datasource_catsniffer_zigbee.cc.o datasource_cell_at.cc.o datasource_cell_diag.cc.o \
+	datasource_sniffle_ble.cc.o \
 	datasource_lorapipe.cc.o \
-	kis_net_beast_httpd.cc.o kis_httpd_registry.cc.o \
-	system_monitor.cc.o \
+	datasource_wired.cc.o \
+	kis_net_beast_httpd.cc.o kis_net_login_limit.cc.o kis_net_httpd_decode.cc.o kis_net_httpd_route.cc.o \
+	kis_httpd_registry.cc.o kis_httpd_ssl.cc.o \
+	kis_net_beast_httpd_auth.cc.o kis_net_beast_httpd_connection.cc.o \
+	kis_net_beast_httpd_static.cc.o kis_net_beast_httpd_websocket.cc.o kis_net_beast_httpd_write.cc.o \
+	system_monitor.cc.o environment.cc.o environment_report.cc.o \
 	gpstracker.cc.o kis_gps.cc.o gpsnmea_v3.cc.o gpsubx_v1.cc.o gpssirf_v1.cc.o gpsframer_v1.cc.o gpsserial_v3.cc.o gpstcp_v2.cc.o \
-	gpsgpsd_v3.cc.o gpsfake.cc.o gpsweb.cc.o gpsmeta.cc.o \
+	gpsgpsd_v3.cc.o gpsfake.cc.o gpsweb.cc.o gpsmeta.cc.o gpscellmodem.cc.o \
 	packetchain.cc.o packet_filter.cc.o class_filter.cc.o \
-	trackedelement.cc.o trackedelement_workers.cc.o trackedcomponent.cc.o entrytracker.cc.o \
+	trackedelement.cc.o trackedelement_workers.cc.o regex_filter.cc.o trackedcomponent.cc.o entrytracker.cc.o \
 	trackedlocation.cc.o devicetracker_component.cc.o \
-	devicetracker_view.cc.o devicetracker_view_workers.cc.o \
+	devicetracker_view.cc.o devicetracker_view_workers.cc.o devicetracker_view_search.cc.o \
 	devicetracker_view_workers_v2.cc.o \
+	range_tracker.cc.o \
+	device_rules.cc.o device_alerts.cc.o webhooks.cc.o devicerules/dr_parse.cc.o devicerules/dr_compile.cc.o \
+	devicerules/dr_tree.cc.o devicerules/dr_vm.cc.o devicerules/dr_jit.cc.o devicerules/dr_sort.cc.o devicerules/dr_sljit.c.o \
 	json_adapter_v2.cc.o devicetracker_component_v2.cc.o trackedlocation_v2.cc.o \
 	channeltracker_v3.cc.o \
-	kis_server_announce.cc.o \
 	json_adapter.cc.o \
-	plugintracker.cc.o alertracker.cc.o timetracker.cc.o \
+	plugintracker.cc.o alertracker.cc.o alert_config.cc.o timetracker.cc.o \
 	devicetracker.cc.o devicetracker_httpd.cc.o \
 	kis_dlt.cc.o kis_dlt_ppi.cc.o kis_dlt_radiotap.cc.o kis_dlt_btle_radio.cc.o \
+	dot11_phy_rate.cc.o dot11_rate_history.cc.o dot11_owe_point.cc.o \
 	kis_dlt_loratap.cc.o \
 	kaitaistream.cc.o \
 	$(PARSERS) \
 	phy_80211.cc.o phy_80211_components.cc.o phy_80211_components_v2.cc.o phy_80211_dissectors.cc.o \
+	phy_80211_its.cc.o its_geonet.cc.o its_uper.cc.o its_hazard.cc.o \
+	randomized_alias.cc.o btle_related.cc.o btle_corotation.cc.o \
 	phy_sensor.cc.o phy_meter.cc.o phy_adsb.cc.o phy_ais.cc.o phy_zwave.cc.o \
-	phy_bluetooth.cc.o phy_uav_drone.cc.o phy_nrf_mousejack.cc.o phy_btle.cc.o phy_802154.cc.o phy_ant.cc.o \
+	phy_bluetooth.cc.o phy_uav_drone.cc.o phy_nrf_mousejack.cc.o phy_btle.cc.o phy_btle_adv.cc.o phy_802154.cc.o phy_ant.cc.o \
 	phy_80211_ssidtracker.cc.o phy_radiation.cc.o phy_meshtastic.cc.o phy_meshcore.cc.o \
-	kis_dissector_ipdata.cc.o \
+	phy_cell.cc.o phy_cell_decisions.cc.o \
+	phy_ethernet.cc.o kis_l3_parse.cc.o wired_flow_tracker.cc.o wired_flow_history.cc.o wired_flow_rrd.cc.o \
+	entity_graph.cc.o entity_tracker.cc.o \
+	kis_dissector_ipdata.cc.o dhcp_name.cc.o \
 	manuf.cc.o bluetooth_ids.cc.o adsb_icao.cc.o \
-	logtracker.cc.o kis_ppilogfile.cc.o kis_databaselogfile.cc.o kis_pcapnglogfile.cc.o \
-	kis_pcapng_ring_logfile.cc.o \
+	logtracker.cc.o log_disk_monitor.cc.o log_disk_util.cc.o \
+	kis_ppilogfile.cc.o kis_databaselogfile.cc.o kismetdb_packet_query.cc.o \
+	kis_pcapnglogfile.cc.o kis_pcapng_ring_logfile.cc.o \
 	kis_wiglecsvlogfile.cc.o \
 	messagebus_restclient.cc.o \
 	streamtracker.cc.o \
-	kis_database.cc.o \
+	kis_database.cc.o kis_database_journal.cc.o \
 	kismet_server.cc.o
 
 PS	= kismet
 
-STD_ALL = Makefile $(PS) $(DATASOURCE_BINS) $(LOGTOOL_BINS) $(TOOL_BINS)
-DS_ONLY = Makefile $(DATASOURCE_BINS)
+STD_ALL = Makefile $(PS) $(DATASOURCE_BINS) $(LOGTOOL_BINS) $(TOOL_BINS) $(USBSERIAL_BINS)
+DS_ONLY = Makefile $(DATASOURCE_BINS) $(USBSERIAL_BINS)
 
 ALL	= @ALLTARGETS@
 
-INSTBINS = $(PS) $(DATASOURCE_BINS) $(LOGTOOL_BINS) $(TOOL_BINS)
+INSTBINS = $(PS) $(DATASOURCE_BINS) $(LOGTOOL_BINS) $(TOOL_BINS) $(USBSERIAL_BINS)
 
 # Detect date from variables or now
 ifdef SOURCE_DATE_EPOCH
@@ -352,6 +1087,432 @@ $(LOGTOOL_KISMETDB_STRIP):	$(LOGTOOL_KISMETDB_STRIP_O) $(patsubst %c.o,%c.d,$(LO
 $(LOGTOOL_KISMETDB_WIGLE):	$(LOGTOOL_KISMETDB_WIGLE_O) $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_WIGLE_O))
 	$(LD) $(LDFLAGS) -o $(LOGTOOL_KISMETDB_WIGLE) $(LOGTOOL_KISMETDB_WIGLE_O) $(LIBS) $(CXXLIBS) -rdynamic
 
+$(TEST_CELL_DECISIONS):	$(TEST_CELL_DECISIONS_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CELL_DECISIONS) $(TEST_CELL_DECISIONS_O) $(CXXLIBS)
+
+$(TEST_RANDOMIZED_ALIAS):	$(TEST_RANDOMIZED_ALIAS_O)
+	$(LD) $(LDFLAGS) -o $(TEST_RANDOMIZED_ALIAS) $(TEST_RANDOMIZED_ALIAS_O) $(CXXLIBS)
+
+$(TEST_BTLE_COROTATION):	$(TEST_BTLE_COROTATION_O)
+	$(LD) $(LDFLAGS) -o $(TEST_BTLE_COROTATION) $(TEST_BTLE_COROTATION_O) $(CXXLIBS)
+
+$(TEST_BTLE_RELATED):	$(TEST_BTLE_RELATED_O)
+	$(LD) $(LDFLAGS) -o $(TEST_BTLE_RELATED) $(TEST_BTLE_RELATED_O) $(CXXLIBS)
+
+$(TEST_BTLE_EXPIRE):	$(TEST_BTLE_EXPIRE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_BTLE_EXPIRE) $(TEST_BTLE_EXPIRE_O) $(CXXLIBS)
+
+$(TEST_DOT11_SEQSTREAM):	$(TEST_DOT11_SEQSTREAM_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_SEQSTREAM) $(TEST_DOT11_SEQSTREAM_O) $(CXXLIBS)
+
+$(TEST_DOT11_KARMA):	$(TEST_DOT11_KARMA_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_KARMA) $(TEST_DOT11_KARMA_O) $(CXXLIBS)
+
+$(TEST_DOT11_EAPOL_HEADER):	$(TEST_DOT11_EAPOL_HEADER_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_EAPOL_HEADER) $(TEST_DOT11_EAPOL_HEADER_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DOT11_DATA_HTC_HEADER):	$(TEST_DOT11_DATA_HTC_HEADER_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_DATA_HTC_HEADER) $(TEST_DOT11_DATA_HTC_HEADER_O) $(CXXLIBS)
+
+$(TEST_DOT11_DIRECTED_BEACON):	$(TEST_DOT11_DIRECTED_BEACON_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_DIRECTED_BEACON) $(TEST_DOT11_DIRECTED_BEACON_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_ITS_CLASSIFY):	$(TEST_ITS_CLASSIFY_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ITS_CLASSIFY) $(TEST_ITS_CLASSIFY_O) $(CXXLIBS)
+
+$(TEST_DOT11_CUT_FRAME):	$(TEST_DOT11_CUT_FRAME_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_CUT_FRAME) $(TEST_DOT11_CUT_FRAME_O) $(CXXLIBS)
+
+$(TEST_DOT11_ADHOC_CONFLICT):	$(TEST_DOT11_ADHOC_CONFLICT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_ADHOC_CONFLICT) $(TEST_DOT11_ADHOC_CONFLICT_O) $(CXXLIBS)
+
+$(TEST_DOT11_CHANNEL):	$(TEST_DOT11_CHANNEL_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_CHANNEL) $(TEST_DOT11_CHANNEL_O) $(CXXLIBS)
+
+$(TEST_DOT11_CRYPT_CHANGE):	$(TEST_DOT11_CRYPT_CHANGE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_CRYPT_CHANGE) $(TEST_DOT11_CRYPT_CHANGE_O) $(CXXLIBS)
+
+$(TEST_DOT11_PENDING_ALERT):	$(TEST_DOT11_PENDING_ALERT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_PENDING_ALERT) $(TEST_DOT11_PENDING_ALERT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_DOT11_ASSOCIDS):	$(TEST_DOT11_ASSOCIDS_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_ASSOCIDS) $(TEST_DOT11_ASSOCIDS_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_DOT11_OWE_POINT):	$(TEST_DOT11_OWE_POINT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_OWE_POINT) $(TEST_DOT11_OWE_POINT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_UTIL_UTF8):	$(TEST_UTIL_UTF8_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UTIL_UTF8) $(TEST_UTIL_UTF8_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_REGEX_FILTER):	$(TEST_REGEX_FILTER_O)
+	$(LD) $(LDFLAGS) -o $(TEST_REGEX_FILTER) $(TEST_REGEX_FILTER_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_DHCP_NAME):	$(TEST_DHCP_NAME_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DHCP_NAME) $(TEST_DHCP_NAME_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_DHCP_NAME_FUZZ):	$(TEST_DHCP_NAME_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DHCP_NAME_FUZZ) $(TEST_DHCP_NAME_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_UTIL_IPV4):	$(TEST_UTIL_IPV4_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UTIL_IPV4) $(TEST_UTIL_IPV4_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_UTIL_CASE):	$(TEST_UTIL_CASE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UTIL_CASE) $(TEST_UTIL_CASE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_UTIL_STRIP):	$(TEST_UTIL_STRIP_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UTIL_STRIP) $(TEST_UTIL_STRIP_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_PACKET_THREADS):	$(TEST_PACKET_THREADS_O)
+	$(LD) $(LDFLAGS) -o $(TEST_PACKET_THREADS) $(TEST_PACKET_THREADS_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_UTIL_SV_TOKENIZE):	$(TEST_UTIL_SV_TOKENIZE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UTIL_SV_TOKENIZE) $(TEST_UTIL_SV_TOKENIZE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_UTIL_SV_TOKENIZE_FUZZ):	$(TEST_UTIL_SV_TOKENIZE_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UTIL_SV_TOKENIZE_FUZZ) $(TEST_UTIL_SV_TOKENIZE_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_DEVICE_SEARCH):	$(TEST_DEVICE_SEARCH_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_SEARCH) $(TEST_DEVICE_SEARCH_O) $(CXXLIBS)
+
+$(TEST_DEVICE_PERIODIC):	test/device_periodic/periodic_test.cc.o
+	$(LD) $(LDFLAGS) -o $@ $^ $(CXXLIBS)
+
+$(TEST_HTTPD_ABORT):	$(TEST_HTTPD_ABORT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ABORT) $(TEST_HTTPD_ABORT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CRASH_SIGNALS):	$(TEST_CRASH_SIGNALS_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CRASH_SIGNALS) $(TEST_CRASH_SIGNALS_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_HTTPD_LOGIN_LIMIT):	$(TEST_HTTPD_LOGIN_LIMIT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_LOGIN_LIMIT) $(TEST_HTTPD_LOGIN_LIMIT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_HTTPD_DECODE):	$(TEST_HTTPD_DECODE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_DECODE) $(TEST_HTTPD_DECODE_O) $(CXXLIBS)
+
+$(TEST_HTTPD_DECODE_FUZZ):	$(TEST_HTTPD_DECODE_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_DECODE_FUZZ) $(TEST_HTTPD_DECODE_FUZZ_O) $(CXXLIBS)
+
+$(TEST_HTTPD_ROUTE):	$(TEST_HTTPD_ROUTE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ROUTE) $(TEST_HTTPD_ROUTE_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_HTTPD_ROUTE_FUZZ):	$(TEST_HTTPD_ROUTE_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ROUTE_FUZZ) $(TEST_HTTPD_ROUTE_FUZZ_O) $(CXXLIBS)
+
+$(TEST_HTTPD_ENDPOINT):	$(TEST_HTTPD_ENDPOINT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_ENDPOINT) $(TEST_HTTPD_ENDPOINT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_MAC_FILTER_REQUEST):	$(TEST_MAC_FILTER_REQUEST_O)
+	$(LD) $(LDFLAGS) -o $(TEST_MAC_FILTER_REQUEST) $(TEST_MAC_FILTER_REQUEST_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_UUID):	$(TEST_UUID_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UUID) $(TEST_UUID_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_UUID_CLOCK):	$(TEST_UUID_CLOCK_O)
+	$(LD) $(LDFLAGS) -o $(TEST_UUID_CLOCK) $(TEST_UUID_CLOCK_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_EXTERNAL_UUID):	$(TEST_EXTERNAL_UUID_O)
+	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_UUID) $(TEST_EXTERNAL_UUID_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_NAMES):	$(TEST_CONFIG_NAMES_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_O) $(CXXLIBS)
+
+$(TEST_CONFIG_NAMES_FILE):	$(TEST_CONFIG_NAMES_FILE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_FILE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_NAMES_GOLDEN):	$(TEST_CONFIG_NAMES_GOLDEN_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES_GOLDEN) $(TEST_CONFIG_NAMES_GOLDEN_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_NAMES_INCLUDE):	$(TEST_CONFIG_NAMES_INCLUDE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES_INCLUDE) $(TEST_CONFIG_NAMES_INCLUDE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_NAMES_LINT):	$(TEST_CONFIG_NAMES_LINT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_NAMES_LINT) $(TEST_CONFIG_NAMES_LINT_O) $(CXXLIBS)
+
+$(TEST_CONFIG_DEFINITION):	$(TEST_CONFIG_DEFINITION_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION) $(TEST_CONFIG_DEFINITION_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_DEFINITION_FUZZ):	$(TEST_CONFIG_DEFINITION_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION_FUZZ) $(TEST_CONFIG_DEFINITION_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_DEFINITION_GROUP):	$(TEST_CONFIG_DEFINITION_GROUP_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION_GROUP) $(TEST_CONFIG_DEFINITION_GROUP_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_DEFINITION_READER):	$(TEST_CONFIG_DEFINITION_READER_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION_READER) $(TEST_CONFIG_DEFINITION_READER_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_CONFIG_DEFINITION_STRAY):	$(TEST_CONFIG_DEFINITION_STRAY_O)
+	$(LD) $(LDFLAGS) -o $(TEST_CONFIG_DEFINITION_STRAY) $(TEST_CONFIG_DEFINITION_STRAY_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_ALERT_CONFIG_RATE):	$(TEST_ALERT_CONFIG_RATE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_CONFIG_RATE) $(TEST_ALERT_CONFIG_RATE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_ALERT_CONFIG_RATE_FUZZ):	$(TEST_ALERT_CONFIG_RATE_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_CONFIG_RATE_FUZZ) $(TEST_ALERT_CONFIG_RATE_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_ALERT_CONFIG_NAMES_LINT):	$(TEST_ALERT_CONFIG_NAMES_LINT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_CONFIG_NAMES_LINT) $(TEST_ALERT_CONFIG_NAMES_LINT_O) $(CXXLIBS)
+
+$(TEST_ALERT_CONFIG_RULE):	$(TEST_ALERT_CONFIG_RULE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_CONFIG_RULE) $(TEST_ALERT_CONFIG_RULE_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_ALERT_CONFIG_RULE_FUZZ):	$(TEST_ALERT_CONFIG_RULE_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_CONFIG_RULE_FUZZ) $(TEST_ALERT_CONFIG_RULE_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_ALERT_CONFIG_API):	$(TEST_ALERT_CONFIG_API_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_CONFIG_API) $(TEST_ALERT_CONFIG_API_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_EXTERNAL_POLICY):	$(TEST_EXTERNAL_POLICY_O)
+	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_POLICY) $(TEST_EXTERNAL_POLICY_O) $(CXXLIBS)
+
+$(TEST_EXTERNAL_ERROR_TEXT):	$(TEST_EXTERNAL_ERROR_TEXT_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_ERROR_TEXT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_EXTERNAL_ERROR_SLOT):	$(TEST_EXTERNAL_ERROR_SLOT_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_ERROR_SLOT_O) $(CXXLIBS)
+
+$(TEST_EXTERNAL_ERROR_TEXT_FUZZ):	$(TEST_EXTERNAL_ERROR_TEXT_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_ERROR_TEXT_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_IPC_CHILD_TABLE):	$(TEST_IPC_CHILD_TABLE_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_TABLE_O) $(CXXLIBS) -lpthread
+
+$(TEST_IPC_CHILD_EXIT_TEXT):	$(TEST_IPC_CHILD_EXIT_TEXT_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_EXIT_TEXT_O) $(CXXLIBS)
+
+$(TEST_IPC_CHILD_EXIT_STATE):	$(TEST_IPC_CHILD_EXIT_STATE_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_EXIT_STATE_O) $(CXXLIBS)
+
+$(TEST_IPC_CHILD_SIGCHLD):	$(TEST_IPC_CHILD_SIGCHLD_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_SIGCHLD_O) $(CXXLIBS) -lpthread
+
+$(TEST_IPC_CHILD_TERMINATE):	$(TEST_IPC_CHILD_TERMINATE_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_TERMINATE_O) $(CXXLIBS)
+
+$(TEST_IPC_CHILD_EXIT_WAIT):	$(TEST_IPC_CHILD_EXIT_WAIT_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_IPC_CHILD_EXIT_WAIT_O) $(CXXLIBS)
+
+$(TEST_EXTERNAL_FRAME_SCAN):	$(TEST_EXTERNAL_FRAME_SCAN_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_FRAME_SCAN_O) $(CXXLIBS)
+
+$(TEST_EXTERNAL_FRAME_SCAN_FUZZ):	$(TEST_EXTERNAL_FRAME_SCAN_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_FRAME_SCAN_FUZZ_O) $(CXXLIBS)
+
+$(TEST_DATASOURCE_CHANNEL_LOCK):	$(TEST_DATASOURCE_CHANNEL_LOCK_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_CHANNEL_LOCK) $(TEST_DATASOURCE_CHANNEL_LOCK_O) $(CXXLIBS)
+
+$(TEST_DATASOURCE_DEF_OVERRIDE):	$(TEST_DATASOURCE_DEF_OVERRIDE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_DEF_OVERRIDE) $(TEST_DATASOURCE_DEF_OVERRIDE_O) $(CXXLIBS)
+
+$(TEST_DATASOURCE_HWID):	$(TEST_DATASOURCE_HWID_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_O) $(CXXLIBS)
+
+$(TEST_DATASOURCE_HWID_FUZZ):	$(TEST_DATASOURCE_HWID_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_HWID_FUZZ) $(TEST_DATASOURCE_HWID_FUZZ_O) $(CXXLIBS)
+
+$(TEST_EXTERNAL_LISTREPORT):	$(TEST_EXTERNAL_LISTREPORT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_EXTERNAL_LISTREPORT) $(TEST_EXTERNAL_LISTREPORT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_FD_CLOSE):	$(TEST_FD_CLOSE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_FD_CLOSE) $(TEST_FD_CLOSE_O) $(CXXLIBS)
+
+$(TEST_EXTERNAL_LISTREPORT_FUZZ):	$(TEST_EXTERNAL_LISTREPORT_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_EXTERNAL_LISTREPORT_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_LIST_SOURCES_FRAME):	$(TEST_LIST_SOURCES_FRAME_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_FRAME_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_LIST_SOURCES_RUN):	$(TEST_LIST_SOURCES_RUN_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_RUN_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_LIST_SOURCES_OUTPUT):	$(TEST_LIST_SOURCES_OUTPUT_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_OUTPUT_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_LIST_SOURCES_FRAME_FUZZ):	$(TEST_LIST_SOURCES_FRAME_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_FRAME_FUZZ_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_LIST_SOURCES_GOLDEN):	$(TEST_LIST_SOURCES_GOLDEN_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LIST_SOURCES_GOLDEN_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_ETHERNET):	$(TEST_ETHERNET_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ETHERNET) $(TEST_ETHERNET_O) $(CXXLIBS)
+
+$(TEST_FLOW_HISTORY):	$(TEST_FLOW_HISTORY_O)
+	$(LD) $(LDFLAGS) -o $(TEST_FLOW_HISTORY) $(TEST_FLOW_HISTORY_O) $(CXXLIBS)
+
+$(TEST_FLOW_RATES):	$(TEST_FLOW_RATES_O)
+	$(LD) $(LDFLAGS) -o $(TEST_FLOW_RATES) $(TEST_FLOW_RATES_O) $(CXXLIBS)
+
+$(TEST_ITS_GEONET):	$(TEST_ITS_GEONET_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_GEONET_O) $(CXXLIBS)
+
+$(TEST_ITS_GEONET_FUZZ):	$(TEST_ITS_GEONET_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_GEONET_FUZZ_O) $(CXXLIBS)
+
+$(TEST_ITS_UPER):	$(TEST_ITS_UPER_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_UPER_O) $(CXXLIBS)
+
+$(TEST_ITS_UPER_FUZZ):	$(TEST_ITS_UPER_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_UPER_FUZZ_O) $(CXXLIBS)
+
+$(TEST_ITS_HAZARD):	$(TEST_ITS_HAZARD_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_HAZARD_O) $(CXXLIBS)
+
+$(TEST_ITS_HAZARD_FUZZ):	$(TEST_ITS_HAZARD_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_HAZARD_FUZZ_O) $(CXXLIBS)
+
+$(TEST_ITS_UPER_BENCH):	$(TEST_ITS_UPER_BENCH_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_ITS_UPER_BENCH_O) $(CXXLIBS)
+
+$(TEST_ENTITY):	$(TEST_ENTITY_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ENTITY) $(TEST_ENTITY_O) $(CXXLIBS)
+
+$(TEST_VIEW_WALK):	$(TEST_VIEW_WALK_O)
+	$(LD) $(LDFLAGS) -o $(TEST_VIEW_WALK) $(TEST_VIEW_WALK_O) $(CXXLIBS)
+
+$(TEST_RADIOTAP_WALK):	$(TEST_RADIOTAP_WALK_O)
+	$(LD) $(LDFLAGS) -o $(TEST_RADIOTAP_WALK) $(TEST_RADIOTAP_WALK_O) $(CXXLIBS)
+
+$(TEST_RADIOTAP_WALK_FUZZ):	$(TEST_RADIOTAP_WALK_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_RADIOTAP_WALK_FUZZ) $(TEST_RADIOTAP_WALK_FUZZ_O) $(CXXLIBS)
+
+$(TEST_DOT11_IE_FRAMING): $(TEST_DOT11_IE_FRAMING_O)
+	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
+
+$(TEST_DOT11_IE_VENDOR): $(TEST_DOT11_IE_VENDOR_O)
+	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
+
+$(TEST_DOT11_IE_RSN): $(TEST_DOT11_IE_RSN_O)
+	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
+
+$(TEST_DOT11_IE_PMKID): $(TEST_DOT11_IE_PMKID_O)
+	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
+
+$(TEST_DOT11_IE_DRONEID): $(TEST_DOT11_IE_DRONEID_O)
+	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
+
+$(TEST_DOT11_IE_PARSED): $(TEST_DOT11_IE_PARSED_O)
+	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS) $(CXXLIBS)
+
+$(TEST_DOT11_P2P_NOA): $(TEST_DOT11_P2P_NOA_O)
+	$(LD) $(LDFLAGS) -o $@ $^ $(CXXLIBS)
+
+$(TEST_DOT11_RATE):	$(TEST_DOT11_RATE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_RATE) $(TEST_DOT11_RATE_O) $(CXXLIBS)
+
+$(TEST_DOT11_RATE_FUZZ):	$(TEST_DOT11_RATE_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_RATE_FUZZ) $(TEST_DOT11_RATE_FUZZ_O) $(CXXLIBS)
+
+$(TEST_DOT11_RATE_DUMP):	$(TEST_DOT11_RATE_DUMP_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_RATE_DUMP) $(TEST_DOT11_RATE_DUMP_O) $(CXXLIBS)
+
+$(TEST_DOT11_RATE_HDR_FUZZ):	$(TEST_DOT11_RATE_HDR_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_RATE_HDR_FUZZ) $(TEST_DOT11_RATE_HDR_FUZZ_O) $(CXXLIBS)
+
+$(TEST_DOT11_RATE_HISTORY):	$(TEST_DOT11_RATE_HISTORY_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_RATE_HISTORY) $(TEST_DOT11_RATE_HISTORY_O) $(CXXLIBS)
+
+$(TEST_DOT11_RATE_HISTORY_FUZZ):	$(TEST_DOT11_RATE_HISTORY_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_RATE_HISTORY_FUZZ) $(TEST_DOT11_RATE_HISTORY_FUZZ_O) $(CXXLIBS)
+
+$(TEST_DOT11_RATE_MODEL_FUZZ):	$(TEST_DOT11_RATE_MODEL_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_RATE_MODEL_FUZZ) $(TEST_DOT11_RATE_MODEL_FUZZ_O) $(CXXLIBS)
+
+$(TEST_DOT11_RATE_EVICT_FUZZ):	$(TEST_DOT11_RATE_EVICT_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DOT11_RATE_EVICT_FUZZ) $(TEST_DOT11_RATE_EVICT_FUZZ_O) $(CXXLIBS)
+
+$(TEST_WIRED_STATUS):	$(TEST_WIRED_STATUS_O)
+	$(LD) $(LDFLAGS) -o $(TEST_WIRED_STATUS) $(TEST_WIRED_STATUS_O) $(CXXLIBS)
+
+$(TEST_GPSD_TPV):	$(TEST_GPSD_TPV_O)
+	$(LD) $(LDFLAGS) -o $(TEST_GPSD_TPV) $(TEST_GPSD_TPV_O) $(CXXLIBS)
+
+$(TEST_RTL433_JSON):	$(TEST_RTL433_JSON_O)
+	$(LD) $(LDFLAGS) -o $(TEST_RTL433_JSON) $(TEST_RTL433_JSON_O) $(LIBS) $(CXXLIBS) $(KSLIBS)
+
+$(TEST_KISMETDB_JOURNAL):	$(TEST_KISMETDB_JOURNAL_O)
+	$(LD) $(LDFLAGS) -o $(TEST_KISMETDB_JOURNAL) $(TEST_KISMETDB_JOURNAL_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_PACKET_SOURCE):	$(TEST_PACKET_SOURCE_O)
+	$(LD) $(LDFLAGS) -o $(TEST_PACKET_SOURCE) $(TEST_PACKET_SOURCE_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_ALERT_PCAP):	$(TEST_ALERT_PCAP_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_ALERT_PCAP_FUZZ):	$(TEST_ALERT_PCAP_FUZZ_O)
+	$(LD) $(LDFLAGS) -o $(TEST_ALERT_PCAP_FUZZ) $(TEST_ALERT_PCAP_FUZZ_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DEVICE_RULES):	$(TEST_DEVICE_RULES_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DEVICE_RULES_TEXT):	$(TEST_DEVICE_RULES_TEXT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_TEXT_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DEVICE_RULES_SORT):	$(TEST_DEVICE_RULES_SORT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES_SORT) $(TEST_DEVICE_RULES_SORT_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DEVICE_RULES_NUMBER_TEXT):	$(TEST_DEVICE_RULES_NUMBER_TEXT_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES_NUMBER_TEXT) $(TEST_DEVICE_RULES_NUMBER_TEXT_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DEVICE_RULES_CEILING):	$(TEST_DEVICE_RULES_CEILING_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DEVICE_RULES_CEILING) $(TEST_DEVICE_RULES_CEILING_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DATASOURCE_PROBED):	$(TEST_DATASOURCE_PROBED_O)
+	$(LD) $(LDFLAGS) -o $(TEST_DATASOURCE_PROBED) $(TEST_DATASOURCE_PROBED_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_DATASOURCE_CATALOG):	$(TEST_DATASOURCE_CATALOG_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_CATALOG_O) $(LIBS) $(CXXLIBS)
+
+$(TEST_DATASOURCE_BUILTIN):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_BUILTIN_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_BUILTIN_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_DATASOURCE_DEFINITION_READERS):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_DEFINITION_READERS_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_DEFINITION_READERS_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_DATASOURCE_PROBE_FREE):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_PROBE_FREE_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_PROBE_FREE_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_DATASOURCE_LINUX_WIFI_ITS):	$(PROTOBUF_CPP_O_TARGET) $(PROTOBUF_CPP_H_TARGET) $(TEST_DATASOURCE_LINUX_WIFI_ITS_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DATASOURCE_LINUX_WIFI_ITS_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_HTTPD_LOGIN_CONF):	$(TEST_HTTPD_LOGIN_CONF_O)
+	$(LD) $(LDFLAGS) -o $(TEST_HTTPD_LOGIN_CONF) $(TEST_HTTPD_LOGIN_CONF_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_ENVIRONMENT):	$(TEST_ENVIRONMENT_O) $(DATASOURCE_COMMON_A)
+	$(LD) $(LDFLAGS) -o $(TEST_ENVIRONMENT) $(TEST_ENVIRONMENT_O) $(DATASOURCE_COMMON_A) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS) $(DATASOURCE_LIBS)
+
+$(TEST_FLOW_RRD):	$(TEST_FLOW_RRD_O)
+	$(LD) $(LDFLAGS) -o $(TEST_FLOW_RRD) $(TEST_FLOW_RRD_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_JSON_ADAPTER):	$(TEST_JSON_ADAPTER_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_JSON_ADAPTER_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_RRD_ROLLUP):	$(TEST_RRD_ROLLUP_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_ROLLUP_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_RRD_V2):	$(TEST_RRD_V2_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_V2_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_RRD_BENCH):	$(TEST_RRD_BENCH_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_RRD_BENCH_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_LOG_DISK):	$(TEST_LOG_DISK_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_LOG_DISK_O) $(CXXLIBS)
+
+$(TEST_POOL_RETURN):	$(TEST_POOL_RETURN_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_POOL_RETURN_O) $(CXXLIBS) $(PTHREAD_LIBS)
+
+$(TEST_DEDUPE_WINDOW):	$(TEST_DEDUPE_WINDOW_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_DEDUPE_WINDOW_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_PAIRED_WINDOW):	$(TEST_PAIRED_WINDOW_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_PAIRED_WINDOW_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+$(TEST_RADIOTAP_CRC_REUSE):	$(TEST_RADIOTAP_CRC_REUSE_O)
+	$(LD) $(LDFLAGS) -o $@ $(TEST_RADIOTAP_CRC_REUSE_O) $(LIBS) $(CXXLIBS) $(PCAPLIBS) $(KSLIBS)
+
+diagspec/enrichment/cpp/lte_band.cpp.o:	diagspec/enrichment/cpp/lte_band.cpp
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
+
 $(LOGTOOL_KISMETDB_JSON):	$(LOGTOOL_KISMETDB_JSON_O) $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_JSON_O))
 	$(LD) $(LDFLAGS) -o $(LOGTOOL_KISMETDB_JSON) $(LOGTOOL_KISMETDB_JSON_O) $(LIBS) $(CXXLIBS) -rdynamic
 
@@ -370,15 +1531,30 @@ $(LOGTOOL_KISMETDB_CLEAN):	$(LOGTOOL_KISMETDB_CLEAN_O) $(patsubst %c.o,%c.d,$(LO
 $(LOGTOOL_KISMETDB_PCAP): 	$(LOGTOOL_KISMETDB_PCAP_O) $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_PCAP_O)) version.c.o
 	$(LD) $(LDFLAGS) -o $(LOGTOOL_KISMETDB_PCAP) $(LOGTOOL_KISMETDB_PCAP_O) version.c.o $(LIBS) $(CXXLIBS) $(PCAPLIBS) -rdynamic
 
+$(LOGTOOL_KISMETDB_CELLNDJSON):	$(LOGTOOL_KISMETDB_CELLNDJSON_O) $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_CELLNDJSON_O))
+	$(LD) $(LDFLAGS) -o $(LOGTOOL_KISMETDB_CELLNDJSON) $(LOGTOOL_KISMETDB_CELLNDJSON_O) $(LIBS) $(CXXLIBS) -rdynamic
+
+$(LOGTOOL_KISMETDB_ATLOG):	$(LOGTOOL_KISMETDB_ATLOG_O) $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_ATLOG_O))
+	$(LD) $(LDFLAGS) -o $(LOGTOOL_KISMETDB_ATLOG) $(LOGTOOL_KISMETDB_ATLOG_O) $(LIBS) $(CXXLIBS) -rdynamic
+
+$(LOGTOOL_KISMETDB_CELLLOG):	$(LOGTOOL_KISMETDB_CELLLOG_O) $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_CELLLOG_O))
+	$(LD) $(LDFLAGS) -o $(LOGTOOL_KISMETDB_CELLLOG) $(LOGTOOL_KISMETDB_CELLLOG_O) $(LIBS) $(CXXLIBS) -rdynamic
+
+$(LOGTOOL_KISMETDB_HDLC):	$(LOGTOOL_KISMETDB_HDLC_O) $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_HDLC_O))
+	$(LD) $(LDFLAGS) -o $(LOGTOOL_KISMETDB_HDLC) $(LOGTOOL_KISMETDB_HDLC_O) $(LIBS) $(CXXLIBS) -rdynamic
 
 
-$(TOOL_KISMET_DISCOVERY): 	$(TOOL_KISMET_DISCOVERY_O) $(patsubst %c.o,%c.d,$(TOOL_KISMET_DISCOVERY_O)) version.c.o
-	$(LD) $(LDFLAGS) -o $(TOOL_KISMET_DISCOVERY) $(TOOL_KISMET_DISCOVERY_O) version.c.o $(LIBS) $(CXXLIBS) -rdynamic
+
+$(TOOL_KISMET_LIST_SOURCES): 	$(TOOL_KISMET_LIST_SOURCES_O) $(patsubst %c.o,%c.d,$(TOOL_KISMET_LIST_SOURCES_O)) version.c.o
+	$(LD) $(LDFLAGS) -o $(TOOL_KISMET_LIST_SOURCES) $(TOOL_KISMET_LIST_SOURCES_O) version.c.o $(LIBS) $(CXXLIBS) $(KSLIBS)
 
 
 
 $(DATASOURCE_COMMON_A):	mpack/mpack.c.o $(DATASOURCE_COMMON_C_O)
 	$(AR) rcs $(DATASOURCE_COMMON_A) $(DATASOURCE_COMMON_C_O)
+
+test/capture_framework/data_encoding_test: $(TEST_DATA_ENCODING_O) $(DATASOURCE_COMMON_A)
+	$(CC) $(LDFLAGS) -o $@ $^ $(DATASOURCE_LIBS)
 
 $(CAPTURE_PCAPFILE):	$(DATASOURCE_COMMON_A) $(CAPTURE_PCAPFILE_O)
 	$(CC) $(LDFLAGS) -o $(CAPTURE_PCAPFILE) $(CAPTURE_PCAPFILE_O) $(DATASOURCE_COMMON_A) $(PCAPLIBS) $(DATASOURCE_LIBS)
@@ -386,29 +1562,20 @@ $(CAPTURE_PCAPFILE):	$(DATASOURCE_COMMON_A) $(CAPTURE_PCAPFILE_O)
 $(CAPTURE_KISMETDB):	$(DATASOURCE_COMMON_A) $(CAPTURE_KISMETDB_O)
 	$(CC) $(LDFLAGS) -o $(CAPTURE_KISMETDB) $(CAPTURE_KISMETDB_O) $(DATASOURCE_COMMON_A) $(DATASOURCE_LIBS) -lsqlite3
 
-$(CAPTURE_LINUX_WIFI):	$(DATASOURCE_COMMON_A) FORCE
+$(CAPTURE_LINUX_WIFI):	$(DATASOURCE_COMMON_A) $(DATASOURCE_WIFI_C_O) FORCE
 	(cd capture_linux_wifi && $(MAKE))
 
 $(CAPTURE_LINUX_BLUETOOTH):	$(DATASOURCE_COMMON_A) FORCE
 	(cd capture_linux_bluetooth && $(MAKE))
 
-$(CAPTURE_OPENBSD_WIFI):	$(DATASOURCE_COMMON_A) FORCE
+$(CAPTURE_WIRED):	$(DATASOURCE_COMMON_A) FORCE
+	(cd capture_wired && $(MAKE))
+
+$(CAPTURE_OPENBSD_WIFI):	$(DATASOURCE_COMMON_A) $(DATASOURCE_WIFI_C_O) FORCE
 	(cd capture_openbsd_wifi && $(MAKE))
 
-$(CAPTURE_OSX_COREWLAN): $(DATASOURCE_COMMON_A) FORCE
+$(CAPTURE_OSX_COREWLAN): $(DATASOURCE_COMMON_A) $(DATASOURCE_WIFI_C_O) FORCE
 	(cd capture_osx_corewlan_wifi && $(MAKE))
-
-# $(CAPTURE_SDR_RTL433): FORCE
-# 	(cd capture_sdr_rtl433 && $(MAKE))
-# 
-# $(CAPTURE_SDR_RTLAMR): FORCE
-# 	(cd capture_sdr_rtlamr && $(MAKE))
-# 
-# $(CAPTURE_SDR_RTLADSB): FORCE
-# 	(cd capture_sdr_rtladsb && $(MAKE))
-# 
-# $(CAPTURE_BT_GEIGER): FORCE
-# 	(cd capture_bt_geiger && $(MAKE))
 
 $(CAPTURE_SDR_RTL433V2): $(DATASOURCE_COMMON_A) FORCE
 	(cd capture_sdr_rtl433_v2 && $(MAKE))
@@ -416,11 +1583,14 @@ $(CAPTURE_SDR_RTL433V2): $(DATASOURCE_COMMON_A) FORCE
 $(CAPTURE_SDR_RTLADSBV2): $(DATASOURCE_COMMON_A) FORCE
 	(cd capture_sdr_rtladsb_v2 && $(MAKE))
 
+$(CAPTURE_SDR_ZIGBEE900): $(DATASOURCE_COMMON_A) FORCE
+	(cd capture_sdr_zigbee900 && $(MAKE))
+
 $(CAPTURE_SDR_RTLAIS): $(DATASOURCE_COMMON_A) FORCE
 	(cd capture_sdr_rtlais && $(MAKE))
 
-$(CAPTURE_HACKRF_SWEEP):	$(DATASOURCE_COMMON_A) $(CAPTURE_HACKRF_SWEEP_O)
-	$(CC) $(LDFLAGS) -o $(CAPTURE_HACKRF_SWEEP) $(CAPTURE_HACKRF_SWEEP_O) $(DATASOURCE_COMMON_A) -lhackrf -lfftw3 $(LIBMLIB) -lpthread -lm
+$(CAPTURE_SDR_RTLAISADSB): $(DATASOURCE_COMMON_A) FORCE
+	(cd capture_sdr_rtlaisadsb && $(MAKE))
 
 $(CAPTURE_NRF_MOUSEJACK): $(DATASOURCE_COMMON_A) FORCE
 	(cd capture_nrf_mousejack && $(MAKE))
@@ -458,16 +1628,22 @@ $(CAPTURE_SNIFFLE_BLE): $(DATASOURCE_COMMON_A) FORCE
 $(CAPTURE_LORAPIPE): $(DATASOURCE_COMMON_A) FORCE
 	(cd capture_lorapipe && $(MAKE))
 
-$(CAPTURE_BLADERF_WIPHY): $(DATASOURCE_COMMON_A) FORCE
+$(CAPTURE_BLADERF_WIPHY): $(DATASOURCE_COMMON_A) $(DATASOURCE_WIFI_C_O) FORCE
 	(cd capture_bladerf_wiphy && $(MAKE))
 
 $(CAPTURE_HAK5_COCONUT): $(DATASOURCE_COMMON_A) FORCE
 	(cd capture_hak5_wifi_coconut && $(MAKE))
 
-$(CAPTURE_USBWIFI): $(DATASOURCE_COMMON_A) FORCE
+# The userspace-wifi archives the usbwifi and MM8108 captures share, made once before either
+UWIFI_LIBS = capture_userspace_usb_wifi/libuwifi.a
+
+$(UWIFI_LIBS): $(DATASOURCE_COMMON_A) FORCE
+	(cd capture_userspace_usb_wifi && $(MAKE) libs)
+
+$(CAPTURE_USBWIFI): $(UWIFI_LIBS) FORCE
 	(cd capture_userspace_usb_wifi && $(MAKE))
 
-$(CAPTURE_MM8108): $(DATASOURCE_COMMON_A) FORCE
+$(CAPTURE_MM8108): $(UWIFI_LIBS) FORCE
 	(cd capture_morse_mm8108_usb_halow && $(MAKE))
 
 $(CAPTURE_SERIAL_RADVIEW): $(DATASOURCE_COMMON_A) FORCE
@@ -481,6 +1657,18 @@ $(CAPTURE_ANTSDR_DRONEID): $(DATASOURCE_COMMON_A) FORCE
 
 $(CAPTURE_WCH_BLE_ANALYZER_PRO): $(DATASOURCE_COMMON_A) FORCE
 	(cd capture_wch_ble_analyzer_pro && $(MAKE))
+
+$(CAPTURE_CELL_AT): $(DATASOURCE_COMMON_A) FORCE
+	(cd capture_cell_at && $(MAKE))
+
+$(CAPTURE_CELL_DIAG): $(DATASOURCE_COMMON_A) FORCE
+	(cd capture_cell_diag && $(MAKE))
+
+$(CAPTURE_CELL_QMI): $(DATASOURCE_COMMON_A) FORCE
+	(cd capture_cell_qmi && $(MAKE))
+
+$(TOOL_USBSERIAL): FORCE
+	(cd usbserial && $(MAKE))
 
 FORCE:
 
@@ -498,6 +1686,15 @@ binsuidinstall: $(DATASOURCE_BINS)
 
 	@if test "$(BUILD_CAPTURE_LINUX_BLUETOOTH)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_LINUX_BLUETOOTH) $(BIN)/`basename $(CAPTURE_LINUX_BLUETOOTH)`; \
+	fi;
+
+	@# Not setuid: the wired helper needs CAP_NET_RAW, as file capabilities with
+	@# CAP_NET_ADMIN, which only a child that can set an interface up keeps
+	@if test "$(BUILD_CAPTURE_WIRED)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 0750 $(CAPTURE_WIRED) $(BIN)/`basename $(CAPTURE_WIRED)` && \
+		if ! setcap cap_net_raw,cap_net_admin+ep $(BIN)/`basename $(CAPTURE_WIRED)`; then \
+			echo "WARNING: could not set cap_net_raw,cap_net_admin on $(BIN)/`basename $(CAPTURE_WIRED)`; wired capture needs 'setcap cap_net_raw+ep' on it (cap_net_raw,cap_net_admin+ep to bring interfaces up), or root"; \
+		fi; \
 	fi;
 
 	@if test "$(BUILD_CAPTURE_OPENBSD_WIFI)"x = "1"x; then \
@@ -550,14 +1747,17 @@ binsuidinstall: $(DATASOURCE_BINS)
 
 	@if test "$(BUILD_CAPTURE_USBWIFI)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_USBWIFI) $(BIN)/`basename $(CAPTURE_USBWIFI)` && \
+		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(USBWIFI_MODESWITCH) $(BIN)/`basename $(USBWIFI_MODESWITCH)` && \
 		mkdir -p $(SHARE)/firmware/mediatek && \
-		cp -R capture_userspace_usb_wifi/firmware/* $(SHARE)/firmware/ ; \
+		for f in mediatek rtw88 rtw89 mt7662.bin mt7662_rom_patch.bin; do \
+			cp -R capture_userspace_usb_wifi/userspace-wifi/firmware/$$f $(SHARE)/firmware/ || exit 1; \
+		done ; \
 	fi;
 
 	@if test "$(BUILD_CAPTURE_MM8108)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_MM8108) $(BIN)/`basename $(CAPTURE_MM8108)` && \
 		mkdir -p $(SHARE)/firmware/morse && \
-		cp -R capture_morse_mm8108_usb_halow/firmware/morse/* $(SHARE)/firmware/morse/ ; \
+		cp -R capture_userspace_usb_wifi/userspace-wifi/firmware/morse/* $(SHARE)/firmware/morse/ ; \
 	fi;
 
 	@if test "$(BUILD_CAPTURE_SERIAL_RADVIEW)"x = "1"x; then \
@@ -568,16 +1768,16 @@ binsuidinstall: $(DATASOURCE_BINS)
 		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_USB_RADIACODE) $(BIN)/`basename $(CAPTURE_USB_RADIACODE)` ; \
 	fi;
 
-	@if test "$(BUILD_CAPTURE_SDR_RTL433V2)"x = "1"x; then \
-		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_SDR_RTL433V2) $(BIN)/`basename $(CAPTURE_SDR_RTL433V2)` ; \
-	fi;
-
 	@if test "$(BUILD_CAPTURE_SDR_RTLADSBV2)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_SDR_RTLADSBV2) $(BIN)/`basename $(CAPTURE_SDR_RTLADSBV2)` ; \
 	fi;
 
 	@if test "$(BUILD_CAPTURE_SDR_RTLAIS)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_SDR_RTLAIS) $(BIN)/`basename $(CAPTURE_SDR_RTLAIS)` ; \
+	fi;
+
+	@if test "$(BUILD_CAPTURE_SDR_RTLAISADSB)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_SDR_RTLAISADSB) $(BIN)/`basename $(CAPTURE_SDR_RTLAISADSB)` ; \
 	fi;
 
 	@if test "$(BUILD_CAPTURE_FREAKLABS_ZIGBEEV2)"x = "1"x; then \
@@ -600,6 +1800,11 @@ binsuidinstall: $(DATASOURCE_BINS)
 		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_WCH_BLE_ANALYZER_PRO) $(BIN)/`basename $(CAPTURE_WCH_BLE_ANALYZER_PRO)` ; \
 	fi;
 
+	@# Root reaches qmi-proxy and mbim-proxy, which take only root clients
+	@if test "$(BUILD_CAPTURE_CELL_QMI)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) -m 4550 $(CAPTURE_CELL_QMI) $(BIN)/`basename $(CAPTURE_CELL_QMI)` ; \
+	fi;
+
 commoninstall: $(INSTBINS)
 	mkdir -p $(ETC)
 	mkdir -p $(ETC)/kismet_site.d
@@ -619,9 +1824,19 @@ commoninstall: $(INSTBINS)
 	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(LOGTOOL_KISMETDB_GPX) $(BIN)/`basename $(LOGTOOL_KISMETDB_GPX)`;
 	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(LOGTOOL_KISMETDB_CLEAN) $(BIN)/`basename $(LOGTOOL_KISMETDB_CLEAN)`;
 	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(LOGTOOL_KISMETDB_PCAP) $(BIN)/`basename $(LOGTOOL_KISMETDB_PCAP)`;
+	@if test "$(BUILD_CAPTURE_CELL_AT)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(LOGTOOL_KISMETDB_CELLNDJSON) $(BIN)/`basename $(LOGTOOL_KISMETDB_CELLNDJSON)`; \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(LOGTOOL_KISMETDB_ATLOG) $(BIN)/`basename $(LOGTOOL_KISMETDB_ATLOG)`; \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(LOGTOOL_KISMETDB_CELLLOG) $(BIN)/`basename $(LOGTOOL_KISMETDB_CELLLOG)`; \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(LOGTOOL_KISMETDB_HDLC) $(BIN)/`basename $(LOGTOOL_KISMETDB_HDLC)`; \
+	fi;
 
 	# Install the other tools
-	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(TOOL_KISMET_DISCOVERY) $(BIN)/`basename $(TOOL_KISMET_DISCOVERY)`;
+	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(TOOL_KISMET_LIST_SOURCES) $(BIN)/`basename $(TOOL_KISMET_LIST_SOURCES)`;
+
+	@if test "$(BUILD_USBSERIAL)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 555 $(TOOL_USBSERIAL) $(BIN)/`basename $(TOOL_USBSERIAL)`; \
+	fi;
 
 	mkdir -p $(BIN)
 
@@ -641,16 +1856,16 @@ commoninstall: $(INSTBINS)
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_LINUX_BLUETOOTH) $(BIN)/`basename $(CAPTURE_LINUX_BLUETOOTH)`; \
 	fi;
 
+	@if test "$(BUILD_CAPTURE_WIRED)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_WIRED) $(BIN)/`basename $(CAPTURE_WIRED)`; \
+	fi;
+
 	@if test "$(BUILD_CAPTURE_OPENBSD_WIFI)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_OPENBSD_WIFI) $(BIN)/`basename $(CAPTURE_OPENBSD_WIFI)`; \
 	fi;
 
 	@if test "$(BUILD_CAPTURE_OSX_COREWLAN)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(SUIDGROUP) $(CAPTURE_OSX_COREWLAN) $(BIN)/`basename $(CAPTURE_OSX_COREWLAN)`; \
-	fi;
-
-	@if test "$(BUILD_CAPTURE_HACKRF_SWEEP)"x = "1"x; then \
-		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_HACKRF_SWEEP) $(BIN)/$(CAPTURE_HACKRF_SWEEP); \
 	fi;
 
 	@if test "$(BUILD_CAPTURE_NRF_MOUSEJACK)"x = "1"x; then \
@@ -710,14 +1925,17 @@ commoninstall: $(INSTBINS)
 
 	@if test "$(BUILD_CAPTURE_USBWIFI)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_USBWIFI) $(BIN)/`basename $(CAPTURE_USBWIFI)` && \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(USBWIFI_MODESWITCH) $(BIN)/`basename $(USBWIFI_MODESWITCH)` && \
 		mkdir -p $(SHARE)/firmware/mediatek && \
-		cp -R capture_userspace_usb_wifi/firmware/* $(SHARE)/firmware/ ; \
+		for f in mediatek rtw88 rtw89 mt7662.bin mt7662_rom_patch.bin; do \
+			cp -R capture_userspace_usb_wifi/userspace-wifi/firmware/$$f $(SHARE)/firmware/ || exit 1; \
+		done ; \
 	fi;
 
 	@if test "$(BUILD_CAPTURE_MM8108)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_MM8108) $(BIN)/`basename $(CAPTURE_MM8108)` && \
 		mkdir -p $(SHARE)/firmware/morse && \
-		cp -R capture_morse_mm8108_usb_halow/firmware/morse/* $(SHARE)/firmware/morse/ ; \
+		cp -R capture_userspace_usb_wifi/userspace-wifi/firmware/morse/* $(SHARE)/firmware/morse/ ; \
 	fi;
 
 	@if test "$(BUILD_CAPTURE_SDR_RTL433V2)"x = "1"x; then \
@@ -728,8 +1946,18 @@ commoninstall: $(INSTBINS)
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_SDR_RTLADSBV2) $(BIN)/`basename $(CAPTURE_SDR_RTLADSBV2)`; \
 	fi;
 
+	@if test "$(BUILD_CAPTURE_SDR_ZIGBEE900)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_SDR_ZIGBEE900) $(BIN)/`basename $(CAPTURE_SDR_ZIGBEE900)`; \
+		mkdir -p $(SHARE)/zigbee900; \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 644 capture_sdr_zigbee900/zigbee900_live_rx.py $(SHARE)/zigbee900/zigbee900_live_rx.py; \
+	fi;
+
 	@if test "$(BUILD_CAPTURE_SDR_RTLAIS)"x = "1"x; then \
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_SDR_RTLAIS) $(BIN)/`basename $(CAPTURE_SDR_RTLAIS)`; \
+	fi;
+
+	@if test "$(BUILD_CAPTURE_SDR_RTLAISADSB)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_SDR_RTLAISADSB) $(BIN)/`basename $(CAPTURE_SDR_RTLAISADSB)`; \
 	fi;
 
 	@if test "$(BUILD_CAPTURE_FREAKLABS_ZIGBEEV2)"x = "1"x; then \
@@ -752,14 +1980,28 @@ commoninstall: $(INSTBINS)
 		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_WCH_BLE_ANALYZER_PRO) $(BIN)/`basename $(CAPTURE_WCH_BLE_ANALYZER_PRO)`; \
 	fi;
 
+	@if test "$(BUILD_CAPTURE_CELL_AT)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_CELL_AT) $(BIN)/`basename $(CAPTURE_CELL_AT)`; \
+	fi;
+
+	@if test "$(BUILD_CAPTURE_CELL_DIAG)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_CELL_DIAG) $(BIN)/`basename $(CAPTURE_CELL_DIAG)`; \
+	fi;
+
+	@if test "$(BUILD_CAPTURE_CELL_QMI)"x = "1"x; then \
+		$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) $(CAPTURE_CELL_QMI) $(BIN)/`basename $(CAPTURE_CELL_QMI)`; \
+	fi;
+
 	mkdir -p $(LIB)/pkgconfig
 	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 644 packaging/kismet.pc $(LIB)/pkgconfig/kismet.pc
 
 	mkdir -p $(HTTPD)
 	cp -r http_data/* $(HTTPD)
 
-	cp conf/kismet_manuf.txt.gz $(SHARE)/kismet_manuf.txt.gz
-	cp conf/kismet_adsb_icao.txt.gz $(SHARE)/kismet_adsb_icao.txt.gz
+	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 644 conf/kismet_manuf.txt.gz $(SHARE)/kismet_manuf.txt.gz
+	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 644 conf/kismet_adsb_icao.txt.gz $(SHARE)/kismet_adsb_icao.txt.gz
+	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 644 conf/kismet_bluetooth_ids.txt.gz $(SHARE)/kismet_bluetooth_ids.txt.gz
+	$(INSTALL) -o $(INSTUSR) -g $(INSTGRP) -m 644 conf/kismet_bluetooth_manuf.txt.gz $(SHARE)/kismet_bluetooth_manuf.txt.gz
 
 
 CONFINSTTARGETS = $(addprefix install_conf_, $(CONFIGFILES))
@@ -866,38 +2108,30 @@ icao:
 	@$(PYTHON) tools/create_icao_db.py conf/kismet_adsb_icao.txt.gz_new
 	@mv conf/kismet_adsb_icao.txt.gz_new conf/kismet_adsb_icao.txt.gz
 
-boostbits:
-	@echo "Scanning boost deps in ASIO"
-	@mv boost boost-old
-	@mkdir boost-raw
-	@bcp --boost=../boost/ beast asio boost-raw
-	@mv boost-raw/boost boost
+btdb:
+	@echo "Generating kismet_bluetooth_manuf.txt.gz and kismet_bluetooth_ids.txt.gz"
+	@$(PYTHON) tools/create_bt_db.py
 
+# Every boost header kismet includes, as bcp modules or paths; bcp adds their dependencies
+BOOST_SRC = ../boost/
+BOOST_BCP = asio beast json boost/optional.hpp boost/algorithm/string.hpp boost/version.hpp
+
+boostbits:
+	@echo "Copying boost headers and their dependencies from $(BOOST_SRC)"
+	@if test -e boost-old -o -e boost-raw; then echo "Remove boost-old and boost-raw first"; exit 1; fi
+	@mkdir boost-raw
+	@bcp --boost=$(BOOST_SRC) $(BOOST_BCP) boost-raw
+	@mv boost boost-old
+	@mv boost-raw/boost boost
+	@echo "Previous headers are in boost-old"
+
+# Release YYYY-MM-Rn from master, or another release from its kismet-YYYY-MM branch;
+# see tools/release.sh
 release-%:
-	@echo $*
-	@make manuf
-	@make icao
-	@git commit conf/kismet_manuf.txt.gz -m "Manuf update for $*" -m "Update OUI manuf for release $*"
-	@git commit conf/kismet_adsb_icao.txt.gz -m "ICAO update for $*" -m "Update ADSB ICAO database for release $*"
-	@git checkout -B kismet-`echo $* | cut -d- -f1,2`
-	@./tools/mkversion.sh "$(BUILD_DATE)" "$*"
-	@git add -f version.c
-	@git commit version.h version.c -m "Bump versioning for release $*"
-	@git tag kismet-$*
-	@git archive --format tar --prefix kismet-$*/ kismet-$* | xz > ../kismet-$*.tar.xz
-	@echo git push origin kismet-`echo $* | cut -d- -f1,2` --tags
-	@echo git checkout master
+	@MAKE="$(MAKE)" BUILD_DATE="$(BUILD_DATE)" ./tools/release.sh release "$*"
 
 subrelease-%:
-	@echo $*
-	@git checkout -B kismet-`echo $* | cut -d- -f1,2`
-	@git pull origin kismet-`echo $* | cut -d- -f1,2`
-	@./tools/mkversion.sh "$(BUILD_DATE)" "$*"
-	@git commit version.h -m "Version bump for $*" -m "Bump versioning for release $*"
-	@git tag kismet-$*
-	@git archive --format tar --prefix kismet-$*/ kismet-$* | xz > ../kismet-$*.tar.xz
-	@echo git push origin kismet-`echo $* | cut -d- -f1,2` --tags
-	@echo git checkout master
+	@MAKE="$(MAKE)" BUILD_DATE="$(BUILD_DATE)" ./tools/release.sh subrelease "$*"
 
 rpm:
 	@echo "Disabling SUID installation (RPM will handle setting the SUID bit.)"
@@ -910,6 +2144,7 @@ depclean:
 	@-rm -f uav_parsers/*.d
 	@-rm -f dot11_parsers/*.d
 	@-rm -f log_tools/*.d
+	@-rm -f $(TEST_DEPS)
 	@-rm -f protobuf_cpp/*.d
 
 clean: all-plugins-clean depclean
@@ -920,6 +2155,92 @@ clean: all-plugins-clean depclean
 	@-rm -f bluetooth_parsers/*.o
 	@-rm -f uav_parsers/*.o
 	@-rm -f log_tools/*.o
+	@-rm -f test/cell_decisions/*.o diagspec/enrichment/cpp/lte_band.cpp.o $(TEST_CELL_DECISIONS)
+	@-rm -f test/randomized_alias/*.o $(TEST_RANDOMIZED_ALIAS)
+	@-rm -f test/btle_corotation/*.o $(TEST_BTLE_COROTATION)
+	@-rm -f test/btle_related/*.o $(TEST_BTLE_RELATED)
+	@-rm -f test/dot11_seqstream/*.o $(TEST_DOT11_SEQSTREAM)
+	@-rm -f test/btle_expire/*.o $(TEST_BTLE_EXPIRE)
+	@-rm -f test/dot11_karma/*.o $(TEST_DOT11_KARMA)
+	@-rm -f test/dot11_eapol/*.o $(TEST_DOT11_EAPOL_HEADER)
+	@-rm -f test/dot11_data_htc/*.o $(TEST_DOT11_DATA_HTC_HEADER)
+	@-rm -f test/dot11_directed_beacon/*.o $(TEST_DOT11_DIRECTED_BEACON)
+	@-rm -f test/its/*.o $(TEST_ITS_CLASSIFY)
+	@-rm -f test/dot11_cut_frames/*.o $(TEST_DOT11_CUT_FRAME)
+	@-rm -f test/dot11_adhoc_conflict/*.o $(TEST_DOT11_ADHOC_CONFLICT)
+	@-rm -f test/dot11_channel/*.o $(TEST_DOT11_CHANNEL)
+	@-rm -f test/dot11_crypt_change/*.o $(TEST_DOT11_CRYPT_CHANGE)
+	@-rm -f test/dot11_mtwifi/*.o $(TEST_DOT11_PENDING_ALERT) $(TEST_DOT11_ASSOCIDS) $(TEST_DOT11_OWE_POINT)
+	@-rm -f test/device_rules/*.o $(TEST_DEVICE_RULES) $(TEST_DEVICE_RULES_TEXT) $(TEST_DEVICE_RULES_SORT) $(TEST_DEVICE_RULES_NUMBER_TEXT) \
+		$(TEST_DEVICE_RULES_CEILING)
+	@-rm -f test/device_search/*.o $(TEST_DEVICE_SEARCH)
+	@-rm -f test/device_periodic/*.o $(TEST_DEVICE_PERIODIC)
+	@-rm -f test/datasource_probed/*.o $(TEST_DATASOURCE_PROBED)
+	@-rm -f test/datasource_catalog/*.o $(TEST_DATASOURCE_CATALOG) $(TEST_DATASOURCE_BUILTIN)
+	@-rm -f test/datasource_definition/*.o $(TEST_DATASOURCE_DEFINITION_READERS)
+	@-rm -f test/datasource_probe_free/*.o $(TEST_DATASOURCE_PROBE_FREE)
+	@-rm -f test/datasource_linux_wifi/*.o $(TEST_DATASOURCE_LINUX_WIFI_ITS)
+	@-rm -f test/httpd_login_conf/*.o $(TEST_HTTPD_LOGIN_CONF)
+	@-rm -f test/environment/*.o $(TEST_ENVIRONMENT)
+	@-rm -f test/regex_filter/*.o $(TEST_REGEX_FILTER)
+	@-rm -f test/util_utf8/*.o $(TEST_UTIL_UTF8)
+	@-rm -f test/util_ipv4/*.o $(TEST_UTIL_IPV4)
+	@-rm -f test/util_case/*.o $(TEST_UTIL_CASE)
+	@-rm -f test/util_strip/*.o $(TEST_UTIL_STRIP)
+	@-rm -f test/packet_threads/*.o $(TEST_PACKET_THREADS)
+	@-rm -f test/util_sv_tokenize/*.o $(TEST_UTIL_SV_TOKENIZE) $(TEST_UTIL_SV_TOKENIZE_FUZZ)
+	@-rm -f test/dhcp_name/*.o $(TEST_DHCP_NAME) $(TEST_DHCP_NAME_FUZZ)
+	@-rm -f test/httpd_abort/*.o $(TEST_HTTPD_ABORT)
+	@-rm -f test/crash_signals/*.o $(TEST_CRASH_SIGNALS)
+	@-rm -f test/httpd_login_limit/*.o $(TEST_HTTPD_LOGIN_LIMIT)
+	@-rm -f test/httpd_decode/*.o $(TEST_HTTPD_DECODE) $(TEST_HTTPD_DECODE_FUZZ)
+	@-rm -f test/httpd_route/*.o $(TEST_HTTPD_ROUTE) $(TEST_HTTPD_ROUTE_FUZZ)
+	@-rm -f test/httpd_endpoint/*.o $(TEST_HTTPD_ENDPOINT)
+	@-rm -f test/mac_filter_request/*.o $(TEST_MAC_FILTER_REQUEST)
+	@-rm -f test/uuid/*.o $(TEST_UUID) $(TEST_UUID_CLOCK)
+	@-rm -f test/external_uuid/*.o $(TEST_EXTERNAL_UUID)
+	@-rm -f test/config_names/*.o $(TEST_CONFIG_NAMES) $(TEST_CONFIG_NAMES_FILE) $(TEST_CONFIG_NAMES_GOLDEN) \
+		$(TEST_CONFIG_NAMES_LINT) $(TEST_CONFIG_NAMES_INCLUDE)
+	@-rm -f test/config_definition/*.o $(TEST_CONFIG_DEFINITION) $(TEST_CONFIG_DEFINITION_FUZZ) \
+		$(TEST_CONFIG_DEFINITION_GROUP) $(TEST_CONFIG_DEFINITION_READER) $(TEST_CONFIG_DEFINITION_STRAY)
+	@-rm -f test/alert_config/*.o $(TEST_ALERT_CONFIG_RATE) $(TEST_ALERT_CONFIG_RATE_FUZZ) \
+		$(TEST_ALERT_CONFIG_NAMES_LINT) $(TEST_ALERT_CONFIG_RULE) $(TEST_ALERT_CONFIG_RULE_FUZZ) \
+		$(TEST_ALERT_CONFIG_API)
+	@-rm -f test/ethernet/*.o $(TEST_ETHERNET) $(TEST_FLOW_HISTORY) $(TEST_FLOW_RATES) $(TEST_FLOW_RRD)
+	@-rm -f test/its/*.o $(TEST_ITS_GEONET) $(TEST_ITS_GEONET_FUZZ) $(TEST_ITS_UPER) $(TEST_ITS_UPER_FUZZ) $(TEST_ITS_UPER_BENCH) \
+		$(TEST_ITS_HAZARD) $(TEST_ITS_HAZARD_FUZZ)
+	@-rm -f test/json_adapter/*.o $(TEST_JSON_ADAPTER)
+	@-rm -f test/rrd/*.o $(TEST_RRD_ROLLUP) $(TEST_RRD_V2) $(TEST_RRD_BENCH)
+	@-rm -f test/log_disk/*.o $(TEST_LOG_DISK)
+	@-rm -f test/packet_content/*.o $(TEST_DEDUPE_WINDOW) $(TEST_PAIRED_WINDOW) $(TEST_POOL_RETURN)
+	@-rm -f test/entity/*.o $(TEST_ENTITY) $(TEST_VIEW_WALK)
+	@-rm -f test/radiotap/*.o $(TEST_RADIOTAP_WALK) $(TEST_RADIOTAP_WALK_FUZZ) $(TEST_RADIOTAP_CRC_REUSE)
+	@-rm -f test/dot11_ie/*.o $(TEST_DOT11_IE_FRAMING) $(TEST_DOT11_IE_VENDOR) $(TEST_DOT11_IE_RSN) \
+		$(TEST_DOT11_IE_PMKID) $(TEST_DOT11_IE_DRONEID) $(TEST_DOT11_IE_PARSED)
+	@-rm -f test/dot11_p2p/*.o $(TEST_DOT11_P2P_NOA)
+	@-rm -f test/dot11_rate/*.o $(TEST_DOT11_RATE) $(TEST_DOT11_RATE_FUZZ) $(TEST_DOT11_RATE_DUMP) \
+		$(TEST_DOT11_RATE_HDR_FUZZ) $(TEST_DOT11_RATE_HISTORY) $(TEST_DOT11_RATE_HISTORY_FUZZ) \
+		$(TEST_DOT11_RATE_MODEL_FUZZ) $(TEST_DOT11_RATE_EVICT_FUZZ)
+	@-rm -f test/wired_helper/*.o $(TEST_WIRED_STATUS)
+	@-rm -f test/gpsd_tpv/*.o $(TEST_GPSD_TPV)
+	@-rm -f test/rtl433_json/*.o $(TEST_RTL433_JSON)
+	@-rm -f test/kismetdb_journal/*.o $(TEST_KISMETDB_JOURNAL)
+	@-rm -f test/kismetdb_packet/*.o $(TEST_PACKET_SOURCE)
+	@-rm -f test/alert_pcap/*.o $(TEST_ALERT_PCAP) $(TEST_ALERT_PCAP_FUZZ)
+	@-rm -f test/external_policy/*.o $(TEST_EXTERNAL_POLICY)
+	@-rm -f test/external_error/*.o $(TEST_EXTERNAL_ERROR_TEXT) $(TEST_EXTERNAL_ERROR_SLOT) $(TEST_EXTERNAL_ERROR_TEXT_FUZZ)
+	@-rm -f test/ipc_child/*.o $(TEST_IPC_CHILD_TABLE) $(TEST_IPC_CHILD_EXIT_TEXT) $(TEST_IPC_CHILD_EXIT_STATE) \
+		$(TEST_IPC_CHILD_SIGCHLD) $(TEST_IPC_CHILD_TERMINATE) $(TEST_IPC_CHILD_EXIT_WAIT)
+	@-rm -f test/external_frame/*.o $(TEST_EXTERNAL_FRAME_SCAN) $(TEST_EXTERNAL_FRAME_SCAN_FUZZ)
+	@-rm -f test/datasource_channel_lock/*.o $(TEST_DATASOURCE_CHANNEL_LOCK)
+	@-rm -f test/datasource_def_override/*.o $(TEST_DATASOURCE_DEF_OVERRIDE)
+	@-rm -f test/external_listreport/*.o $(TEST_EXTERNAL_LISTREPORT)
+	@-rm -f test/datasource_hwid/*.o $(TEST_DATASOURCE_HWID) $(TEST_DATASOURCE_HWID_FUZZ)
+	@-rm -f test/fd_close/*.o $(TEST_FD_CLOSE)
+	@-rm -f $(TEST_EXTERNAL_LISTREPORT_FUZZ)
+	@-rm -f test/list_sources/*.o $(TEST_LIST_SOURCES_FRAME) $(TEST_LIST_SOURCES_RUN) $(TEST_LIST_SOURCES_OUTPUT)
+	@-rm -f $(TEST_LIST_SOURCES_FRAME_FUZZ) $(TEST_LIST_SOURCES_GOLDEN)
+	@-rm -f tools/kismet_list_sources.cc.o $(LIST_SOURCES_UNITS_O) $(TOOL_KISMET_LIST_SOURCES)
 	@-rm -f $(PS)
 	@-rm -f $(CAPTURE_PCAPFILE)
 	@-rm -f $(CAPTURE_KISMETDB)
@@ -927,19 +2248,20 @@ clean: all-plugins-clean depclean
 	@-rm -f $(CAPTURE_LINUX_BLUETOOTH)
 	@-rm -f $(CAPTURE_OPENBSD_WIFI)
 	@-rm -f $(CAPTURE_OSX_COREWLAN)
-	@-rm -f $(CAPTURE_HACKRF_SWEEP)
 	@-rm -f $(LOGTOOL_BINS)
 	@(cd capture_linux_bluetooth && make clean)
 	@(cd capture_linux_wifi && make clean)
+	@(cd capture_wired && make clean)
 	@(cd capture_osx_corewlan_wifi && make clean)
 	@(cd capture_openbsd_wifi && make clean)
-	@(cd capture_freaklabs_zigbee &&  make clean)
+	@(cd capture_freaklabs_zigbee_v2 &&  make clean)
 	@(cd capture_catsniffer_zigbee &&  make clean)
 	@(cd capture_sniffle_ble &&  make clean)
-	# @(cd capture_sdr_rtl433 && make clean)
-	# @(cd capture_sdr_rtlamr && make clean)
-	# @(cd capture_sdr_rtladsb && make clean)
+	@(cd capture_sdr_rtl433_v2 && make clean)
+	@(cd capture_sdr_rtladsb_v2 && make clean)
+	@(cd capture_sdr_zigbee900 && make clean)
 	@(cd capture_sdr_rtlais && make clean)
+	@(cd capture_sdr_rtlaisadsb && make clean)
 	@(cd capture_nrf_mousejack && make clean)
 	@(cd capture_ti_cc_2540 && make clean)
 	@(cd capture_ti_cc_2531 && make clean)
@@ -951,12 +2273,19 @@ clean: all-plugins-clean depclean
 	@(cd capture_hak5_wifi_coconut && make clean)
 	@(cd capture_userspace_usb_wifi && make clean)
 	@(cd capture_morse_mm8108_usb_halow && make clean)
+	@(cd usbserial && make clean)
 	@(cd capture_serial_radview && make clean)
 	@(cd capture_radiacode && make clean)
 	@(cd capture_antsdr_droneid && make clean)
 	@(cd capture_wch_ble_analyzer_pro && make clean)
+	@(cd capture_bladerf_wiphy && make clean)
+	@(cd capture_cell_at && make clean)
+	@(cd capture_cell_diag && make clean)
+	@(cd capture_cell_qmi && make clean)
+	@(cd capture_lorapipe && make clean)
 
 	@-rm -f $(DATASOURCE_COMMON_A)
+	@-rm -f $(TEST_DATA_ENCODING_O) test/capture_framework/data_encoding_test
 	@-rm -f protobuf_cpp/*.pb.*
 
 distclean: clean
@@ -1013,13 +2342,15 @@ protobuf_cpp/%.pb.h: protobuf_definitions/%.proto
 # Decompression libraries for firmware files
 firmware_file.c.o firmware_file.c.d: CFLAGS += $(FIRMWARECFLAGS)
 
+# -MT names the object in the depfile; under distcc the preprocessor never sees -o and
+# would name it foo.o, so header changes wouldn't rebuild foo.cc.o
 %.c.o:	%.c
 %.c.o : %.c %.c.d
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $*.c -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $*.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.cc.o: %.cc
 %.cc.o:	%.cc %.cc.d
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $*.cc -o $@
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $*.cc -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
 %.c.d:  %.c
 	$(CC) -MM -MP $(CFLAGS) $(CPPFLAGS) -MT $*.c.o $*.c -MF $*.c.d
@@ -1027,18 +2358,20 @@ firmware_file.c.o firmware_file.c.d: CFLAGS += $(FIRMWARECFLAGS)
 %.cc.d: %.cc $(PROTOBUF_CPP_H_TARGET)
 	$(CXX) -MM -MP $(CXXFLAGS) $(CPPFLAGS) -MT $*.cc.o $*.cc -MF $*.cc.d
 
-.PRECIOUS: %.c %.cc %.h %.Td %.c.d %.cc.d protobuf_cpp/%.pb.cc protobuf_cpp/%.pb.h protobuf_c/%.pb-c.c
+.PRECIOUS: %.c %.cc %.h %.Td %.c.d %.cc.d protobuf_cpp/%.pb.cc protobuf_cpp/%.pb.h
 
 include $(wildcard $(patsubst %c.o,%c.d,$(PSO)))
+# Dependencies of every object in a TEST_*_O list; not a test/*/*.d wildcard, because the
+# capture_linux_wifi and capture_wired sub-makes own the .d files of their tests.  Every test
+# object belongs in a TEST_*_O list defined above this line.
+TEST_DEPS = $(patsubst %.o,%.d,$(sort $(foreach v,$(filter TEST_%_O,$(.VARIABLES)),$($(v)))))
+include $(wildcard $(TEST_DEPS))
 include $(wildcard $(patsubst %c.o,%c.d,$(DATASOURCE_COMMON_C_O)))
 ifneq ($(BUILD_CAPTURE_PCAPFILE)x, "x")
 	include $(wildcard $(patsubst %c.o,%c.d,$(CAPTURE_PCAPFILE_O)))
 endif
 ifneq ($(BUILD_CAPTURE_KISMETDB)x, "x")
 	include $(wildcard $(patsubst %c.o,%c.d,$(CAPTURE_KISMETDB_O)))
-endif
-ifneq ($(BUILD_CAPTURE_HACKRF_SWEEP)x, "x")
-	include $(wildcard $(patsubst %c.o,%c.d,$(CAPTURE_HACKRF_SWEEP_O)))
 endif
 
 
@@ -1050,9 +2383,13 @@ include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_KML_O)))
 include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_GPX_O)))
 include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_CLEAN_O)))
 include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_PCAP_O)))
+include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_CELLNDJSON_O)))
+include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_ATLOG_O)))
+include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_CELLLOG_O)))
+include $(wildcard $(patsubst %c.o,%c.d,$(LOGTOOL_KISMETDB_HDLC_O)))
 
 
-include $(wildcard $(patsubst %c.o,%c.d,$(TOOL_KISMET_DISCOVERY_O)))
+include $(wildcard $(patsubst %c.o,%c.d,$(TOOL_KISMET_LIST_SOURCES_O)))
 
 .SUFFIXES: .c .cc .o .d
 

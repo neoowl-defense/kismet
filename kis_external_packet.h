@@ -34,6 +34,12 @@
 #define KIS_EXTERNAL_PROTO_SIG    0xDECAFBAD
 #endif
 
+/* Largest single IPC frame, header included; the server errors a source that
+ * sends a larger one */
+#ifndef MAX_EXTERNAL_FRAME_LEN
+#define MAX_EXTERNAL_FRAME_LEN       16384
+#endif
+
 /* Minimal common protocol header to derive version */
 struct kismet_external_frame_stub {
     uint32_t signature;
@@ -208,6 +214,15 @@ typedef struct kismet_external_frame_v3 {
 #define KIS_EXTERNAL_V3_KDS_CONFIGREQ                           17
 #define KIS_EXTERNAL_V3_KDS_CONFIGREPORT                        18
 #define KIS_EXTERNAL_V3_KDS_NEWSOURCE                           19
+/* Graceful close request, server -> datasource.  See below. */
+#define KIS_EXTERNAL_V3_KDS_CLOSEREQ                            20
+/* Hop clock sync, datasource -> server and the answer.  See below. */
+#define KIS_EXTERNAL_V3_KDS_TIMESYNCREQ                         21
+#define KIS_EXTERNAL_V3_KDS_TIMESYNCREPORT                      22
+/* Channel change timing, datasource -> server.  See below. */
+#define KIS_EXTERNAL_V3_KDS_HOPREPORT                           23
+/* Temperature, fan and battery readings, datasource -> server.  See below. */
+#define KIS_EXTERNAL_V3_KDS_ENVREPORT                           24
 
 /* eventbus commands */
 #define KIS_EXTERNAL_V3_EVT_REGISTER                            32
@@ -301,6 +316,11 @@ typedef struct kismet_external_frame_v3 {
 #define KIS_EXTERNAL_V3_KDS_SUB_CHANHOP_FIELD_CHAN_LIST         5
 /* bool */
 #define KIS_EXTERNAL_V3_KDS_SUB_CHANHOP_FIELD_ENABLED           6
+/* u64, optional, server -> datasource: hop on the shared slot grid, whose slot 0
+ * starts at this server clock time (ns since the unix epoch); slots are 1/rate
+ * long.  Only a server which answers TIMESYNCREQ sends it; absent, the datasource
+ * hops on its own timer. */
+#define KIS_EXTERNAL_V3_KDS_SUB_CHANHOP_FIELD_SYNC_EPOCH        7
 
 
 /* KDS_CHANNEL_GPS_BLOCK */
@@ -358,6 +378,10 @@ typedef struct kismet_external_frame_v3 {
 #define KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_CHANNEL         5
 /* array[string] */
 #define KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_CHAN_LIST       6
+/* string, optional: where the hardware is attached right now, the same for every capture
+ * tool which can drive it: usb:<bus>-<port>[.<port>...], pci:<domain>:<bus>:<dev>.<fn>,
+ * or sys:<16 hex digits>; at most 64 bytes.  Sent in LISTREPORT entries. */
+#define KIS_EXTERNAL_V3_KDS_SUB_INTERFACE_FIELD_HWID            7
 
 
 /* Spectrum sub block TBD */
@@ -398,6 +422,11 @@ typedef struct kismet_external_frame_v3 {
 #define KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_LENGTH             4
 /* string/binary */
 #define KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_CONTENT             6
+/* u32, optional, KIS_EXTERNAL_V3_PACKET_FLAG_* */
+#define KIS_EXTERNAL_V3_KDS_SUB_PACKET_FIELD_FLAGS               7
+
+/* Captured while the source was changing channels */
+#define KIS_EXTERNAL_V3_PACKET_FLAG_CHANSWITCH                  (1U << 0)
 
 #define KIS_EXTERNAL_V3_KDS_SUB_PACKET_EST_LEN(v, cl) \
     { \
@@ -473,6 +502,9 @@ typedef struct kismet_external_frame_v3 {
  * */
 /* source definition, as string */
 #define KIS_EXTERNAL_V3_KDS_OPENREQ_FIELD_DEFINITION            1
+/* u32, optional: the server takes ENVREPORT, at most one per this many ms.  Absent
+ * when the server doesn't; never 0. */
+#define KIS_EXTERNAL_V3_KDS_OPENREQ_FIELD_ENV_REPORT_MS         2
 
 
 
@@ -501,6 +533,35 @@ typedef struct kismet_external_frame_v3 {
 #define KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_MSG                9
 /* string */
 #define KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_VERSION            10
+/* uint32, optional: the datasource supports a graceful close and needs at
+ * most this many ms to finish it.  Absent = not supported; the server then keeps
+ * the plain close (pipe close + SIGTERM) for this source. */
+#define KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_CLOSEGRACE         11
+/* string, optional: the opened hardware's attachment, as KDS_SUB_INTERFACE_FIELD_HWID */
+#define KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_HWID               12
+/* bool, optional: true when the datasource takes channel and hop changes (CONFIGREQ).
+ * Absent = not known; older capture tools never send it.  The server only relies on it for
+ * source types whose older tools refused channel changes (rtl433). */
+#define KIS_EXTERNAL_V3_KDS_OPENREPORT_FIELD_CHANCTL            13
+
+
+
+/* KIS_EXTERNAL_V3_KDS_CLOSEREQ
+ *
+ * KS -> Datasource
+ * No content.
+ *
+ * Asks an opened datasource to stop capturing and close ITSELF: finish its
+ * teardown (end-of-capture records, device cleanup), send everything it still
+ * has queued, then exit.  Sent only to a datasource that advertised
+ * OPENREPORT_FIELD_CLOSEGRACE.  The server keeps the connection open until the
+ * datasource closes it (a clean close, not an error), or until the grace plus a
+ * margin has passed, when it falls back to the plain close.
+ *
+ * Without it, the server's only stop is closing the pipe and SIGTERMing the
+ * helper in the same call -- so no teardown, and nothing sent from one, can
+ * ever reach the server.
+ * */
 
 
 
@@ -544,6 +605,9 @@ typedef struct kismet_external_frame_v3 {
 #define KIS_EXTERNAL_V3_KDS_CONFIGREQ_FIELD_CHANNEL             1
 /* hopping sub-block */
 #define KIS_EXTERNAL_V3_KDS_CONFIGREQ_FIELD_CHANHOPBLOCK        2
+/* u32, optional: send a HOPREPORT at most this often, in ms.  Only a server which
+ * takes HOPREPORT sends it. */
+#define KIS_EXTERNAL_V3_KDS_CONFIGREQ_FIELD_REPORT_MS           3
 /* todo: spectrum */
 
 
@@ -571,6 +635,120 @@ typedef struct kismet_external_frame_v3 {
 #define KIS_EXTERNAL_V3_KDS_NEWSOURCE_FIELD_SOURCETYPE          2
 /* string */
 #define KIS_EXTERNAL_V3_KDS_NEWSOURCE_FIELD_UUID                3
+
+
+/* KIS_EXTERNAL_V3_KDS_TIMESYNCREQ
+ *
+ * Datasource -> KS
+ *
+ * One NTP-style exchange.  Sent only to a server which sent SYNC_EPOCH.  The
+ * datasource keeps the answer with the shortest round trip from each burst; an
+ * exchange delayed behind queued packets always has a longer one.
+ */
+/* u64, datasource monotonic clock at send, ns */
+#define KIS_EXTERNAL_V3_KDS_TIMESYNCREQ_FIELD_T1                1
+
+
+/* KIS_EXTERNAL_V3_KDS_TIMESYNCREPORT
+ *
+ * KS -> Datasource, answering a TIMESYNCREQ
+ */
+/* u64, T1 from the request */
+#define KIS_EXTERNAL_V3_KDS_TIMESYNCREPORT_FIELD_T1             1
+/* u64, server realtime clock when the request was handled, ns */
+#define KIS_EXTERNAL_V3_KDS_TIMESYNCREPORT_FIELD_RX             2
+/* u64, server realtime clock when the answer was sent, ns */
+#define KIS_EXTERNAL_V3_KDS_TIMESYNCREPORT_FIELD_TX             3
+
+
+/* KIS_EXTERNAL_V3_KDS_HOPREPORT
+ *
+ * Datasource -> KS
+ *
+ * Channel change timing since the last report, sent only to a server which sent
+ * CONFIGREQ_FIELD_REPORT_MS.  A band switch changes bands (2.4 to 5GHz, for
+ * instance); every other change is a channel switch.
+ */
+/* switch timing sub-block, channel switches */
+#define KIS_EXTERNAL_V3_KDS_HOPREPORT_FIELD_CHANSWITCH          1
+/* switch timing sub-block, band switches; absent if the source can't tell bands */
+#define KIS_EXTERNAL_V3_KDS_HOPREPORT_FIELD_BANDSWITCH          2
+/* u64, slots skipped because a switch ran late, total */
+#define KIS_EXTERNAL_V3_KDS_HOPREPORT_FIELD_MISSED              3
+/* u64, switches which failed, total */
+#define KIS_EXTERNAL_V3_KDS_HOPREPORT_FIELD_FAILED              4
+/* u8, KIS_EXTERNAL_V3_HOPSYNC_* */
+#define KIS_EXTERNAL_V3_KDS_HOPREPORT_FIELD_SYNC_STATE          5
+/* u32, sync error bound (half the best round trip), us */
+#define KIS_EXTERNAL_V3_KDS_HOPREPORT_FIELD_SYNC_ERR_US         6
+/* i64, server clock minus datasource realtime clock, us */
+#define KIS_EXTERNAL_V3_KDS_HOPREPORT_FIELD_SYNC_OFFSET_US      7
+/* i32, datasource clock drift against the server, parts per billion */
+#define KIS_EXTERNAL_V3_KDS_HOPREPORT_FIELD_SYNC_DRIFT_PPB      8
+
+/* Hop sync states */
+#define KIS_EXTERNAL_V3_HOPSYNC_OFF                             0
+/* hopping on the shared grid by the local clock, until a sync completes */
+#define KIS_EXTERNAL_V3_HOPSYNC_LOCAL                           1
+#define KIS_EXTERNAL_V3_HOPSYNC_SYNCED                          2
+
+/* Switch timing sub-block */
+/* u64, switches, total */
+#define KIS_EXTERNAL_V3_KDS_SUB_SWITCH_FIELD_TOTAL              1
+/* u32, switches since the last report */
+#define KIS_EXTERNAL_V3_KDS_SUB_SWITCH_FIELD_COUNT              2
+/* u32, us, over the switches since the last report */
+#define KIS_EXTERNAL_V3_KDS_SUB_SWITCH_FIELD_MEAN_US            3
+#define KIS_EXTERNAL_V3_KDS_SUB_SWITCH_FIELD_MIN_US             4
+#define KIS_EXTERNAL_V3_KDS_SUB_SWITCH_FIELD_MAX_US             5
+
+
+/* KIS_EXTERNAL_V3_KDS_ENVREPORT
+ *
+ * Datasource -> KS
+ *
+ * Current sensor readings of the datasource hardware, sent only to a server which
+ * sent OPENREQ_FIELD_ENV_REPORT_MS, and at most that often; put every reading in
+ * one report.  The server drops a report with a malformed field, or more than
+ * ENV_MAX_READINGS readings, and skips single readings with an invalid id, an
+ * unknown kind or an out of range value.
+ */
+/* array of sensor sub-blocks */
+#define KIS_EXTERNAL_V3_KDS_ENVREPORT_FIELD_SENSORS             1
+/* u64, optional, realtime clock of the readings */
+#define KIS_EXTERNAL_V3_KDS_ENVREPORT_FIELD_TS_S                2
+/* u32, optional */
+#define KIS_EXTERNAL_V3_KDS_ENVREPORT_FIELD_TS_US               3
+
+#define KIS_EXTERNAL_V3_ENV_MAX_READINGS                        16
+
+/* Sensor sub-block */
+/* string, 1-32 of [A-Za-z0-9_.-], not starting with '.'; unique per datasource */
+#define KIS_EXTERNAL_V3_KDS_SUB_ENV_FIELD_ID                    1
+/* u8, KIS_EXTERNAL_V3_ENV_KIND_* */
+#define KIS_EXTERNAL_V3_KDS_SUB_ENV_FIELD_KIND                  2
+/* float or double: thermal -100..400 C, fan 0..1000000 RPM, battery 0..100 % */
+#define KIS_EXTERNAL_V3_KDS_SUB_ENV_FIELD_VALUE                 3
+/* string, optional, what the sensor measures; at most 64 printable characters kept */
+#define KIS_EXTERNAL_V3_KDS_SUB_ENV_FIELD_LABEL                 4
+/* u8, optional, battery only, KIS_EXTERNAL_V3_ENV_BATT_* */
+#define KIS_EXTERNAL_V3_KDS_SUB_ENV_FIELD_BATT_STATE            5
+/* bool, optional, battery only: on external power; absent if unknown */
+#define KIS_EXTERNAL_V3_KDS_SUB_ENV_FIELD_EXT_POWER             6
+/* float, optional, battery only, volts, 0..100 */
+#define KIS_EXTERNAL_V3_KDS_SUB_ENV_FIELD_VOLTAGE               7
+/* u32, optional, battery only, seconds remaining, at most 30 days */
+#define KIS_EXTERNAL_V3_KDS_SUB_ENV_FIELD_REMAINING_S           8
+
+#define KIS_EXTERNAL_V3_ENV_KIND_THERMAL                        1
+#define KIS_EXTERNAL_V3_ENV_KIND_FAN                            2
+#define KIS_EXTERNAL_V3_ENV_KIND_BATTERY                        3
+
+#define KIS_EXTERNAL_V3_ENV_BATT_UNKNOWN                        0
+#define KIS_EXTERNAL_V3_ENV_BATT_CHARGING                       1
+#define KIS_EXTERNAL_V3_ENV_BATT_DISCHARGING                    2
+#define KIS_EXTERNAL_V3_ENV_BATT_FULL                           3
+#define KIS_EXTERNAL_V3_ENV_BATT_NOT_CHARGING                   4
 
 
 /* KIS_EXTERNAL_V3_EVT_REGISTER

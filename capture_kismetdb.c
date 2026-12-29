@@ -43,6 +43,8 @@
 
 #include "config.h"
 #include "capture_framework.h"
+#include "capture_kismetdb_gps.h"
+#include "freq_bounds.h"
 
 #include <sqlite3.h>
 
@@ -63,6 +65,43 @@ typedef struct {
     unsigned int pps_throttle;
 } local_pcap_t;
 
+/* Realtime replay delay between two records.  Timestamps come from the file, so a
+ * backwards, huge, or malformed jump is clamped instead of stalling the replay */
+static unsigned long replay_delay_usec(local_pcap_t *local_pcap, int64_t ts_sec, int64_t ts_usec) {
+    const int64_t max_delay = 10 * 1000000LL;
+    int64_t delay = 0;
+    int64_t last_usec = local_pcap->last_ts.tv_usec;
+
+    if (ts_usec < 0 || ts_usec > 999999)
+        ts_usec = 0;
+    if (last_usec < 0 || last_usec > 999999)
+        last_usec = 0;
+
+    if ((local_pcap->last_ts.tv_sec != 0 || local_pcap->last_ts.tv_usec != 0) &&
+            ts_sec >= (int64_t) local_pcap->last_ts.tv_sec) {
+        /* unsigned difference can't overflow */
+        uint64_t dsec = (uint64_t) ts_sec - (uint64_t) (int64_t) local_pcap->last_ts.tv_sec;
+
+        if (dsec > 10)
+            delay = max_delay;
+        else
+            delay = (int64_t) dsec * 1000000LL + (ts_usec - last_usec);
+    }
+
+    local_pcap->last_ts.tv_sec = ts_sec;
+    local_pcap->last_ts.tv_usec = ts_usec;
+
+    if (delay < 0)
+        return 0;
+    if (delay > max_delay)
+        return max_delay;
+
+    return (unsigned long) delay;
+}
+
+/* Skip oversized records; one near the outbound ringbuffer size would wait forever */
+#define KISMETDB_MAX_RECORD (1024 * 1024)
+
 /* Version callback */
 int sqlite_version_cb(void *ver, int argc, char **data, char **colnames) {
     if (argc != 1) {
@@ -70,7 +109,7 @@ int sqlite_version_cb(void *ver, int argc, char **data, char **colnames) {
         return 0;
     }
 
-    if (sscanf(data[0], "%u", (unsigned int *) ver) != 1) {
+    if (data[0] == NULL || sscanf(data[0], "%u", (unsigned int *) ver) != 1) {
         *((unsigned int *) ver) = 0;
     }
 
@@ -118,30 +157,39 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition
 
     dbname = strndup(placeholder, placeholder_len);
 
+    if (dbname == NULL)
+        return 0;
+
     if (stat(dbname, &sbuf) < 0) {
+        free(dbname);
         return 0;
     }
 
     if (!S_ISREG(sbuf.st_mode)) {
         snprintf(msg, STATUS_MAX, "Kismetdb '%s' is not a normal file", dbname);
+        free(dbname);
         return 0;
     }
 
     sql_r = sqlite3_open(dbname, &db);
     if (sql_r) {
         snprintf(msg, STATUS_MAX, "Unable to open kismetdb file: %s", sqlite3_errmsg(db));
+        sqlite3_close(db);
+        free(dbname);
         return 0;
     }
 
     sql_r = sqlite3_exec(db, kismet_version_sql, sqlite_version_cb, &dbversion, &sErrMsg);
+    sqlite3_free(sErrMsg);
     if (sql_r != SQLITE_OK || dbversion == 0) {
         snprintf(msg, STATUS_MAX, "Unable to find kismetdb version in database %s: %s", dbname, sqlite3_errmsg(db));
         sqlite3_close(db);
+        free(dbname);
         return 0;
     }
 
     if ((placeholder_len = cf_find_flag(&placeholder, "uuid", definition)) > 0) {
-        *uuid = strdup(placeholder);
+        *uuid = strndup(placeholder, placeholder_len);
     } else {
         /* Kluge a UUID out of the name */
         snprintf(errstr, 4096, "%08X-0000-0000-0000-0000%08X",
@@ -153,6 +201,7 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition
     }
 
     sqlite3_close(db);
+    free(dbname);
 
     return 1;
 }
@@ -231,7 +280,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     }
 
     if ((placeholder_len = cf_find_flag(&placeholder, "uuid", definition)) > 0) {
-        *uuid = strdup(placeholder);
+        *uuid = strndup(placeholder, placeholder_len);
     } else {
         /* Kluge a UUID out of the name */
         snprintf(errstr, 4096, "%08X-0000-0000-0000-0000%08X",
@@ -246,7 +295,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     snprintf(msg, STATUS_MAX, "Opened kismetdb '%s' for playback", dbname);
 
     if ((placeholder_len = cf_find_flag(&placeholder, "realtime", definition)) > 0) {
-        if (strncasecmp(placeholder, "true", placeholder_len) == 0) {
+        if (placeholder_len == 4 && strncasecmp(placeholder, "true", 4) == 0) {
             snprintf(errstr, 4096,
                     "kismetdb '%s' will replay in realtime", dbname);
             cf_send_message(caph, errstr, MSGFLAG_INFO);
@@ -267,7 +316,7 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
 void kismetdb_dispatch_packet_cb(u_char *user, long ts_sec, long ts_usec,
         unsigned int dlt, uint32_t original_len, uint32_t len, const u_char *data,
-        double lat, double lon, double alt, double speed, double heading) {
+        uint64_t freq_khz, double lat, double lon, double alt, double speed, double heading) {
 
     kis_capture_handler_t *caph = (kis_capture_handler_t *) user;
     local_pcap_t *local_pcap = (local_pcap_t *) caph->userdata;
@@ -275,8 +324,13 @@ void kismetdb_dispatch_packet_cb(u_char *user, long ts_sec, long ts_usec,
     unsigned long delay_usec = 0;
 
     struct cf_params_gps subgps;
+    struct cf_params_signal subsig;
 
     memset(&subgps, 0, sizeof(struct cf_params_gps));
+    memset(&subsig, 0, sizeof(struct cf_params_signal));
+
+    /* The logged frequency, so packets without their own radio header keep it */
+    subsig.freq_khz = freq_khz;
 
     /* If we're doing 'realtime' playback, delay accordingly based on the
      * previous packet.
@@ -285,26 +339,7 @@ void kismetdb_dispatch_packet_cb(u_char *user, long ts_sec, long ts_usec,
      * simulates blocking IO for capturing from hardware, too.
      */
     if (local_pcap->realtime) {
-        if (local_pcap->last_ts.tv_sec == 0 && local_pcap->last_ts.tv_usec == 0) {
-            delay_usec = 0;
-        } else {
-            /* Catch packets with inconsistent times */
-            if (ts_sec < local_pcap->last_ts.tv_sec) {
-                delay_usec = 0;
-            } else {
-                delay_usec = (ts_sec - local_pcap->last_ts.tv_sec) * 1000000L;
-            }
-
-            if (ts_usec < local_pcap->last_ts.tv_usec) {
-                delay_usec += (1000000L - local_pcap->last_ts.tv_usec) + ts_usec;
-            } else {
-                delay_usec += ts_usec - local_pcap->last_ts.tv_usec;
-            }
-
-        }
-
-        local_pcap->last_ts.tv_sec = ts_sec;
-        local_pcap->last_ts.tv_usec = ts_usec;
+        delay_usec = replay_delay_usec(local_pcap, ts_sec, ts_usec);
 
         if (delay_usec != 0) {
             usleep(delay_usec);
@@ -320,18 +355,7 @@ void kismetdb_dispatch_packet_cb(u_char *user, long ts_sec, long ts_usec,
     }
 
     /* Fill in the GPS */
-    subgps.lat = lat;
-    subgps.lon = lon;
-    subgps.alt = alt;
-    subgps.heading = heading;
-
-    if (lat == 0 || lon == 0) {
-        subgps.fix = 0;
-    } else if (alt != 0) {
-        subgps.fix = 3;
-    } else {
-        subgps.fix = 2;
-    }
+    kismetdb_row_gps(&subgps, lat, lon, alt, heading);
 
     subgps.ts_sec = ts_sec;
     subgps.ts_usec = ts_usec;
@@ -348,11 +372,12 @@ void kismetdb_dispatch_packet_cb(u_char *user, long ts_sec, long ts_usec,
      * data out in the main select() loop */
     while (1) {
         if ((ret = cf_send_data(caph, NULL, 0,
-                        NULL, &subgps,
+                        freq_khz != 0 ? &subsig : NULL, &subgps,
                         ts, dlt,
                         original_len, len, (uint8_t *) data)) < 0) {
             cf_send_error(caph, 0, "unable to send DATA frame");
             cf_handler_spindown(caph);
+            break;
         } else if (ret == 0) {
             /* Go into a wait for the write buffer to get flushed */
             // fprintf(stderr, "debug - pcapfile - dispatch_cb - no room in write buffer - waiting for it to have more space\n");
@@ -380,6 +405,8 @@ void kismetdb_dispatch_data_cb(u_char *user, long ts_sec, long ts_usec,
 
     struct cf_params_gps subgps;
 
+    memset(&subgps, 0, sizeof(struct cf_params_gps));
+
     /* If we're doing 'realtime' playback, delay accordingly based on the
      * previous packet.
      *
@@ -387,26 +414,7 @@ void kismetdb_dispatch_data_cb(u_char *user, long ts_sec, long ts_usec,
      * simulates blocking IO for capturing from hardware, too.
      */
     if (local_pcap->realtime) {
-        if (local_pcap->last_ts.tv_sec == 0 && local_pcap->last_ts.tv_usec == 0) {
-            delay_usec = 0;
-        } else {
-            /* Catch packets with inconsistent times */
-            if (ts_sec < local_pcap->last_ts.tv_sec) {
-                delay_usec = 0;
-            } else {
-                delay_usec = (ts_sec - local_pcap->last_ts.tv_sec) * 1000000L;
-            }
-
-            if (ts_usec < local_pcap->last_ts.tv_usec) {
-                delay_usec += (1000000L - local_pcap->last_ts.tv_usec) + ts_usec;
-            } else {
-                delay_usec += ts_usec - local_pcap->last_ts.tv_usec;
-            }
-
-        }
-
-        local_pcap->last_ts.tv_sec = ts_sec;
-        local_pcap->last_ts.tv_usec = ts_usec;
+        delay_usec = replay_delay_usec(local_pcap, ts_sec, ts_usec);
 
         if (delay_usec != 0) {
             usleep(delay_usec);
@@ -422,15 +430,7 @@ void kismetdb_dispatch_data_cb(u_char *user, long ts_sec, long ts_usec,
     }
 
     /* Fill in the GPS */
-    subgps.lat = lat;
-    subgps.lon = lon;
-    subgps.alt = alt;
-    subgps.heading = heading;
-
-    if (alt != 0)
-        subgps.fix = 3;
-    else
-        subgps.fix = 2;
+    kismetdb_row_gps(&subgps, lat, lon, alt, heading);
 
     subgps.ts_sec = ts_sec;
     subgps.ts_usec = ts_usec;
@@ -452,6 +452,7 @@ void kismetdb_dispatch_data_cb(u_char *user, long ts_sec, long ts_usec,
                         type, json)) < 0) {
             cf_send_error(caph, 0, "unable to send DATA frame");
             cf_handler_spindown(caph);
+            break;
         } else if (ret == 0) {
             /* Go into a wait for the write buffer to get flushed */
             // fprintf(stderr, "debug - pcapfile - dispatch_cb - no room in write buffer - waiting for it to have more space\n");
@@ -494,7 +495,7 @@ void capture_thread(kis_capture_handler_t *caph) {
     int packet_bytes;
     const char *col_type, *col_json;
     const void *packet_data;
-    uint64_t packet_frequency;
+    double packet_frequency;
     int dlt;
 
     /* Last data timestamp */
@@ -506,10 +507,12 @@ void capture_thread(kis_capture_handler_t *caph) {
 
     /* V4 didn't have speed, heading, etc, and used the normalized encoding */
     const char *basic_packet_sql_v4 =
-        "SELECT ts_sec, ts_usec, frequency, (lat / 100000.0), (lon / 100000.0), dlt, packet, packet_len FROM packets ORDER BY ts_sec, ts_usec";
+        "SELECT ts_sec, ts_usec, frequency, " KISMETDB_V4_COORD_SQL("lat") ", " KISMETDB_V4_COORD_SQL("lon") ", "
+        "dlt, packet, packet_len FROM packets ORDER BY ts_sec, ts_usec";
 
     const char *basic_data_sql_v4 =
-        "SELECT ts_sec, ts_usec, (lat / 100000.0), (lon / 100000.0), type, json FROM data ORDER BY ts_sec, ts_usec";
+        "SELECT ts_sec, ts_usec, " KISMETDB_V4_COORD_SQL("lat") ", " KISMETDB_V4_COORD_SQL("lon") ", "
+        "type, json FROM data ORDER BY ts_sec, ts_usec";
 
 
     /* V5 has full GPS, and in natural doubles */
@@ -610,10 +613,10 @@ void capture_thread(kis_capture_handler_t *caph) {
                 (packet_ts_sec == data_ts_sec && packet_ts_usec < data_ts_usec))) {
             colno = 2;
 
-            packet_frequency = sqlite3_column_int64(packet_stmt, colno++);
+            packet_frequency = sqlite3_column_double(packet_stmt, colno++);
 
-            lat = sqlite3_column_double(packet_stmt, colno++);
-            lon = sqlite3_column_double(packet_stmt, colno++);
+            lat = kismetdb_column_coord(packet_stmt, colno++);
+            lon = kismetdb_column_coord(packet_stmt, colno++);
 
             if (local_pcap->db_version >= 5) {
                 alt = sqlite3_column_double(packet_stmt, colno++);
@@ -645,17 +648,21 @@ void capture_thread(kis_capture_handler_t *caph) {
             if (packet_fulllen < packet_len)
                 packet_fulllen = packet_len;
 
-            if (packet_len > 0)
+            if (packet_len > 0 && packet_len <= KISMETDB_MAX_RECORD)
                 kismetdb_dispatch_packet_cb((u_char *) caph, packet_ts_sec, packet_ts_usec, dlt,
                         packet_fulllen, packet_len, (const u_char *) packet_data,
+                        /* a damaged or crafted log can hold any value here; the server's
+                         * range (freq_bounds.h), so the uint64 cast is defined */
+                        FREQ_BOUNDS_KHZ_VALID(packet_frequency) ?
+                            (uint64_t) packet_frequency : 0,
                         lat, lon, alt, speed, heading);
 
             packet_r = sqlite3_step(packet_stmt);
         } else {
             colno = 2;
 
-            lat = sqlite3_column_double(data_stmt, colno++);
-            lon = sqlite3_column_double(data_stmt, colno++);
+            lat = kismetdb_column_coord(data_stmt, colno++);
+            lon = kismetdb_column_coord(data_stmt, colno++);
 
             if (local_pcap->db_version >= 5) {
                 alt = sqlite3_column_double(data_stmt, colno++);
@@ -667,13 +674,15 @@ void capture_thread(kis_capture_handler_t *caph) {
             col_type = (const char *) sqlite3_column_text(data_stmt, colno++);
             col_json = (const char *) sqlite3_column_text(data_stmt, colno++);
 
-            if (col_type != NULL && col_json != NULL) {
+            if (col_type != NULL && col_json != NULL &&
+                    strlen(col_json) <= KISMETDB_MAX_RECORD) {
                 data_type = strdup(col_type);
                 data_json = strdup(col_json);
 
-                kismetdb_dispatch_data_cb((u_char *) caph, data_ts_sec, data_ts_usec,
-                        data_type, data_json,
-                        lat, lon, alt, speed, heading);
+                if (data_type != NULL && data_json != NULL)
+                    kismetdb_dispatch_data_cb((u_char *) caph, data_ts_sec, data_ts_usec,
+                            data_type, data_json,
+                            lat, lon, alt, speed, heading);
 
                 free(data_type);
                 free(data_json);
@@ -706,13 +715,6 @@ int main(int argc, char *argv[]) {
         .last_ts.tv_usec = 0,
         .pps_throttle = 0,
     };
-
-#if 0
-    /* Remap stderr so we can log debugging to a file */
-    FILE *sterr;
-    sterr = fopen("/tmp/capture_pcapfile.stderr", "a");
-    dup2(fileno(sterr), STDERR_FILENO);
-#endif
 
     /* fprintf(stderr, "CAPTURE_PCAPFILE launched on pid %d\n", getpid()); */
 

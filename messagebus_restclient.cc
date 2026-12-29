@@ -21,7 +21,11 @@
 #include "messagebus.h"
 #include "messagebus_restclient.h"
 
+#include <cctype>
+
+#include "censor.h"
 #include "json_adapter.h"
+#include "macaddr.h"
 
 rest_message_client::rest_message_client() :
     lifetime_global() {
@@ -57,44 +61,111 @@ rest_message_client::rest_message_client() :
 
     auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
 
-    httpd->register_route("/messagebus/last-time/:timestamp/messages", {"GET", "POST"}, httpd->RO_ROLE, {},
-            std::make_shared<kis_net_web_tracked_endpoint>(
-                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
-                    auto ts_k = con->uri_params().find(":timestamp");
-                    auto ts = string_to_n<long>(ts_k->second);
-                    // Messages are stamped with last_tv_sec (messagebus.h), as devices are
-                    const auto now = (long) Globalreg::globalreg->last_tv_sec;
+    // The message endpoints, and marked versions under /messagebus/marked/ whose records add
+    // kismet.messagebus.message_marked for the web UI's censoring
+    for (const auto marked : {false, true}) {
+        const std::string pfx = marked ? "/messagebus/marked" : "/messagebus";
 
-                    // Negative timestamps are relative to now, as in /devices/last-time
-                    if (ts < 0)
-                        ts = now + ts;
+        httpd->register_route(pfx + "/last-time/:timestamp/messages", {"GET", "POST"}, httpd->RO_ROLE, {},
+                std::make_shared<kis_net_web_tracked_endpoint>(
+                    [this, marked](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                        auto ts_k = con->uri_params().find(":timestamp");
+                        auto ts = string_to_n<long>(ts_k->second);
+                        // Messages are stamped with last_tv_sec (messagebus.h), as devices are
+                        const auto now = (long) Globalreg::globalreg->last_tv_sec;
 
-                    kis_lock_guard<kis_mutex> lk(msg_mutex, "/messagebus/last-time/messages");
-                    auto wrapper = std::make_shared<tracker_element_map>();
-                    auto msgvec = std::make_shared<tracker_element_vector>(message_vec_id);
+                        // Negative timestamps are relative to now, as in /devices/last-time
+                        if (ts < 0)
+                            ts = now + ts;
 
-                    wrapper->insert(msgvec);
-                    wrapper->insert(std::make_shared<tracker_element_uint64>(message_timestamp_id, time(0)));
+                        kis_lock_guard<kis_mutex> lk(msg_mutex, "/messagebus/last-time/messages");
+                        auto wrapper = std::make_shared<tracker_element_map>();
+                        auto msgvec = std::make_shared<tracker_element_vector>(message_vec_id);
 
-                    for (auto i : message_list) 
-                        if (ts < i->get_timestamp()) 
-                            msgvec->push_back(i);
+                        wrapper->insert(msgvec);
+                        wrapper->insert(std::make_shared<tracker_element_uint64>(message_timestamp_id, time(0)));
 
-                    return wrapper;
+                        for (auto i : message_list) 
+                            if (ts < i->get_timestamp()) 
+                                msgvec->push_back(marked ? i->marked_view() : i);
+
+                        return wrapper;
+                    }));
+
+        httpd->register_route(pfx + "/all_messages", {"GET", "POST"}, httpd->RO_ROLE, {},
+                std::make_shared<kis_net_web_tracked_endpoint>(
+                    [this, marked](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                        kis_lock_guard<kis_mutex> lk(msg_mutex, "/messagebus/all_messages");
+
+                        auto ret = std::make_shared<tracker_element_vector>();
+                        for (auto i : message_list) 
+                            ret->push_back(marked ? i->marked_view() : i);
+
+                        return ret;
+                    }));
+    }
+
+    // Post a message from an API client, such as a helper reporting what it decided, to
+    // the message console.  The source and level are allowlisted and the text capped, so
+    // a client can't forge another component's messages, raise a fatal, or flood the
+    // console with oversized records; a MAC is checked and marked for censoring.
+    httpd->register_route("/messagebus/post", {"POST"}, httpd->LOGON_ROLE, {"cmd"},
+            std::make_shared<kis_net_web_function_endpoint>(
+                [](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                    const auto& j = con->json();
+
+                    auto text_param = [&j](const char *k) -> std::string {
+                        auto i = j.find(k);
+                        if (i == j.end() || i->is_null())
+                            return "";
+                        if (!i->is_string())
+                            throw std::runtime_error(fmt::format("{} must be a string", k));
+                        return i->get<std::string>();
+                    };
+
+                    auto msg = text_param("msg");
+                    auto source = text_param("source");
+                    auto level = text_param("level");
+                    auto mac = text_param("mac");
+
+                    if (msg.empty() || msg.size() > max_post_len)
+                        throw std::runtime_error(fmt::format("msg must be 1 to {} bytes", max_post_len));
+                    for (unsigned char c : msg)
+                        if (c < 0x20 || c == 0x7f)
+                            throw std::runtime_error("msg must not contain control characters");
+
+                    if (source.empty() || source.size() > max_source_len)
+                        throw std::runtime_error(fmt::format("source must be 1 to {} characters", max_source_len));
+                    for (unsigned char c : source)
+                        if (!std::isalnum(c) && c != '-' && c != '_' && c != '.')
+                            throw std::runtime_error("source may only contain letters, digits, '-', '_' and '.'");
+
+                    int flags = MSGFLAG_INFO;
+                    if (level == "error")
+                        flags = MSGFLAG_ERROR;
+                    else if (level == "alert")
+                        flags = MSGFLAG_ALERT;
+                    else if (!level.empty() && level != "info")
+                        throw std::runtime_error("level must be info, error or alert");
+
+                    if (mac.empty()) {
+                        Globalreg::globalreg->messagebus->inject_message(
+                                censor::format("{}: {}", source, msg), flags);
+                    } else {
+                        // Only a plain colon form; mac_addr also takes masks and short forms
+                        bool ok = mac.size() == 17;
+                        for (size_t i = 0; ok && i < mac.size(); i++)
+                            ok = (i % 3 == 2) ? mac[i] == ':' : std::isxdigit(static_cast<unsigned char>(mac[i])) != 0;
+                        mac_addr m{mac};
+                        if (!ok || m.error())
+                            throw std::runtime_error("invalid mac");
+                        Globalreg::globalreg->messagebus->inject_message(
+                                censor::format("{}: {} ({})", source, msg, m), flags);
+                    }
+
+                    std::ostream os(&con->response_stream());
+                    os << "Message posted\n";
                 }));
-
-    httpd->register_route("/messagebus/all_messages", {"GET", "POST"}, httpd->RO_ROLE, {},
-            std::make_shared<kis_net_web_tracked_endpoint>(
-                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
-                    kis_lock_guard<kis_mutex> lk(msg_mutex, "/messagebus/all_messages");
-
-                    auto ret = std::make_shared<tracker_element_vector>();
-                    for (auto i : message_list) 
-                        ret->push_back(i);
-
-                    return ret;
-                }));
-
 }
 
 rest_message_client::~rest_message_client() {

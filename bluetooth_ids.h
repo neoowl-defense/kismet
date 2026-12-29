@@ -33,6 +33,8 @@
 #include "globalregistry.h"
 #include "trackedelement.h"
 
+class kis_net_beast_httpd_connection;
+
 // Sorted id to name records loaded once from a gzipped 'XXXX<tab>Name' file; immutable
 // after loading, so it can be searched without a lock
 class kis_bt_id_table {
@@ -82,6 +84,9 @@ public:
     bool is_unknown_oid(std::shared_ptr<tracker_element_string> in_oid);
 
 protected:
+    // Names of the known UUIDs in the request's 'uuids' list
+    std::shared_ptr<tracker_element> uuid_names_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con);
+
     kis_bt_id_table oid_table;
 
     // Protects oid_map, which holds config file records and known OIDs already looked up
@@ -116,6 +121,9 @@ public:
 
     std::shared_ptr<tracker_element_string> lookup_manuf(uint32_t in_manuf);
 
+    // The company name as a device's base manufacturer, or nullptr if unknown
+    std::shared_ptr<tracker_element_string> lookup_device_manuf(uint32_t in_manuf);
+
     struct manuf_data {
         uint32_t id;
         std::shared_ptr<tracker_element_string> manuf;
@@ -130,10 +138,11 @@ protected:
     kis_mutex mutex;
 
     std::unordered_map<uint32_t, manuf_data> manuf_map;
+    std::unordered_map<uint32_t, std::shared_ptr<tracker_element_string>> device_manuf_map;
 
     gzFile zmfile = nullptr;
 
-    int manuf_id;
+    int manuf_id, device_manuf_id;
     std::shared_ptr<tracker_element_string> unknown_manuf;
 };
 

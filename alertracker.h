@@ -23,12 +23,16 @@
 
 #include <stdio.h>
 #include <time.h>
+#include <array>
 #include <list>
+#include <optional>
 #include <map>
 #include <vector>
 #include <algorithm>
 #include <string>
 
+#include "alert_config.h"
+#include "censor.h"
 #include "eventbus.h"
 #include "globalregistry.h"
 #include "kis_gps.h"
@@ -90,6 +94,8 @@ public:
     kis_alert_info() {
         tm.tv_sec = 0;
         tm.tv_usec = 0;
+        packet_tm.tv_sec = 0;
+        packet_tm.tv_usec = 0;
         channel = "0";
 
 		gps.reset();
@@ -104,12 +110,16 @@ public:
     unsigned int severity;
     int phy;
     struct timeval tm;
+    // Capture time of the packet that raised it, zero without one
+    struct timeval packet_tm;
     mac_addr bssid;
     mac_addr source;
     mac_addr dest;
     mac_addr other;
     std::string channel;
     std::string text;
+    // The text with identifying parts marked (censor.h), when it has any
+    std::string text_marked;
 
 	kis_gps_packinfo gps;
 };
@@ -121,7 +131,16 @@ public:
     std::vector<std::shared_ptr<kis_alert_info>> alert_vec;
 };
 
-class tracked_alert : public tracker_component {
+// Alert headers a packet won't raise while attached, such as alerts already raised for the
+// AP of a frame which also describes the other BSSs it hosts
+class kis_alert_suppress_component : public packet_component {
+public:
+    kis_alert_suppress_component() { }
+
+    std::vector<std::string> headers;
+};
+
+class tracked_alert : public tracker_component, public censor::marked_view_source {
 public:
     tracked_alert() :
         tracker_component() {
@@ -164,6 +183,7 @@ public:
             __ImportField(severity, p);
             __ImportField(phy, p);
             __ImportField(timestamp, p);
+            __ImportField(packet_timestamp, p);
             __ImportField(transmitter_mac, p);
             __ImportField(source_mac, p);
             __ImportField(dest_mac, p);
@@ -172,6 +192,7 @@ public:
             __ImportField(frequency, p);
             __ImportField(location, p);
             __ImportField(hash, p);
+            __ImportId(text_marked_id, p);
 
             reserve_fields(nullptr);
         }
@@ -197,6 +218,7 @@ public:
 
     __Proxy(phy, uint32_t, uint32_t, uint32_t, phy);
     __Proxy(timestamp, double, double, double, timestamp);
+    __Proxy(packet_timestamp, double, double, double, packet_timestamp);
 
     __Proxy(transmitter_mac, mac_addr, mac_addr, mac_addr, transmitter_mac);
     __Proxy(source_mac, mac_addr, mac_addr, mac_addr, source_mac);
@@ -207,6 +229,17 @@ public:
     __Proxy(frequency, double, double, double, frequency);
 
     __Proxy(text, std::string, std::string, std::string, text);
+    __ProxyDynamic(text_marked, std::string, std::string, std::string, text_marked, text_marked_id);
+
+    // The alert with the marked text added, for the marked endpoints; shares this record's
+    // fields, which don't change once the alert is raised
+    virtual std::shared_ptr<tracker_element> marked_view() override {
+        // Non-owning: the fields are only read while the view is built
+        auto r = std::make_shared<tracked_alert>(get_id(),
+                std::shared_ptr<tracker_element_map>(std::shared_ptr<tracker_element_map>{}, this));
+        r->set_text_marked(marked.empty() ? get_text() : marked);
+        return r;
+    }
 
     __ProxyTrackable(location, kis_tracked_location_triplet, location);
 
@@ -221,12 +254,14 @@ public:
         set_severity(info->severity);
         set_phy(info->phy);
         set_timestamp(ts_to_double(info->tm));
+        set_packet_timestamp(ts_to_double(info->packet_tm));
         set_transmitter_mac(info->bssid);
         set_source_mac(info->source);
         set_dest_mac(info->dest);
         set_other_mac(info->other);
         set_channel(info->channel);
         set_text(info->text);
+        marked = info->text_marked;
 
         // calculate hash from some attributes that should be, in total, unique
         set_hash(adler32_checksum(fmt::format("{} {} {} {} {} {} {} {} {}",
@@ -280,6 +315,9 @@ protected:
 
         register_field("kismet.alert.phy_id", "ID of phy generating alert", &phy);
         register_field("kismet.alert.timestamp", "Timestamp (sec.ms)", &timestamp);
+        register_field("kismet.alert.packet_timestamp",
+                "Capture time of the packet which raised the alert (sec.us), 0 without one",
+                &packet_timestamp);
         register_field("kismet.alert.transmitter_mac", "Transmitter MAC address", &transmitter_mac);
         register_field("kismet.alert.source_mac", "Source MAC address", &source_mac);
         register_field("kismet.alert.dest_mac", "Destination MAC address", &dest_mac);
@@ -287,6 +325,9 @@ protected:
         register_field("kismet.alert.channel", "Phy-specific channel", &channel);
         register_field("kismet.alert.frequency", "Frequency (khz)", &frequency);
         register_field("kismet.alert.text", "Alert text", &text);
+        text_marked_id =
+            register_dynamic_field("kismet.alert.text_marked",
+                    "Alert text with identifying text marked, for censoring", &text_marked);
         register_field("kismet.alert.location", "location", &location);
     }
 
@@ -297,6 +338,7 @@ protected:
     std::shared_ptr<tracker_element_uint32> hash;
     std::shared_ptr<tracker_element_uint32> phy;
     std::shared_ptr<tracker_element_double> timestamp;
+    std::shared_ptr<tracker_element_double> packet_timestamp;
     std::shared_ptr<tracker_element_mac_addr> transmitter_mac;
     std::shared_ptr<tracker_element_mac_addr> source_mac;
     std::shared_ptr<tracker_element_mac_addr> dest_mac;
@@ -305,16 +347,13 @@ protected:
     std::shared_ptr<tracker_element_double> frequency;
     std::shared_ptr<tracker_element_string> text;
     std::shared_ptr<kis_tracked_location_triplet> location;
+
+    std::shared_ptr<tracker_element_string> text_marked;
+    uint16_t text_marked_id;
+
+    std::string marked;
 };
 
-
-static const int alert_time_unit_conv[] = {
-    1, 60, 3600, 86400
-};
-
-enum alert_time_unit {
-    sat_second, sat_minute, sat_hour, sat_day
-};
 
 class tracked_alert_definition : public tracker_component {
 public:
@@ -477,6 +516,8 @@ private:
 public:
     virtual ~alert_tracker();
 
+    int get_alert_backlog() const { return num_backlog; }
+
     virtual void trigger_deferred_startup() override;
 
     // Register an alert and get an alert reference number back.
@@ -487,23 +528,35 @@ public:
     // Find a reference from a name
     int fetch_alert_ref(std::string in_header);
 
+    int get_pack_comp_alert_suppress() const {
+        return pack_comp_alert_suppress;
+    }
+
     // Will an alert succeed?
     int potential_alert(int in_ref);
 
-    // Raise an alert ...
+    // Raise an alert; text from censor::format keeps its marked spans, a plain string has
+    // marker bytes escaped
     int raise_alert(int in_ref, std::shared_ptr<kis_packet> in_pack,
                    mac_addr bssid, mac_addr source, mac_addr dest, mac_addr other,
-                   const std::string& in_channel, const std::string& in_text);
+                   const std::string& in_channel, const censor::marked_string& in_text);
 
     int raise_alert(int in_ref, kis_packet* in_pack,
                    mac_addr bssid, mac_addr source, mac_addr dest, mac_addr other,
-                   const std::string& in_channel, const std::string& in_text);
+                   const std::string& in_channel, const censor::marked_string& in_text);
+
+    // The same at another severity than the alert's own, for a weaker form of what it reports
+    int raise_alert(int in_ref, kis_packet* in_pack,
+                   mac_addr bssid, mac_addr source, mac_addr dest, mac_addr other,
+                   const std::string& in_channel, const censor::marked_string& in_text,
+                   kis_alert_severity in_severity);
 
     // Raise a one-shot communications alert
     int raise_one_shot(const std::string& in_header, const std::string& in_class,
-            kis_alert_severity in_severity, const std::string& in_text, int in_phy);
+            kis_alert_severity in_severity, const censor::marked_string& in_text, int in_phy);
 
-    // parse an alert config string
+    // Parse a NAME,limit,burst alert rate string (parse_alert_rate_line); 1, or -1 when it doesn't
+    // parse.  Sends no messages.
     int parse_alert_str(std::string alert_str, std::string *ret_name,
             alert_time_unit *ret_limit_unit, int *ret_limit_rate,
             alert_time_unit *ret_limit_burst, int *ret_burst_rate);
@@ -525,6 +578,17 @@ public:
     // Find an activated alert
     int find_activated_alert(std::string in_header);
 
+    // What a packet download needs from a backlog alert, copied out under the alert lock
+    struct alert_packet_ref {
+        double timestamp = 0;
+        double packet_timestamp = 0;
+        // transmitter, source, dest, other
+        std::array<mac_addr, 4> macs;
+    };
+
+    // The first backlog alert with this kismet.alert.hash, as /alerts/by-id finds it
+    std::optional<alert_packet_ref> find_alert_packet_ref(uint32_t in_hash);
+
     static std::string alert_event() {
         return "ALERT";
     }
@@ -542,10 +606,13 @@ protected:
     // Check and age times
     int check_times(shared_alert_def arec);
 
-    // Parse a foo/bar rate/unit option
-    int parse_rate_unit(std::string in_ru, alert_time_unit *ret_unit, int *ret_rate);
+    int raise_alert_at(int in_ref, kis_packet* in_pack,
+            mac_addr bssid, mac_addr source, mac_addr dest, mac_addr other,
+            const std::string& in_channel, const censor::marked_string& in_text,
+            std::optional<kis_alert_severity> in_severity);
 
     int pack_comp_alert;
+    int pack_comp_alert_suppress;
     int alert_ref_kismet;
 
     int next_alert_id;
@@ -562,8 +629,11 @@ protected:
     // Backlog of alerts to be sent
     std::shared_ptr<tracker_element_vector> alert_backlog_vec;
 
+    // The caller holds alert_mutex: the by-id endpoints run under it already
+    std::shared_ptr<tracked_alert> find_backlog_alert(uint32_t in_hash);
+
     // Alert configs we read before we know the alerts themselves
-    std::map<std::string, alert_conf_rec *> alert_conf_map;
+    std::map<std::string, std::unique_ptr<alert_conf_rec>> alert_conf_map;
 
 #ifdef PRELUDE
     // Prelude client
@@ -572,15 +642,14 @@ protected:
     bool prelude_alerts;
 #endif
 
-    // Do we log alerts to the kismet database?
-    bool log_alerts;
-
     void define_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con);
     void raise_alert_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con);
 
-    std::shared_ptr<tracker_element> last_alerts_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con, bool wrap);
+    // The marked versions return each alert's marked view
+    std::shared_ptr<tracker_element> last_alerts_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con,
+            bool wrap, bool marked);
 
-    void alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con);
+    void alert_dt_endpoint(std::shared_ptr<kis_net_beast_httpd_connection> con, bool marked);
 };
 
 #endif

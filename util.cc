@@ -23,22 +23,20 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <math.h>
+#include <cmath>
 #include <string.h>
 
 #include <algorithm>
 #include <cctype>
+#include <memory>
 #include <string>
 
-#ifdef HAVE_LIBPCRE1
-#include <pcre.h>
-#endif
-
-#ifdef HAVE_LIBPCRE2
-#define PCRE2_CODE_UNIT_WIDTH 8
-#include <pcre2.h>
-#endif
+#include "kis_l3_parse.h"
 
 #ifdef HAVE_LIBUTIL_H
 # include <libutil.h>
@@ -203,32 +201,89 @@ std::string munge_to_printable(const char *in_data, unsigned int max, int nullte
 
 #endif
 
+// Length of the well-formed UTF-8 sequence at s[i] (i < len), or 0 if there isn't one.
+// Well-formed as RFC 3629 section 4 defines it: no overlong forms, no UTF-16 surrogates
+// (U+D800-DFFF), nothing above U+10FFFF.  is_valid_utf8 runs on every SSID: forced inline
+// and indexed rather than given s + i, so its ASCII loop stays as tight as before the split
+static __attribute__((always_inline)) inline size_t utf8_sequence_len(const unsigned char *s, size_t i,
+        size_t len) {
+    const unsigned char c = s[i];
+
+    if (c < 0x80)
+        return 1;
+
+    // Continuation bytes after the lead, and the range the first of them must be in
+    size_t n;
+    unsigned char lo = 0x80, hi = 0xBF;
+
+    if (c >= 0xC2 && c <= 0xDF) {
+        n = 1;
+    } else if (c == 0xE0) {
+        n = 2;
+        lo = 0xA0;
+    } else if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) {
+        n = 2;
+    } else if (c == 0xED) {
+        n = 2;
+        hi = 0x9F;
+    } else if (c == 0xF0) {
+        n = 3;
+        lo = 0x90;
+    } else if (c >= 0xF1 && c <= 0xF3) {
+        n = 3;
+    } else if (c == 0xF4) {
+        n = 3;
+        hi = 0x8F;
+    } else {
+        return 0;
+    }
+
+    if (len - i - 1 < n)
+        return 0;
+
+    if (s[i + 1] < lo || s[i + 1] > hi)
+        return 0;
+
+    for (size_t k = 2; k <= n; k++) {
+        if ((s[i + k] & 0xC0) != 0x80)
+            return 0;
+    }
+
+    return n + 1;
+}
+
+// Code point of a sequence utf8_sequence_len accepted
+static uint32_t utf8_code_point(const unsigned char *s, size_t len) {
+    switch (len) {
+        case 1:
+            return s[0];
+        case 2:
+            return ((s[0] & 0x1Fu) << 6) | (s[1] & 0x3Fu);
+        case 3:
+            return ((s[0] & 0x0Fu) << 12) | ((s[1] & 0x3Fu) << 6) | (s[2] & 0x3Fu);
+        default:
+            return ((s[0] & 0x07u) << 18) | ((s[1] & 0x3Fu) << 12) | ((s[2] & 0x3Fu) << 6) | (s[3] & 0x3Fu);
+    }
+}
+
+// C0 controls, and what hides or reorders text on screen (DEL, C1, bidi and zero-width marks...)
+static bool unprintable_code_point(uint32_t cp) {
+    return cp < 0x20 || kis_l3::hidden_codepoint(cp);
+}
+
 bool is_valid_utf8(const char *subject, size_t length) {
-    int i, ix, nb, j;
+    const auto *s = reinterpret_cast<const unsigned char *>(subject);
 
-    for (i = 0, ix = length; i < ix; i++) {
-        auto c = (unsigned char) subject[i];
+    for (size_t i = 0; i < length; ) {
+        if (s[i] < 0x80) {
+            i++;
+            continue;
+        }
 
-        if (0x00 <= c && c <= 0x7f) {
-            nb = 0;
-        } else if ((c & 0xE0) == 0xC0) {
-            nb = 1;
-        } else if ( c==0xed && i < (ix - 1) && 
-                ((unsigned char) subject[i+1] & 0xa0) == 0xa0) {
-            return false; 
-        } else if ((c & 0xF0) == 0xE0) {
-            nb = 2;
-        } else if ((c & 0xF8) == 0xF0) {
-            nb = 3; 
-        } else {
+        const auto n = utf8_sequence_len(s, i, length);
+        if (n == 0)
             return false;
-        }
-
-        for (j = 0; j < nb && i < ix; j++) { 
-            if ((++i == ix) || (((unsigned char) subject[i] & 0xC0) != 0x80)) {
-                return false;
-            }
-        }
+        i += n;
     }
 
     return true;
@@ -236,6 +291,24 @@ bool is_valid_utf8(const char *subject, size_t length) {
 
 bool is_valid_utf8(const std::string& subject) {
     return is_valid_utf8(subject.data(), subject.size());
+}
+
+bool is_printable_utf8(std::string_view subject) {
+    const auto *s = reinterpret_cast<const unsigned char *>(subject.data());
+
+    for (size_t i = 0; i < subject.size(); ) {
+        if (s[i] >= 0x20 && s[i] < 0x7F) {
+            i++;
+            continue;
+        }
+
+        const auto n = utf8_sequence_len(s, i, subject.size());
+        if (n == 0 || unprintable_code_point(utf8_code_point(s + i, n)))
+            return false;
+        i += n;
+    }
+
+    return true;
 }
 
 
@@ -404,44 +477,110 @@ std::string munge_to_printable(const std::string& s) noexcept {
     return munge_to_printable(s.data(), s.length());
 }
 
+std::string_view ipv4_text(uint32_t addr, std::array<char, 16>& buf) {
+    // Four octets of at most 3 digits and 3 dots fit in 15
+    size_t p = 0;
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        const unsigned int o = (addr >> shift) & 0xFF;
+
+        if (o >= 100)
+            buf[p++] = static_cast<char>('0' + o / 100);
+        if (o >= 10)
+            buf[p++] = static_cast<char>('0' + (o / 10) % 10);
+        buf[p++] = static_cast<char>('0' + o % 10);
+
+        if (shift != 0)
+            buf[p++] = '.';
+    }
+
+    return std::string_view(buf.data(), p);
+}
+
+std::string munge_to_display(std::string_view in_str, size_t max_len) {
+    size_t len = in_str.length();
+    const bool cut = len > max_len;
+
+    // s[len] exists while len < length; back up over up to 3 continuation bytes so the cut
+    // lands before the lead byte of a split character
+    if (cut) {
+        len = max_len;
+        for (unsigned int back = 0; back < 3 && len > 0 &&
+                (static_cast<unsigned char>(in_str[len]) & 0xC0) == 0x80; back++)
+            len--;
+    }
+
+    constexpr char hex_upper[] = "0123456789ABCDEF";
+    constexpr char hex_lower[] = "0123456789abcdef";
+
+    const auto *s = reinterpret_cast<const unsigned char *>(in_str.data());
+    std::string r;
+    r.reserve(len + (cut ? 3 : 0));
+
+    for (size_t i = 0; i < len; ) {
+        if (s[i] >= 0x20 && s[i] < 0x7F) {
+            r.push_back(in_str[i]);
+            i++;
+            continue;
+        }
+
+        const auto n = utf8_sequence_len(s, i, len);
+
+        if (n == 0) {
+            r += "\\x";
+            r.push_back(hex_upper[s[i] >> 4]);
+            r.push_back(hex_upper[s[i] & 0x0F]);
+            i++;
+            continue;
+        }
+
+        const auto cp = utf8_code_point(s + i, n);
+
+        if (unprintable_code_point(cp)) {
+            const int digits = cp > 0xFFFF ? 8 : 4;
+            r += cp > 0xFFFF ? "\\U" : "\\u";
+            for (int sh = (digits - 1) * 4; sh >= 0; sh -= 4)
+                r.push_back(hex_lower[(cp >> sh) & 0xF]);
+        } else {
+            r.append(in_str.data() + i, n);
+        }
+
+        i += n;
+    }
+
+    if (cut)
+        r += "...";
+
+    return r;
+}
+
 
 std::string str_lower(const std::string& in_str) {
     std::string retstr(in_str);
-    std::transform(retstr.begin(), retstr.end(), retstr.begin(), (int(*)(int)) std::tolower);
+    std::transform(retstr.begin(), retstr.end(), retstr.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return retstr;
 }
 
 std::string str_upper(const std::string& in_str) {
     std::string retstr(in_str);
-    std::transform(retstr.begin(), retstr.end(), retstr.begin(), (int(*)(int)) std::toupper);
+    std::transform(retstr.begin(), retstr.end(), retstr.begin(),
+            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     return retstr;
 }
 
+// Trailing \r too, so CRLF files read as LF ones; a line of only whitespace strips to ""
 std::string str_strip(const std::string& in_str) {
-    std::string temp;
-    unsigned int start, end;
-
-    start = 0;
-    end = in_str.length();
-
-    if (in_str[0] == '\n')
+    if (in_str.empty() || in_str[0] == '\n')
         return "";
 
-    for (unsigned int x = 0; x < in_str.length(); x++) {
-        if (in_str[x] != ' ' && in_str[x] != '\t') {
-            start = x;
-            break;
-        }
-    }
-    for (unsigned int x = in_str.length(); x > 1; ) {
-        x--;
-        if (in_str[x] != ' ' && in_str[x] != '\t' && in_str[x] != '\n') {
-            end = x;
-            break;
-        }
-    }
+    const auto start = in_str.find_first_not_of(" \t");
+    const auto end = in_str.find_last_not_of(" \t\r\n");
 
-    return in_str.substr(start, end-start+1);
+    if (start == std::string::npos || end == std::string::npos || end < start)
+        return "";
+
+    return in_str.substr(start, end - start + 1);
 }
 
 std::string uint8_to_hex_str(uint8_t *in_buf, int in_buflen) {
@@ -469,10 +608,10 @@ std::string uint8_to_hex_str(uint8_t *in_buf, int in_buflen) {
 }
 
 int x_to_i(char x) {
-    if (isxdigit(x)) {
+    if (isxdigit(static_cast<unsigned char>(x))) {
         if (x <= '9')
             return x - '0';
-        return toupper(x) - 'A' + 10;
+        return toupper(static_cast<unsigned char>(x)) - 'A' + 10;
     }
 
     return -1;
@@ -488,6 +627,9 @@ int hex_to_uchar(unsigned char *in_hex, unsigned char *in_chr) {
 
         if (in_hex[strpos] == ':')
             strpos++;
+
+        if (strpos >= WEPKEYSTR_MAX || in_hex[strpos] == 0)
+            break;
 
         // Assume we're going to eat the pair here
         if (isxdigit(in_hex[strpos])) {
@@ -624,51 +766,50 @@ std::vector<std::string_view> base_sv_tokenize(const std::string_view& in_str,
 
     std::vector<std::string_view> ret;
 
-    size_t begin = 0;
-    size_t end = 0;
-    size_t next = 0;
-
     if (in_str.length() == 0)
         return ret;
 
-    while (begin < in_str.length() && begin != std::string_view::npos) {
-        if (in_quote.length() != 0 && in_str.find(in_quote, begin) == begin) {
+    if (in_split.length() == 0) {
+        ret.push_back(in_str);
+        return ret;
+    }
+
+    // Every pass returns, throws, or moves begin past a separator, so begin stays
+    // <= in_str.length(); a separator at the very end yields a final empty field
+    size_t begin = 0;
+
+    while (true) {
+        if (in_quote.length() != 0 && in_str.compare(begin, in_quote.length(), in_quote) == 0) {
             begin += in_quote.length();
 
-            if ((end = in_str.find(in_quote, begin)) == std::string_view::npos) {
+            const auto close = in_str.find(in_quote, begin);
+            if (close == std::string_view::npos) {
                 throw std::runtime_error("invalid string missing end delimiter");
             }
 
-            end += in_quote.length();
+            ret.push_back(in_str.substr(begin, close - begin));
 
-            printf("quoted block between %lu:%lu\n", begin, end);
-
-            if (end >= in_str.length()) {
-                ret.push_back(in_str.substr(begin, end - begin - 1));
+            const auto after = close + in_quote.length();
+            if (after == in_str.length())
                 return ret;
-            }
 
-            if ((next = in_str.find(in_split, end)) != end) {
+            if (in_str.compare(after, in_split.length(), in_split) != 0) {
                 throw std::runtime_error("invalid string, separated block not delimited");
             }
 
-            ret.push_back(in_str.substr(begin, end - begin - 1));
-
-            begin = next + in_split.length();
+            begin = after + in_split.length();
             continue;
         }
 
-        if ((end = in_str.find(in_split, end)) == std::string_view::npos) {
-            ret.push_back(in_str.substr(begin, end));
+        const auto end = in_str.find(in_split, begin);
+        if (end == std::string_view::npos) {
+            ret.push_back(in_str.substr(begin));
             return ret;
         }
 
-        end += in_split.length();
-        ret.push_back(in_str.substr(begin, end - begin - 1));
-        begin = end;
+        ret.push_back(in_str.substr(begin, end - begin));
+        begin = end + in_split.length();
     }
-
-    return ret;
 }
 
 std::vector<std::string_view> quote_sv_tokenize(const std::string_view& in_str,
@@ -682,7 +823,12 @@ std::string fetch_opt(const std::string& in_key, std::vector<opt_pair> *in_vec,
     if (in_vec == nullptr)
         return dvalue;
 
-    for (auto x : *in_vec) {
+    return fetch_opt(in_key, *in_vec, dvalue);
+}
+
+std::string fetch_opt(const std::string& in_key, const std::vector<opt_pair>& in_vec,
+        const std::string& dvalue) {
+    for (const auto& x : in_vec) {
         if (x.opt == in_key)
             return x.val;
     }
@@ -718,13 +864,17 @@ int fetch_opt_bool(const std::string& in_key, const std::map<std::string, std::s
 }
 
 std::vector<std::string> fetch_opt_vec(const std::string& in_key, std::vector<opt_pair> *in_vec) {
+    if (in_vec == nullptr)
+        return {};
+
+    return fetch_opt_vec(in_key, *in_vec);
+}
+
+std::vector<std::string> fetch_opt_vec(const std::string& in_key, const std::vector<opt_pair>& in_vec) {
     std::string lkey = str_lower(in_key);
     std::vector<std::string> ret;
 
-    if (in_vec == NULL)
-        return ret;
-
-    for (auto x : *in_vec) {
+    for (const auto& x : in_vec) {
         if (x.opt == lkey)
             ret.push_back(x.val);
     }
@@ -778,32 +928,6 @@ int string_to_opts(const std::string& in_line, const std::string& in_sep, std::v
         in_vec->push_back(optp);
 
     return 1;
-}
-
-void append_to_opts(const std::string& opt, const std::string& val, std::vector<opt_pair> *in_vec) {
-    opt_pair optp;
-
-    optp.opt = str_lower(opt);
-    optp.val = val;
-
-    in_vec->push_back(optp);
-}
-
-void replace_all_opts(const std::string& opt, const std::string& val, std::vector<opt_pair> *in_vec) {
-    opt_pair optp;
-
-    optp.opt = str_lower(opt);
-    optp.val = val;
-
-    for (unsigned int x = 0; x < in_vec->size(); x++) {
-        if ((*in_vec)[x].val == optp.val) {
-            in_vec->erase(in_vec->begin() + x);
-            x--;
-            continue;
-        }
-    }
-
-    in_vec->push_back(optp);
 }
 
 std::vector<std::string> line_wrap(const std::string& in_txt, unsigned int in_hdr_len,
@@ -862,176 +986,6 @@ std::string in_line_wrap(const std::string& in_txt, unsigned int in_hdr_len,
     return ss.str();
 }
 
-#ifdef SYS_LINUX
-int fetch_sys_loadavg(uint8_t *in_avgmaj, uint8_t *in_avgmin) {
-    FILE *lf;
-    short unsigned int tmaj, tmin;
-
-    if ((lf = fopen("/proc/loadavg", "r")) == NULL) {
-        return -1;
-    }
-
-    if (fscanf(lf, "%hu.%hu", &tmaj, &tmin) != 2) {
-        fclose(lf);
-        return -1;
-    }
-
-    (*in_avgmaj) = tmaj;
-    (*in_avgmin) = tmin;
-
-    fclose(lf);
-
-    return 1;
-}
-#endif
-
-std::list<_kis_lex_rec> LexString(std::string in_line, std::string& errstr) {
-    std::list<_kis_lex_rec> ret;
-    int curstate = _kis_lex_none;
-    _kis_lex_rec cpr;
-    std::string tempstr;
-    char lastc = 0;
-    char c = 0;
-
-    cpr.type = _kis_lex_none;
-    cpr.data = "";
-    ret.push_back(cpr);
-
-    for (size_t pos = 0; pos < in_line.length(); pos++) {
-        lastc = c;
-        c = in_line[pos];
-
-        cpr.data = "";
-
-        if (curstate == _kis_lex_none) {
-            // Open paren
-            if (c == '(') {
-                cpr.type = _kis_lex_popen;
-                ret.push_back(cpr);
-                continue;
-            }
-
-            // close paren
-            if (c == ')') {
-                cpr.type = _kis_lex_pclose;
-                ret.push_back(cpr);
-                continue;
-            }
-
-            // Negation
-            if (c == '!') {
-                cpr.type = _kis_lex_negate;
-                ret.push_back(cpr);
-                continue;
-            }
-
-            // delimiter
-            if (c == ',') {
-                cpr.type = _kis_lex_delim;
-                ret.push_back(cpr);
-                continue;
-            }
-
-            // start a quoted string
-            if (c == '"') {
-                curstate = _kis_lex_quotestring;
-                tempstr = "";
-                continue;
-            }
-
-            curstate = _kis_lex_string;
-            tempstr = c;
-            continue;
-        }
-
-        if (curstate == _kis_lex_quotestring) {
-            // We don't close on an escaped \"
-            if (c == '"' && lastc != '\\') {
-                // Drop out of the string and make the lex stack element
-                curstate = _kis_lex_none;
-                cpr.type = _kis_lex_quotestring;
-                cpr.data = tempstr;
-                ret.push_back(cpr);
-
-                tempstr = "";
-
-                continue;
-            }
-
-            // Add it to the quoted temp strnig
-            tempstr += c;
-        }
-
-        if (curstate == _kis_lex_string) {
-            // If we're a special character break out and add the lex stack element
-            // otherwise increase our unquoted string
-            if (c == '(' || c == ')' || c == '!' || c == '"' || c == ',') {
-                cpr.type = _kis_lex_string;
-                cpr.data = tempstr;
-                ret.push_back(cpr);
-                tempstr = "";
-                curstate = _kis_lex_none;
-                pos--;
-                continue;
-            }
-
-            tempstr += c;
-            continue;
-        }
-    }
-
-    if (curstate == _kis_lex_quotestring) {
-        errstr = "Unfinished quoted string in line '" + in_line + "'";
-        ret.clear();
-    }
-
-    return ret;
-}
-
-// Taken from the BBN USRP 802.11 encoding code
-unsigned int update_crc32_80211(unsigned int crc, const unsigned char *data,
-        int len, unsigned int poly) {
-    int i, j;
-    unsigned short ch;
-
-    for ( i = 0; i < len; ++i) {
-        ch = data[i];
-        for (j = 0; j < 8; ++j) {
-            if ((crc ^ ch) & 0x0001) {
-                crc = (crc >> 1) ^ poly;
-            } else {
-                crc = (crc >> 1);
-            }
-            ch >>= 1;
-        }
-    }
-    return crc;
-}
-
-void crc32_init_table_80211(unsigned int *crc32_table) {
-    int i;
-    unsigned char c;
-
-    for (i = 0; i < 256; ++i) {
-        c = (unsigned char) i;
-        crc32_table[i] = update_crc32_80211(0, &c, 1, IEEE_802_3_CRC32_POLY);
-    }
-}
-
-unsigned int crc32_le_80211(unsigned int *crc32_table, const unsigned char *buf,
-        int len) {
-    int i;
-    unsigned int crc = 0xFFFFFFFF;
-
-    for (i = 0; i < len; ++i) {
-        crc = (crc >> 8) ^ crc32_table[(crc ^ buf[i]) & 0xFF];
-    }
-
-    crc ^= 0xFFFFFFFF;
-
-    return crc;
-}
-
 int subtract_timeval(struct timeval *in_tv1, struct timeval *in_tv2,
         struct timeval *out_tv) {
     if (in_tv1->tv_usec < in_tv2->tv_usec) {
@@ -1064,14 +1018,6 @@ double fixed3_7_to_double(u_int32_t in) {
     return ret;
 }
 /*
- * input: a native 32 bit unsigned value between 0 and 999999999
- * output: a positive floating point value between 000.0000000 and 999.9999999
- */
-double fixed3_6_to_double(u_int32_t in) {
-    double ret = (double) in  / 1000000.0;
-    return ret;
-}
-/*
  * input: a native 32 bit unsigned value between 0 and 999.999999
  * output: a signed floating point value between -180000.0000 and +180000.0000
  */
@@ -1080,16 +1026,6 @@ double fixed6_4_to_double(u_int32_t in) {
     double ret = (double) ((double) remapped_in / 10000);
     return ret;
 }
-/*
- * input: a native 32 bit nano-second counter
- * output: a signed floating point second counter
- */
-double ns_to_double(u_int32_t in) {
-    double ret;
-    ret = (double) in / 1000000000;
-    return ret;
-}
-
 /*
  * input: a signed floating point value between -180.0000000 and + 180.0000000, inclusive)
  * output: a unsigned 32-bit (native endian) value between 0 and 3600000000 (inclusive)
@@ -1150,21 +1086,11 @@ int string_to_bool(const std::string& s, int dvalue) {
 }
 
 int string_to_int(const std::string& s) {
-    int r;
-
-    if (sscanf(s.c_str(), "%d", &r) != 1)
-        throw(std::runtime_error("not an integer"));
-
-    return r;
+    return string_to_n<int>(s);
 }
 
 unsigned int string_to_uint(const std::string& s) {
-    unsigned int r;
-
-    if (sscanf(s.c_str(), "%u", &r) != 1)
-        throw(std::runtime_error("not an unsigned integer"));
-
-    return r;
+    return string_to_n<unsigned int>(s);
 }
 
 std::string string_append(const std::string& s, const std::string& a, const std::string& d) {
@@ -1211,6 +1137,83 @@ std::string kis_strerror_r(int errnum) {
         return fmt::format("Unknown error: {}", errnum);
 
     return r;
+}
+
+std::optional<std::string> realpath_string(const std::string& path) {
+    std::unique_ptr<char, decltype(&free)> rp{realpath(path.c_str(), nullptr), &free};
+
+    if (rp == nullptr)
+        return std::nullopt;
+
+    return std::string{rp.get()};
+}
+
+bool write_file_atomic(const std::string& path, const std::string& data, mode_t mode,
+        std::string& err) {
+    std::vector<char> tmpl(path.begin(), path.end());
+    for (auto c : std::string{".XXXXXX"})
+        tmpl.push_back(c);
+    tmpl.push_back('\0');
+
+    int fd = mkostemp(tmpl.data(), O_CLOEXEC);
+    if (fd < 0) {
+        err = kis_strerror_r(errno);
+        return false;
+    }
+
+    const std::string tmp{tmpl.data()};
+
+    auto fail = [&](int e) {
+        err = kis_strerror_r(e);
+        close(fd);
+        unlink(tmp.c_str());
+        return false;
+    };
+
+    if (fchmod(fd, mode) != 0)
+        return fail(errno);
+
+    size_t off = 0;
+    while (off < data.size()) {
+        ssize_t w = write(fd, data.data() + off, data.size() - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return fail(errno);
+        }
+        off += static_cast<size_t>(w);
+    }
+
+    if (fsync(fd) != 0)
+        return fail(errno);
+
+    if (close(fd) != 0) {
+        err = kis_strerror_r(errno);
+        unlink(tmp.c_str());
+        return false;
+    }
+
+    if (rename(tmp.c_str(), path.c_str()) != 0) {
+        err = kis_strerror_r(errno);
+        unlink(tmp.c_str());
+        return false;
+    }
+
+    // The rename itself is only durable once the directory is synced
+    auto slash = path.find_last_of('/');
+    auto dir = slash == std::string::npos ? std::string{"."} :
+        (slash == 0 ? std::string{"/"} : path.substr(0, slash));
+    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+
+    return true;
+}
+
+bool write_private_file(const std::string& path, const std::string& data, std::string& err) {
+    return write_file_atomic(path, data, 0600, err);
 }
 
 double ts_to_double(struct timeval ts) {
@@ -1330,109 +1333,79 @@ void thread_set_process_name(const std::string& name) {
 void thread_set_process_name(const std::string& name) { }
 #endif
 
+bool socket_peer_closed(int fd) {
+    if (fd < 0)
+        return true;
+
+    struct pollfd pfd;
+    memset(&pfd, 0, sizeof(pfd));
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+
+#ifdef POLLRDHUP
+    // Reports the peer's FIN even with data still queued in front of it, which a peek
+    // can't see past (a TLS close_notify, a pipelined request)
+    pfd.events |= POLLRDHUP;
+#endif
+
+    if (poll(&pfd, 1, 0) <= 0)
+        return false;
+
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+        return true;
+
+#ifdef POLLRDHUP
+    if (pfd.revents & POLLRDHUP)
+        return true;
+#endif
+
+    if (pfd.revents & POLLIN) {
+        char c;
+        auto r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+
+        if (r == 0)
+            return true;
+
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            return true;
+    }
+
+    return false;
+}
+
 bool iequals(const std::string& a, const std::string& b) {
     return std::equal(a.begin(), a.end(),
             b.begin(), b.end(),
-            [](char a, char b) { return ::tolower(a) == ::tolower(b); });
+            [](unsigned char a, unsigned char b) { return ::tolower(a) == ::tolower(b); });
 }
 
 uint64_t human_to_freq_khz(const std::string &s) {
+    // A bare number is kHz; a Hz, kHz, MHz or GHz suffix is scaled to kHz
     auto ds = s;
-    int scale = 1;
+    double scale = 1;
 
-    try {
-        auto unit = s.substr(s.length() - 3, 3);
+    auto has_unit = [&s](const std::string& unit) {
+        return s.length() > unit.length() &&
+            iequals(s.substr(s.length() - unit.length()), unit);
+    };
 
-        if (iequals(unit, "khz")) {
-            ds = s.substr(0, s.length() - 3);
-            scale = 1000;
-        } else if (iequals(unit, "mhz")) {
-            ds = s.substr(0, s.length() - 3);
-            scale = 1000*1000;
-        } else if (iequals(unit, "ghz")) {
-            ds = s.substr(0, s.length() - 3);
-            scale = 1000*1000*1000;
-        } else if (iequals(unit.substr(1, 2), "hz")) {
-            ds = s.substr(0, s.length() - 2);
-            scale = 1;
-        }
-    } catch (...) { }
-
-    auto v = string_to_n<uint64_t>(ds);
-
-    return v * scale;
-}
-
-bool regex_string_compare(const std::string& restr, const std::string& content) {
-#if defined(HAVE_LIBPCRE1) || defined(HAVE_LIBPCRE2)
-
-    int rc;
-#if defined(HAVE_LIBPCRE1)
-    const char *compile_error, *study_error;
-    int erroroffset;
-    std::ostringstream errordesc;
-
-    pcre *re = NULL;
-    pcre_extra *study = NULL;
-
-    re = pcre_compile(restr.c_str(), 0, &compile_error, &erroroffset, NULL);
-
-    if (re == NULL) {
-        const auto e = fmt::format("could not parse PCRE regex: {} at {}",
-                compile_error, erroroffset);
-        throw std::runtime_error(e);
+    if (has_unit("khz")) {
+        ds = s.substr(0, s.length() - 3);
+    } else if (has_unit("mhz")) {
+        ds = s.substr(0, s.length() - 3);
+        scale = 1000;
+    } else if (has_unit("ghz")) {
+        ds = s.substr(0, s.length() - 3);
+        scale = 1000 * 1000;
+    } else if (has_unit("hz")) {
+        ds = s.substr(0, s.length() - 2);
+        scale = 0.001;
     }
 
-    study = pcre_study(re, 0, &study_error);
+    auto v = string_to_n<double>(ds) * scale;
 
-    if (study_error != NULL) {
-        const auto e =
-            fmt::format("could not parse PCRE regex, optimization failure: {}", study_error);
+    if (!std::isfinite(v) || v < 0 || v > 1e12)
+        throw std::runtime_error(fmt::format("invalid frequency '{}'", s));
 
-        pcre_free(re);
-
-        throw std::runtime_error(e);
-    }
-
-    int ovector[128];
-    rc = pcre_exec(re, study, contente.c_str(), content.length(), 0, 0, ovector, 128);
-
-    pcre_free(re);
-    pcre_free(study);
-
-#elif defined(HAVE_LIBPCRE2)
-    PCRE2_SIZE erroroffset;
-    int errornumber;
-
-    pcre2_code *re = NULL;
-    pcre2_match_data *match_data = NULL;
-
-    re = pcre2_compile((PCRE2_SPTR8) restr.c_str(),
-       PCRE2_ZERO_TERMINATED, 0, &errornumber, &erroroffset, NULL);
-
-    if (re == nullptr) {
-        PCRE2_UCHAR buffer[256];
-        pcre2_get_error_message(errornumber, buffer, sizeof(buffer));
-        pcre2_code_free(re);
-        const auto e = fmt::format("could not parse PCRE regex: {} at {}",
-                (int) erroroffset, (char *) buffer);
-        throw std::runtime_error(e);
-    }
-
-    match_data = pcre2_match_data_create_from_pattern(re, NULL);
-    rc = pcre2_match(re, (PCRE2_SPTR8) content.c_str(), content.length(),
-            0, 0, match_data, NULL);
-
-    pcre2_match_data_free(match_data);
-    pcre2_code_free(re);
-#endif
-
-    if (rc > 0) {
-        return true;
-    }
-
-#endif
-
-    return false;
-
+    return static_cast<uint64_t>(std::llround(v));
 }

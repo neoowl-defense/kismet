@@ -32,7 +32,9 @@
 
 #include "datasourcetracker.h"
 #include "devicetracker_component.h"
+#include "freq_bounds.h"
 #include "kis_datasource.h"
+#include "devicetracker.h"
 
 kis_tracked_ip_data::kis_tracked_ip_data() :
     tracker_component() {
@@ -122,7 +124,6 @@ kis_tracked_signal_data::kis_tracked_signal_data(const kis_tracked_signal_data *
         __ImportField(carrierset, p);
 
         __ImportId(signal_min_rrd_id, p);
-        __ImportId(range_min_rrd_id, p);
         __ImportId(range_max_rrd_id, p);
 
         reserve_fields(nullptr);
@@ -206,7 +207,6 @@ void  kis_tracked_signal_data::append_signal(const kis_layer1_packinfo& lay1, bo
 }
 
 void kis_tracked_signal_data::add_range_sample(double signal, time_t rrd_ts) {
-    get_range_min_rrd()->add_sample(signal, rrd_ts);
     get_range_max_rrd()->add_sample(signal, rrd_ts);
 }
 
@@ -338,9 +338,6 @@ void kis_tracked_signal_data::register_fields() {
         register_dynamic_field<kis_tracked_minute_rrd<kis_tracked_rrd_peak_signal_aggregator>>("kismet.common.signal.signal_rrd",
                 "past minute of signal data");
 
-    range_min_rrd_id =
-        register_dynamic_field<kis_tracked_rrd<kis_tracked_rrd_min_signal_aggregator>>("kismet.common.signal.min_signal_rrd",
-                "weakest signal per second, minute, and hour");
     range_max_rrd_id =
         register_dynamic_field<kis_tracked_rrd<kis_tracked_rrd_max_signal_aggregator>>("kismet.common.signal.max_signal_rrd",
                 "strongest signal per second, minute, and hour");
@@ -387,14 +384,7 @@ void kis_tracked_seenby_data::set_datasource_alias(std::shared_ptr<kis_datasourc
 }
 
 void kis_tracked_seenby_data::inc_frequency_count(int frequency) {
-    auto m = get_tracker_freq_khz_map();
-    auto i = m->find(frequency);
-
-    if (i == m->end()) {
-        m->insert(frequency, 1);
-    } else {
-        i->second += 1;
-    }
+    freq_bounds::count_freq(*get_tracker_freq_khz_map(), static_cast<double>(frequency));
 }
 
 void kis_tracked_seenby_data::register_fields() {
@@ -424,13 +414,7 @@ void kis_tracked_device_base::inc_frequency_count(double frequency) {
     if (frequency <= 0)
         return;
 
-    auto i = freq_khz_map->find(frequency);
-
-    if (i == freq_khz_map->end()) {
-        freq_khz_map->insert(frequency, 1);
-    } else {
-        i->second += 1;
-    }
+    freq_bounds::count_freq(*freq_khz_map, frequency);
 }
 
 void kis_tracked_device_base::inc_seenby_count(kis_datasource *source,
@@ -470,11 +454,13 @@ void kis_tracked_device_base::inc_seenby_count(kis_datasource *source, time_t tv
             (seenby->get_signal_data())->append_signal(lay1, gps, update_rrd, tv_sec);
 
 			seenby_map->insert(source->get_source_key(), seenby);
+            view_membership_changed.store(true, std::memory_order_release);
 		}
     } else {
         auto seenby_r = static_cast<kis_tracked_seenby_data *>(seenby_iter->second.get());
 
-        seenby_r->set_last_time(tv_sec);
+        seenby_r->set_if_earlier_first_time(tv_sec);
+        seenby_r->set_if_lt_last_time(tv_sec);
         seenby_r->inc_num_packets();
 
         if (frequency > 0)
@@ -482,6 +468,11 @@ void kis_tracked_device_base::inc_seenby_count(kis_datasource *source, time_t tv
 
         seenby_r->get_signal_data()->append_signal(lay1, nullptr, update_rrd, tv_sec);
     }
+}
+
+std::shared_ptr<tracker_element_string> kis_tracked_device_base::shown_simple_type() const {
+    auto devicetracker = Globalreg::fetch_mandatory_global_as<device_tracker>();
+    return devicetracker->get_cached_devicetype(simple_type->get()).shown;
 }
 
 void kis_tracked_device_base::register_fields() {
@@ -497,7 +488,10 @@ void kis_tracked_device_base::register_fields() {
         register_dynamic_field("kismet.device.base.username", "user name", &username);
     register_field("kismet.device.base.commonname", 
             "common name alias of custom or device names", &commonname);
-    register_field("kismet.device.base.type", "printable device type", &type_string);
+    register_field("kismet.device.base.type", "printable device type, such as Wi-Fi AP or Apple Watch",
+            &type_string);
+    register_field("kismet.device.base.simple_type", "basic device type, such as Wi-Fi or BTLE",
+            &simple_type);
     register_field("kismet.device.base.basic_type_set", "bitset of basic type", &basic_type_set);
 
     register_field("kismet.device.base.crypt", "printable basic encryption information", &crypt_string);
@@ -587,7 +581,7 @@ void kis_tracked_device_base::reserve_fields(std::shared_ptr<tracker_element_map
     if (e != NULL) {
         // If we're inheriting, it's our responsibility to kick submaps with
         // complex types as well; since they're not themselves complex objects
-        for (auto s : *seenby_map) {
+        for (auto& s : *seenby_map) {
             // Build a proper seenby record for each item in the list
             auto sbd = 
                 std::make_shared<kis_tracked_seenby_data>(seenby_val_id, 
@@ -596,6 +590,127 @@ void kis_tracked_device_base::reserve_fields(std::shared_ptr<tracker_element_map
             s.second = sbd;
         }
     }
+}
+
+void kis_tracked_device_base::register_name_fields(entry_tracker *et) {
+    const auto source_id =
+        et->register_field("kismet.device.base.name_source", tracker_element_factory<tracker_element_string>(),
+                "where the device name came from when the device didn't give it as its name: dhcp, the "
+                "device's own DHCP messages (which anyone sending with its MAC can set), or linked_dhcp, "
+                "the DHCP name of the Ethernet device linked to this Wi-Fi device; absent otherwise");
+    name_time_id =
+        et->register_field("kismet.device.base.name_time", tracker_element_factory<tracker_element_uint64>(),
+                "packet time (seconds) of the newest DHCP message giving the name in name_source");
+    name_source_dhcp = std::make_shared<tracker_element_string>(source_id, "dhcp");
+    name_source_linked = std::make_shared<tracker_element_string>(source_id, "linked_dhcp");
+}
+
+int64_t kis_tracked_device_base::get_dhcp_name_time() const {
+    if (dhcp_name_src == dhcp_name::source::none)
+        return 0;
+
+    const auto ti = find(static_cast<uint16_t>(name_time_id));
+    if (ti == end())
+        return 0;
+
+    return static_cast<int64_t>(std::static_pointer_cast<tracker_element_uint64>(ti->second)->get());
+}
+
+void kis_tracked_device_base::show_dhcp_name(const std::string& name) {
+    // Not set_devicename, which treats every name it's given as a real one
+    set_only_devicename(name);
+    if (!has_username() || get_username().empty())
+        set_commonname(name);
+}
+
+void kis_tracked_device_base::set_dhcp_name_fields(dhcp_name::source src, int64_t ts) {
+    const bool linked = src == dhcp_name::source::linked_dhcp;
+    const bool was_linked = dhcp_name_src == dhcp_name::source::linked_dhcp;
+
+    if (dhcp_name_src == dhcp_name::source::none || linked != was_linked)
+        insert(linked ? name_source_linked : name_source_dhcp);
+
+    std::shared_ptr<tracker_element_uint64> name_time;
+    const auto ti = find(static_cast<uint16_t>(name_time_id));
+    if (ti != end()) {
+        name_time = std::static_pointer_cast<tracker_element_uint64>(ti->second);
+    } else {
+        name_time = std::make_shared<tracker_element_uint64>(name_time_id);
+        insert(name_time);
+    }
+
+    name_time->set(static_cast<uint64_t>(ts));
+    dhcp_name_src = src;
+}
+
+void kis_tracked_device_base::set_linked_dhcp_name(std::string_view name, int64_t ts) {
+    if (name.empty() || ts <= 0 || name_source_linked == nullptr || has_real_name())
+        return;
+
+    if (dhcp_name_src == dhcp_name::source::none || devicename->get() != name)
+        show_dhcp_name(std::string(name));
+
+    set_dhcp_name_fields(dhcp_name::source::linked_dhcp, ts);
+}
+
+void kis_tracked_device_base::clear_linked_dhcp_name() {
+    if (dhcp_name_src != dhcp_name::source::linked_dhcp)
+        return;
+
+    drop_dhcp_name();
+    set_only_devicename("");
+    reset_commonname();
+}
+
+void kis_tracked_device_base::reset_commonname() {
+    const auto mac = macaddr->get().mac_to_string();
+    const std::string_view user = has_username() ? std::string_view(username->get()) : std::string_view();
+
+    set_commonname(std::string(dhcp_name::common_name(user, devicename->get(), mac)));
+}
+
+bool kis_tracked_device_base::has_real_name() const {
+    if (dhcp_name_src != dhcp_name::source::none)
+        return false;
+
+    const auto& name = devicename->get();
+
+    if (dhcp_name::blank(name))
+        return false;
+
+    return !dhcp_name::is_mac_name(name, macaddr->get().mac_to_string());
+}
+
+bool kis_tracked_device_base::update_dhcp_name(const dhcp_name::candidate& c) {
+    // Own names only: inherited ones are set with set_linked_dhcp_name
+    if (!dhcp_name::own_source(c.src) || c.ts <= 0 || name_source_dhcp == nullptr || has_real_name())
+        return false;
+
+    const auto u = dhcp_name::decide(c, devicename->get(), dhcp_name_src, get_dhcp_name_time());
+
+    if (u == dhcp_name::update::none)
+        return false;
+
+    if (u == dhcp_name::update::name)
+        show_dhcp_name(std::string(c.name));
+
+    set_dhcp_name_fields(c.src, c.ts);
+
+    return true;
+}
+
+void kis_tracked_device_base::drop_dhcp_name() {
+    dhcp_name_src = dhcp_name::source::none;
+
+    if (name_source_dhcp != nullptr) {
+        const auto si = find(static_cast<uint16_t>(name_source_dhcp->get_id()));
+        if (si != end())
+            erase(si);
+    }
+
+    const auto ti = find(static_cast<uint16_t>(name_time_id));
+    if (ti != end())
+        erase(ti);
 }
 
 void kis_tracked_device_base::add_related_device(const std::string& in_relationship, const device_key in_key) {
@@ -612,3 +727,22 @@ void kis_tracked_device_base::add_related_device(const std::string& in_relations
     }
 }
 
+bool kis_tracked_device_base::remove_related_device(const std::string& in_relationship, const device_key in_key) {
+    auto related_group_i = related_devices_map->find(in_relationship);
+
+    if (related_group_i == related_devices_map->end())
+        return false;
+
+    auto related_group = static_cast<tracker_element_device_key_map *>(related_group_i->second.get());
+    auto ki = related_group->find(in_key);
+
+    if (ki == related_group->end())
+        return false;
+
+    related_group->erase(ki);
+
+    if (related_group->empty())
+        related_devices_map->erase(related_group_i);
+
+    return true;
+}

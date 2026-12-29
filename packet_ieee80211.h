@@ -29,6 +29,7 @@
 #endif
 
 #include "macaddr.h"
+#include "wire_order.h"
 
 #ifndef SSID_SIZE
 #define SSID_SIZE 32
@@ -59,6 +60,7 @@ enum ieee_80211_subtype {
     packet_sub_reassociation_resp = 3,
     packet_sub_probe_req = 4,
     packet_sub_probe_resp = 5,
+    packet_sub_timing_advertisement = 6,
     packet_sub_beacon = 8,
     packet_sub_atim = 9,
     packet_sub_disassociation = 10,
@@ -224,7 +226,8 @@ typedef struct {
 #define dot11_crypt_general_wpa1            (1ULL << 2)
 #define dot11_crypt_general_wpa2            (1ULL << 3)
 #define dot11_crypt_general_wpa3            (1ULL << 4)
-#define dot11_crypt_general_reserve1        (1ULL << 5)
+// An RSN or WPA element lists a cipher or AKM suite with an unknown OUI or type
+#define dot11_crypt_general_unknown_suite   (1ULL << 5)
 #define dot11_crypt_general_reserve2        (1ULL << 6)
 
 // multicast ciphers
@@ -336,94 +339,141 @@ typedef struct {
 // L2 encryption mask
 #define crypt_l2_mask        0xFBFA
 
-// Deciphering by casting.  This is bad, and non portable, and we need to not
-// do it in the future but for now it'll work until we redo it with bitmanip
-#ifdef WORDS_BIGENDIAN
-// Byte ordering for bigendian systems.  Bitwise strcts are so funky.
-typedef struct {
-    unsigned short subtype : 4;
-    unsigned short type : 2;
-    unsigned short version : 2;
+// 802.11 header fields, decoded from their little-endian wire bytes
+struct dot11_frame_control {
+    static constexpr std::size_t wire_len = 2;
 
-    unsigned short order : 1;
-    unsigned short wep : 1;
-    unsigned short more_data : 1;
-    unsigned short power_management : 1;
+    uint16_t raw;
 
-    unsigned short retry : 1;
-    unsigned short more_fragments : 1;
-    unsigned short from_ds : 1;
-    unsigned short to_ds : 1;
-} __attribute__ ((packed)) frame_control;
+    explicit constexpr dot11_frame_control(const uint8_t *p) :
+        raw{kismet::load_le<uint16_t>(p)} { }
 
-typedef struct {
-    unsigned short frag : 12;
-    unsigned short sequence : 4;
-} __attribute__ ((packed)) wireless_fragseq;
+    constexpr unsigned int version() const { return raw & 0x03; }
+    constexpr unsigned int type() const { return (raw >> 2) & 0x03; }
+    constexpr unsigned int subtype() const { return (raw >> 4) & 0x0f; }
+    constexpr bool to_ds() const { return raw & 0x0100; }
+    constexpr bool from_ds() const { return raw & 0x0200; }
+    constexpr bool more_fragments() const { return raw & 0x0400; }
+    constexpr bool retry() const { return raw & 0x0800; }
+    constexpr bool power_management() const { return raw & 0x1000; }
+    constexpr bool more_data() const { return raw & 0x2000; }
+    constexpr bool wep() const { return raw & 0x4000; }
+    constexpr bool order() const { return raw & 0x8000; }
 
-typedef struct {
+    // Protected bit in the second frame control byte
+    static constexpr uint8_t wep_byte1_mask = 0x40;
+};
+
+struct dot11_fragseq {
+    uint16_t raw;
+
+    explicit constexpr dot11_fragseq(const uint8_t *p) :
+        raw{kismet::load_le<uint16_t>(p)} { }
+
+    constexpr unsigned int frag() const { return raw & 0x0f; }
+    constexpr unsigned int sequence() const { return raw >> 4; }
+};
+
+// Beacon / probe response fixed parameters
+struct dot11_fixed_parameters {
+    static constexpr std::size_t wire_len = 12;
+
     uint64_t timestamp;
+    uint16_t beacon;
+    uint16_t capability;
 
-    // This field must be converted to host-endian before being used
-    unsigned int beacon : 16;
+    explicit constexpr dot11_fixed_parameters(const uint8_t *p) :
+        timestamp{kismet::load_le<uint64_t>(p)},
+        beacon{kismet::load_le<uint16_t>(p + 8)},
+        capability{kismet::load_le<uint16_t>(p + 10)} { }
 
-    unsigned short agility : 1;
-    unsigned short pbcc : 1;
-    unsigned short short_preamble : 1;
-    unsigned short wep : 1;
+    constexpr bool ess() const { return capability & 0x0001; }
+    constexpr bool ibss() const { return capability & 0x0002; }
+    constexpr bool wep() const { return capability & 0x0010; }
+    constexpr bool short_preamble() const { return capability & 0x0020; }
+    constexpr bool pbcc() const { return capability & 0x0040; }
+    constexpr bool agility() const { return capability & 0x0080; }
+};
 
-    unsigned short unused2 : 1;
-    unsigned short unused1 : 1;
-    unsigned short ibss : 1;
-    unsigned short ess : 1;
+// Management frame header; the +HTC (Order) bit adds a 4 byte HT Control field after it,
+// before the fixed fields and elements (802.11-2020 9.2.4.1.10, 9.3.3.2)
+struct dot11_mgmt_header {
+    static constexpr std::size_t base_len = 24;
+    static constexpr std::size_t ht_control_len = 4;
 
-    unsigned int coordinator : 8;
+    static constexpr std::size_t len(const dot11_frame_control& fc) {
+        return fc.order() ? base_len + ht_control_len : base_len;
+    }
+};
 
-} __attribute__ ((packed)) fixed_parameters;
+// Data frame header: a fourth address when both DS bits are set, QoS Control in the QoS subtypes,
+// and in QoS frames the +HTC (Order) bit adds a 4 byte HT Control field before the body.  Order
+// on a non-QoS data frame never means HT Control (802.11-2020 9.2.4.1.10, 9.3.2.1).
+struct dot11_data_header {
+    static constexpr std::size_t base_len = 24;
+    static constexpr std::size_t addr4_len = 6;
+    static constexpr std::size_t qos_control_len = 2;
+    static constexpr std::size_t ht_control_len = 4;
 
-#else
-// And 802.11 packet frame header
-typedef struct {
-    unsigned short version : 2;
-    unsigned short type : 2;
-    unsigned short subtype : 4;
+    static constexpr bool qos(const dot11_frame_control& fc) {
+        return fc.subtype() & 0x08;
+    }
 
-    unsigned short to_ds : 1;
-    unsigned short from_ds : 1;
-    unsigned short more_fragments : 1;
-    unsigned short retry : 1;
+    static constexpr std::size_t len(const dot11_frame_control& fc) {
+        std::size_t l = base_len;
 
-    unsigned short power_management : 1;
-    unsigned short more_data : 1;
-    unsigned short wep : 1;
-    unsigned short order : 1;
-} __attribute__ ((packed)) frame_control;
+        if (fc.to_ds() && fc.from_ds())
+            l += addr4_len;
 
-typedef struct {
-    unsigned short frag : 4;
-    unsigned short sequence : 12;
-} __attribute__ ((packed)) wireless_fragseq;
+        if (qos(fc)) {
+            l += qos_control_len;
 
-typedef struct {
-    uint64_t timestamp;
+            if (fc.order())
+                l += ht_control_len;
+        }
 
-    // This field must be converted to host-endian before being used
-    unsigned int beacon : 16;
+        return l;
+    }
+};
 
-    unsigned short ess : 1;
-    unsigned short ibss : 1;
-    unsigned short unused1 : 1;
-    unsigned short unused2 : 1;
+namespace dot11_wire_test {
+    constexpr uint8_t fc_beacon[2] = {0x80, 0x00};
+    constexpr uint8_t fc_data_tods_prot[2] = {0x08, 0x41};
+    static_assert(dot11_frame_control(fc_beacon).type() == 0);
+    static_assert(dot11_frame_control(fc_beacon).subtype() == 8);
+    static_assert(dot11_frame_control(fc_data_tods_prot).type() == 2);
+    static_assert(dot11_frame_control(fc_data_tods_prot).to_ds());
+    static_assert(!dot11_frame_control(fc_data_tods_prot).from_ds());
+    static_assert(dot11_frame_control(fc_data_tods_prot).wep());
 
-    unsigned short wep : 1;
-    unsigned short short_preamble : 1;
-    unsigned short pbcc : 1;
-    unsigned short agility : 1;
+    constexpr uint8_t fc_probe_resp_htc[2] = {0x50, 0x80};
+    static_assert(dot11_mgmt_header::len(dot11_frame_control(fc_beacon)) == 24);
+    static_assert(dot11_mgmt_header::len(dot11_frame_control(fc_probe_resp_htc)) == 28);
 
-    unsigned int coordinator : 8;
-} __attribute__ ((packed)) fixed_parameters;
+    constexpr uint8_t fc_data_order[2] = {0x08, 0x81};
+    constexpr uint8_t fc_qos_data[2] = {0x88, 0x01};
+    constexpr uint8_t fc_qos_data_htc[2] = {0x88, 0x81};
+    constexpr uint8_t fc_qos_data_wds_htc[2] = {0x88, 0x83};
+    constexpr uint8_t fc_qos_null_htc[2] = {0xc8, 0x81};
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_data_tods_prot)) == 24);
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_data_order)) == 24);
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_qos_data)) == 26);
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_qos_data_htc)) == 30);
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_qos_data_wds_htc)) == 36);
+    static_assert(dot11_data_header::len(dot11_frame_control(fc_qos_null_htc)) == 30);
 
-#endif
+    // sequence 0x123, fragment 4
+    constexpr uint8_t fs[2] = {0x34, 0x12};
+    static_assert(dot11_fragseq(fs).frag() == 4);
+    static_assert(dot11_fragseq(fs).sequence() == 0x123);
+
+    constexpr uint8_t fp[12] = {1, 2, 3, 4, 5, 6, 7, 8, 0x64, 0x00, 0x11, 0x04};
+    static_assert(dot11_fixed_parameters(fp).timestamp == 0x0807060504030201ULL);
+    static_assert(dot11_fixed_parameters(fp).beacon == 100);
+    static_assert(dot11_fixed_parameters(fp).ess());
+    static_assert(!dot11_fixed_parameters(fp).ibss());
+    static_assert(dot11_fixed_parameters(fp).wep());
+}
 
 
 #endif

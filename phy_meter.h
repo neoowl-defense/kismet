@@ -44,24 +44,8 @@ public:
     }
 
     // Simple average
-    static int64_t combine_vector(std::shared_ptr<tracker_element_vector_double> e) {
-        int64_t max = default_val();
-
-        for (auto i : *e) {
-            if (i == default_val())
-                continue;
-
-            if (i < max)
-                continue;
-
-            max = i;
-
-        }
-
-        return max;
-    }
-
-    static int64_t combine_vector(const tracker_element_vector_double::vector_t& e) {
+    template<typename C>
+    static int64_t combine_vector(const C& e) {
         int64_t max = default_val();
 
         for (auto i : e) {
@@ -188,18 +172,11 @@ public:
 	static bool is_meter(const nlohmann::json& json);
 
 protected:
-    // Convert a JSON record to a device key
-    mac_addr json_to_mac(nlohmann::json in_json);
     mac_addr synth_mac(std::string model, uint64_t id);
 
     // convert to a device record & push into device tracker, return false
     // if we can't do anything with it
-    bool rtlamr_json_to_phy(nlohmann::json in_json, std::shared_ptr<kis_packet> packet);
     bool rtl433_json_to_phy(nlohmann::json in_json, std::shared_ptr<kis_packet> packet);
-
-    bool is_amr_meter(nlohmann::json json);
-
-    void add_amr_meter(nlohmann::json json, std::shared_ptr<kis_tracked_device_base> phyholder);
 
 protected:
     std::shared_ptr<packet_chain> packetchain;

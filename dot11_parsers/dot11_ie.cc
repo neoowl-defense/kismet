@@ -16,66 +16,50 @@
     Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 */
 
-#include "globalregistry.h"
+#include <stdexcept>
+
+#include "util.h"
 #include "dot11_ie.h"
 
 void dot11_ie::parse(std::shared_ptr<kaitai::kstream> p_io) {
-    // m_tags = Globalreg::new_from_pool<shared_ie_tag_vector>();
-    // m_tags_map = Globalreg::new_from_pool<shared_ie_tag_map>();
-
-    while (!p_io->is_eof()) {
-        // auto t = Globalreg::new_from_pool<dot11_ie_tag>();
-        // t->parse(p_io);
-
-        auto& tag = m_tags.emplace_back();
-        tag.parse(p_io);
-
-        m_tags_map[tag.tag_num()] = &tag;
-
-        // m_tags->push_back(t);
-        // (*m_tags_map)[t->tag_num()] = t;
-    }
+    parse(*p_io);
 }
 
 void dot11_ie::parse(kaitai::kstream& p_io) {
-    // m_tags = Globalreg::new_from_pool<shared_ie_tag_vector>();
-    // m_tags_map = Globalreg::new_from_pool<shared_ie_tag_map>();
+    try {
+        while (!p_io.is_eof()) {
+            auto& tag = m_tags.emplace_back();
+            tag.parse(p_io);
 
-    while (!p_io.is_eof()) {
-        /*
-        auto t = Globalreg::new_from_pool<dot11_ie_tag>();
-        t->parse(p_io);
-        m_tags->push_back(t);
-        (*m_tags_map)[t->tag_num()] = t;
-        */
-
-        auto& tag = m_tags.emplace_back();
-        tag.parse(p_io);
-
-        m_tags_map[tag.tag_num()] = &tag;
+            m_tags_map[tag.tag_num()] = &tag;
+        }
+    } catch (...) {
+        reset();
+        throw;
     }
 }
 
 void dot11_ie::parse(const std::string& data) {
-    membuf d_membuf(data.data(), data.data() + data.length());
-    std::istream is(&d_membuf);
-    kaitai::kstream p_io(&is);
+    parse_bytes(data);
+}
 
-    // m_tags = Globalreg::new_from_pool<shared_ie_tag_vector>();
-    // m_tags_map = Globalreg::new_from_pool<shared_ie_tag_map>();
+void dot11_ie::parse_bytes(std::string_view data) {
+    while (data.size() >= 2) {
+        const auto len = static_cast<uint8_t>(data[1]);
+        if (len > data.size() - 2)
+            break;
 
-    while (!p_io.is_eof()) {
         auto& tag = m_tags.emplace_back();
-        tag.parse(p_io);
-
+        tag.m_tag_num = static_cast<uint8_t>(data[0]);
+        tag.m_tag_len = len;
+        tag.m_tag_data.assign(data.data() + 2, len);
         m_tags_map[tag.tag_num()] = &tag;
+        data.remove_prefix(2 + len);
+    }
 
-        /*
-        auto t = Globalreg::new_from_pool<dot11_ie_tag>();
-        t->parse(p_io);
-        m_tags->push_back(t);
-        (*m_tags_map)[t->tag_num()] = t;
-        */
+    if (!data.empty()) {
+        reset();
+        throw std::runtime_error("truncated IE tag list");
     }
 }
 

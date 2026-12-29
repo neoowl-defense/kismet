@@ -23,7 +23,9 @@
 
 #include <functional>
 #include <unordered_map>
+#include <vector>
 
+#include "devicetracker_view_walk.h"
 #include "uuid.h"
 #include "trackedelement.h"
 #include "trackedcomponent.h"
@@ -112,8 +114,13 @@ public:
 
     __ProxyGet(view_id, std::string, std::string, view_id);
     __ProxyGet(view_description, std::string, std::string, view_description);
-    __ProxyGet(list_sz, uint64_t, uint64_t, list_sz);
-    __ProxyGet(view_indexed, bool, bool, view_indexed);
+    __ProxyGet(view_indexed, uint8_t, bool, view_indexed);
+
+    // set_present writes the size under the view lock
+    uint64_t get_list_sz() {
+        kis_view_lock vlk(view_mutex, true);
+        return get_tracker_value<uint64_t>(list_sz);
+    }
 
     virtual void pre_serialize() override;
     virtual void post_serialize() override;
@@ -123,6 +130,16 @@ public:
     virtual std::shared_ptr<tracker_element_vector> do_device_work(device_tracker_view_worker& worker);
     // Do read-only work; this MAY NOT modify devices in the worker!
     virtual std::shared_ptr<tracker_element_vector> do_readonly_device_work(device_tracker_view_worker& worker);
+
+    // A copy of the devices in the view, in the order they joined it
+    std::shared_ptr<tracker_element_vector> copy_devices();
+
+    // A walk over the view a batch at a time (devicetracker_view_walk.h): copies the devices
+    // in up to max_slots slots and moves the cursor past them; false once it's at the end.
+    // Devices in the view throughout the walk are copied at least once.
+    using walk_cursor = view_walk::cursor<device_key>;
+    bool copy_devices_batch(walk_cursor& c, size_t max_slots,
+            std::vector<std::shared_ptr<kis_tracked_device_base>>& out);
 
     // Do work on a specific vector; this does NOT make an immutable copy of the vector.  You
     // must not call this on a vector which can be altered in another thread.
@@ -148,6 +165,7 @@ public:
 
     // Set view to non-indexed so the UI knows not to show it in the primary list
     virtual void set_indexed(bool indexed) {
+        kis_view_lock vlk(view_mutex, false);
         view_indexed->set(indexed);
     }
 
@@ -175,7 +193,8 @@ protected:
     new_device_cb new_cb;
     updated_device_cb update_cb;
 
-    // Protects device_list, device_presence_map, and list_sz
+    // Protects device_list, device_presence_map, list_sz and view_indexed; serializing the
+    // view holds it shared (pre_serialize)
     kis_shared_mutex view_mutex;
 
     // Index into each device's view membership bits; views past the device capacity use
@@ -190,11 +209,23 @@ protected:
     // Record membership in both the presence map and the device; caller holds view_mutex
     // exclusively
     void set_present(const std::shared_ptr<kis_tracked_device_base>& device, bool present);
+    void set_present_direct(const std::shared_ptr<kis_tracked_device_base>& device, bool present);
 
-    // Main vector of devices
+    // Main vector of devices.  A device that leaves the view leaves a null slot, so the
+    // order holds without moving the rest; the slots are squeezed out once they're a
+    // quarter of the list.  Copies of the list must skip nulls.
     std::shared_ptr<tracker_element_vector> device_list;
-    // Map of device presence in our list for fast reference during updates
-    std::unordered_map<device_key, bool> device_presence_map;
+    size_t list_holes = 0;
+    // Index of each device in device_list, and when it joined
+    std::unordered_map<device_key, view_walk::place> device_presence_map;
+    // Every empty slot squeezed out so far, and the serial of the next device to join, for
+    // walks a batch at a time.  After the map, so the members before keep their offsets.
+    uint64_t slots_squeezed = 0;
+    uint32_t next_join_serial = 1;
+
+    // Only for views whose predicate depends on the device's phy or source list alone.
+    bool fixed_membership = false;
+    bool track_periodic_changes = false;
 
     void device_endpoint_handler(std::shared_ptr<kis_net_beast_httpd_connection> con);
     // Devices seen (last_time) or, with modified, changed (mod_time) since a timestamp

@@ -22,6 +22,7 @@
 #include "config.h"
 
 #include <functional>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -104,16 +105,19 @@ public:
     virtual future_chainbuf *restart_stream(future_chainbuf *new_buffer) {
         // Restart a stream on the current buffer
         kis_lock_guard<kis_mutex> lk(pcap_mutex, "pcapng_futurebuf restart_stream");
-
-        // Swap to the new buffer; the caller should finish dealing with the old
-        // buffer somehow (such as flushing it out to file)
-        chainbuf = new_buffer;
-
-        log_packets = 0;
-        datasource_id_map.clear();
-        pcapng_make_shb("", "", "Kismet");
-
+        swap_buffer(new_buffer);
         return chainbuf;
+    }
+
+    // restart_stream(), but false instead of waiting while a packet holds the stream.
+    // A packet blocked on a full buffer holds it until the consumer makes room, so a
+    // consumer restarting the stream must keep draining between tries.
+    virtual bool try_restart_stream(future_chainbuf *new_buffer) {
+        std::unique_lock<kis_mutex> lk(pcap_mutex, std::try_to_lock);
+        if (!lk.owns_lock())
+            return false;
+        swap_buffer(new_buffer);
+        return true;
     }
 
     virtual void stop_stream(std::string in_reason) override {
@@ -155,8 +159,20 @@ protected:
     std::shared_ptr<packet_chain> packetchain;
     int pack_comp_linkframe, pack_comp_datasrc, pack_comp_meta;
 
-    // Map kismet internal interface ID + DLT hash to log interface ID
-    std::unordered_map<unsigned int, unsigned int> datasource_id_map;
+    // Map kismet internal interface ID + DLT to log interface ID.  The pair is the exact key;
+    // xor-mixing their hashes let two sources share one interface block and its link type.
+    using idb_key = std::pair<uint64_t, int>;
+    std::map<idb_key, unsigned int> datasource_id_map;
+
+    // Swap to the new buffer; the caller should finish dealing with the old buffer
+    // somehow (such as flushing it out to file).  pcap_mutex must be held.
+    void swap_buffer(future_chainbuf *new_buffer) {
+        chainbuf = new_buffer;
+
+        log_packets = 0;
+        datasource_id_map.clear();
+        pcapng_make_shb("", "", "Kismet");
+    }
 
     virtual bool block_until(size_t req_bytes) {
         if (!block_for_buffer)
@@ -266,11 +282,7 @@ protected:
     virtual int pcapng_make_idb(kis_datasource *in_datasource, int in_dlt) {
         kis_lock_guard<kis_mutex> kl(pcap_mutex, "make idb");
 
-        auto h1 = std::hash<unsigned int>{}(in_datasource->get_source_number());
-        auto h2 = std::hash<unsigned int>{}(in_dlt);
-        auto ds_index = h1 ^ (h2 << 1);
-
-        auto ds_id_rec = datasource_id_map.find(ds_index);
+        auto ds_id_rec = datasource_id_map.find(idb_key{in_datasource->get_source_number(), in_dlt});
 
         // Interface ID for multiple interfaces per file
         int ng_interface_id;
@@ -290,7 +302,7 @@ protected:
         return pcapng_make_idb(in_datasource->get_source_number(), ifname, ifdesc, in_dlt);
     }
 
-    virtual int pcapng_make_idb(unsigned int in_sourcenumber, const std::string& in_interface,
+    virtual int pcapng_make_idb(uint64_t in_sourcenumber, const std::string& in_interface,
             const std::string& in_ifdesc, int in_dlt) {
         // Calculate the size and if we're going to wait to insert it before we put it into the key map
         // because if we don't have room and aren't waiting, we need to generate it next time
@@ -316,14 +328,10 @@ protected:
         // position in the list of IDBs is the size of the map because we never
         // remove from the number map.
         //
-        // Index ID is a hash of the source number and DLT
+        // Index ID is the source number and DLT
         unsigned int logid = datasource_id_map.size();
 
-        auto h1 = std::hash<unsigned int>{}(in_sourcenumber);
-        auto h2 = std::hash<unsigned int>{}(in_dlt);
-        auto index = h1 ^ (h2 << 1);
-
-        datasource_id_map[index] = logid;
+        datasource_id_map[idb_key{in_sourcenumber, in_dlt}] = logid;
 
         std::shared_ptr<char> buf;
 
@@ -333,6 +341,9 @@ protected:
         size_t opt_offt = 0;
 
         buf = std::shared_ptr<char>(new char[buf_sz + 4], std::default_delete<char[]>());
+
+        // Option padding would otherwise carry uninitialized heap into the file and streams
+        memset(buf.get(), 0, buf_sz + 4);
 
         idb = reinterpret_cast<pcapng_idb *>(buf.get());
 
@@ -375,30 +386,80 @@ protected:
 
     }
 
+    // An EPB built without the lock; the interface id is filled in when it's committed
+    struct pcapng_built_epb {
+        std::shared_ptr<packetchain_comp_datasource> datasrc;
+        unsigned int dlt;
+        std::shared_ptr<char> buf;
+        size_t sz;
+    };
+
     virtual int pcapng_write_packet(const std::shared_ptr<kis_packet>& in_packet,
             std::shared_ptr<kis_datachunk> in_data) {
+        pcapng_built_epb epb;
+
+        if (!pcapng_build_epb(in_packet, in_data, epb))
+            return 0;
+
         kis_lock_guard<kis_mutex> lk(pcap_mutex, "pcapng_futurebuf pcapng_write_packet");
+        return pcapng_commit_epb(epb);
+    }
 
-        auto datasrcinfo = in_packet->fetch<packetchain_comp_datasource>(pack_comp_datasrc);
-        auto metablob = in_packet->fetch<packet_metablob>(pack_comp_meta);
+    // Look up or write the interface block, then append the packet; pcap_mutex must be held
+    // so the interface block always precedes the packets using it
+    int pcapng_commit_epb(pcapng_built_epb& in_epb) {
+        int ng_interface_id = pcapng_make_idb(in_epb.datasrc->ref_source, in_epb.dlt);
 
-        if (datasrcinfo == nullptr) {
+        if (!block_until(in_epb.sz)) {
+            dropped_packets++;
             return 0;
         }
 
-        int ng_interface_id;
+        reinterpret_cast<pcapng_epb *>(in_epb.buf.get())->interface_id = ng_interface_id;
 
-        if (in_data != nullptr) {
-            ng_interface_id = pcapng_make_idb(datasrcinfo->ref_source, in_data->dlt);
-        } else {
-            ng_interface_id = pcapng_make_idb(datasrcinfo->ref_source, 0);
+        chainbuf->put_data(in_epb.buf, in_epb.sz);
+
+        log_size += in_epb.sz;
+
+        return 1;
+    }
+
+    // Everything but the interface id, which needs the lock; reads only the packet
+    bool pcapng_build_epb(const std::shared_ptr<kis_packet>& in_packet,
+            const std::shared_ptr<kis_datachunk>& in_data, pcapng_built_epb& ret) {
+        auto datasrcinfo = in_packet->fetch<packetchain_comp_datasource>(pack_comp_datasrc);
+        auto jsoninfo = in_packet->fetch<kis_json_packinfo>(pack_comp_meta);
+
+        if (datasrcinfo == nullptr) {
+            return false;
         }
 
         // Bundle the json info into a single keyed entry including the type; do this with 
         // basic strings because we don't want to waste time re-parsing the JSON data
         std::string formatted_json;
-        if (metablob != nullptr) {
-            formatted_json = fmt::format("\"{}\": {}", metablob->meta_type, metablob->meta_data);
+        if (jsoninfo != nullptr) {
+            formatted_json = fmt::format("\"{}\": {}", jsoninfo->type, jsoninfo->json_string);
+        }
+
+        // A record without a frame, such as a scan report, has nothing a link type could
+        // describe; write it as an exported PDU for Wireshark's json dissector instead of an
+        // empty frame of link type 0, which Wireshark shows as a malformed NULL frame
+        const char *frame_data = nullptr;
+        size_t frame_len = 0;
+        unsigned int frame_dlt = 0;
+        std::string upper_pdu;
+
+        if (in_data != nullptr) {
+            frame_data = in_data->data();
+            frame_len = in_data->length();
+            frame_dlt = in_data->dlt;
+        }
+
+        if (frame_len == 0 && formatted_json.length() > 0) {
+            upper_pdu = make_json_upper_pdu(formatted_json);
+            frame_data = upper_pdu.data();
+            frame_len = upper_pdu.length();
+            frame_dlt = KDLT_WIRESHARK_UPPER_PDU;
         }
 
         std::shared_ptr<char> buf;
@@ -406,9 +467,7 @@ protected:
         // Total buffer size starts header + data + options + end of option
         size_t buf_sz = sizeof(pcapng_epb_t) + sizeof(pcapng_option_t);
 
-        if (in_data != nullptr) {
-            buf_sz += PAD_TO_32BIT(in_data->length());
-        }
+        buf_sz += PAD_TO_32BIT(frame_len);
 
         // Optionally we add the GPS option into the total length
         size_t gps_len = 0;
@@ -443,23 +502,20 @@ protected:
             buf_sz += PAD_TO_32BIT(sizeof(pcapng_epb_packetid_option_t));
         }
 
-        // Allocate 4 bytes larger to hold the final length
-        if (!block_until(buf_sz + 4)) {
-            dropped_packets++;
-            return 0;
-        }
-
         pcapng_epb *epb;
         pcapng_option *opt;
 
+        // Allocate 4 bytes larger to hold the final length.  Every header field is set and the
+        // frame is copied in, so only the frame padding and the options need zeroing.
         buf = std::shared_ptr<char>(new char[buf_sz + 4], std::default_delete<char[]>());
-        memset(buf.get(), 0x00, buf_sz + 4);
+        memset(buf.get() + sizeof(pcapng_epb_t) + frame_len, 0x00,
+                buf_sz + 4 - sizeof(pcapng_epb_t) - frame_len);
 
         epb = reinterpret_cast<pcapng_epb *>(buf.get());
 
         epb->block_type = PCAPNG_EPB_BLOCK_TYPE;
         epb->block_length = buf_sz + 4;
-        epb->interface_id = ng_interface_id;
+        epb->interface_id = 0;
 
         // Convert timestamp to 10e6 usec precision
         uint64_t conv_ts;
@@ -472,16 +528,20 @@ protected:
 
         size_t opt_offt = sizeof(pcapng_epb_t);
 
-        if (in_data != nullptr) {
-            epb->captured_length = in_data->length();
-            epb->original_length = in_packet->original_len;
+        if (frame_len > 0) {
+            epb->captured_length = frame_len;
+
+            if (upper_pdu.length() > 0)
+                epb->original_length = frame_len;
+            else
+                epb->original_length = in_packet->original_len;
             // epb->original_length = in_data->length();
 
             // Copy the data after the epb header
-            memcpy(buf.get() + sizeof(pcapng_epb_t), in_data->data(), in_data->length());
+            memcpy(buf.get() + sizeof(pcapng_epb_t), frame_data, frame_len);
 
             // Offset to the end of the epb header + data + pad
-            opt_offt += PAD_TO_32BIT(in_data->length());
+            opt_offt += PAD_TO_32BIT(frame_len);
         } else {
             epb->captured_length = 0;
             epb->original_length = 0;
@@ -583,11 +643,12 @@ protected:
         auto end_sz = reinterpret_cast<uint32_t *>(buf.get() + buf_sz);
         *end_sz = buf_sz + 4;
 
-        chainbuf->put_data(buf, buf_sz + 4);
+        ret.datasrc = datasrcinfo;
+        ret.dlt = frame_dlt;
+        ret.buf = buf;
+        ret.sz = buf_sz + 4;
 
-        log_size += buf_sz + 4;
-
-        return 1;
+        return true;
     }
 
     virtual int pcapng_write_packet(int ng_interface_id, const struct timeval& ts, const std::string& in_data, size_t original_len) {
@@ -668,15 +729,34 @@ protected:
             return;
         }
 
+        pcapng_built_epb epb;
+        bool built = pcapng_build_epb(in_packet, target_datachunk, epb);
+
         kis_lock_guard<kis_mutex> lk(pcap_mutex, "pcapng_futurebuf handle_packet");
 
-        pcapng_write_packet(in_packet, target_datachunk);
+        if (built)
+            pcapng_commit_epb(epb);
 
         log_packets++;
 
         if (check_over_size() || check_over_packets()) {
             chainbuf->cancel();
         }
+    }
+
+    // LINKTYPE_WIRESHARK_UPPER_PDU: big-endian tags naming the dissector, then the payload,
+    // here the JSON record as one object
+    static constexpr unsigned int KDLT_WIRESHARK_UPPER_PDU = 252;
+
+    static std::string make_json_upper_pdu(const std::string& formatted_json) {
+        // EXP_PDU_TAG_DISSECTOR_NAME (12), length 4, "json"; then EXP_PDU_TAG_END_OF_OPT (0)
+        static const char tags[] = { 0x00, 0x0c, 0x00, 0x04, 'j', 's', 'o', 'n', 0x00, 0x00, 0x00, 0x00 };
+
+        std::string pdu(tags, sizeof(tags));
+        pdu += "{";
+        pdu += formatted_json;
+        pdu += "}";
+        return pdu;
     }
 
     static size_t PAD_TO_32BIT(size_t in) {

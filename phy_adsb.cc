@@ -19,7 +19,9 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <optional>
 
 #include "phy_adsb.h"
@@ -34,6 +36,9 @@
 
 
 namespace {
+    // A proxy create request naming a UUID another source has; doesn't repeat the UUID
+    constexpr const char *uuid_in_use_error = "datasource with that UUID already exists";
+
     // ADSB JSON records from the capture tools and the proxy
     bool adsb_json_type(const std::string& type) {
         return type == "adsb" || type == "RTLadsb";
@@ -85,7 +90,8 @@ namespace {
     // A Mode-S BEAST frame (https://wiki.jetvision.de/wiki/Mode-S_Beast:Data_Output_Formats): escape,
     // frame type, 48 bit big endian 12MHz timestamp, signal, and the message; any 0x1a after the frame
     // type is doubled
-    std::string adsb_beast_frame(const std::string& msg, const struct timeval& ts) {
+    std::string adsb_beast_frame(const std::string& msg, const struct timeval& ts,
+            const kis_layer1_packinfo& sig) {
         std::string out;
         out.reserve(2 + (6 + 1 + msg.size()) * 2);
 
@@ -104,8 +110,12 @@ namespace {
         for (int i = 5; i >= 0; i--)
             put(static_cast<uint8_t>((ticks >> (i * 8)) & 0xFF));
 
-        // Signal level isn't known
-        put(0);
+        // BEAST signal is the amplitude relative to full scale, 0-255; the rtl-sdr
+        // sources report the level in dB relative to full scale
+        uint8_t level = 0;
+        if (sig.signal_type == kis_l1_signal_type_dbm && sig.signal_dbm < 0)
+            level = static_cast<uint8_t>(std::clamp(255.0 * std::pow(10.0, sig.signal_dbm / 20.0), 0.0, 255.0));
+        put(level);
 
         for (const auto c : msg)
             put(static_cast<uint8_t>(c));
@@ -147,6 +157,7 @@ kis_adsb_phy::kis_adsb_phy(int in_phyid) :
         Globalreg::fetch_mandatory_global_as<entry_tracker>();
     devicetracker =
         Globalreg::fetch_mandatory_global_as<device_tracker>();
+    devicetracker->get_cached_display_type("ADSB Transmitter", "ADSB");
     datasourcetracker = 
         Globalreg::fetch_mandatory_global_as<datasource_tracker>();
 
@@ -206,13 +217,10 @@ kis_adsb_phy::kis_adsb_phy(int in_phyid) :
                     if (!con->json()["uuid"].is_null()) {
                         src_uuid = string_to_n<uuid>(con->json()["uuid"].get<std::string>());
 
-                        if (src_uuid.error)
-                            throw std::runtime_error("invalid UUID");
-
                         auto ds = datasourcetracker->find_datasource(src_uuid);
 
                         if (ds != nullptr)
-                            throw std::runtime_error("datasource with that UUID already exists");
+                            throw kis_net_web_conflict_error(uuid_in_use_error);
                     } else {
                         src_uuid.generate_random_time_uuid();
                     }
@@ -234,7 +242,9 @@ kis_adsb_phy::kis_adsb_phy(int in_phyid) :
                     virtual_source->set_source_key(adler32_checksum(src_uuid.uuid_to_string()));
                     virtual_source->set_source_name(src_name);
 
-                    datasourcetracker->merge_source(virtual_source);
+                    // Another request can add the same UUID after the check above
+                    if (!datasourcetracker->merge_source(virtual_source))
+                        throw kis_net_web_conflict_error(uuid_in_use_error);
 
                     auto uri = fmt::format("/phy/ADSB/by-uuid/{}/proxy", src_uuid);
                     httpd->register_websocket_route(uri, {httpd->LOGON_ROLE, "datasource"}, {"ws"},
@@ -363,7 +373,8 @@ kis_adsb_phy::kis_adsb_phy(int in_phyid) :
                                     if (adsb_content.size() != 7 && adsb_content.size() != 14)
                                         return 0;
 
-                                    uptr->ws->write(adsb_beast_frame(adsb_content, in_pack->ts));
+                                    uptr->ws->write(adsb_beast_frame(adsb_content, in_pack->ts,
+                                                in_pack->signal_info));
                                 } catch (const std::exception& e) {
                                     return 0;
                                 }
@@ -452,11 +463,7 @@ kis_adsb_phy::kis_adsb_phy(int in_phyid) :
             std::make_shared<kis_net_web_function_endpoint>(
                 [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
 
-                auto srcuuid = 
-                    uuid(con->uri_params()[":uuid"]);
-
-                if (srcuuid.error)
-                    throw std::runtime_error("invalid UUID");
+                auto srcuuid = string_to_n<uuid>(con->uri_params()[":uuid"]);
 
                 auto ws = 
                     std::make_shared<kis_net_web_websocket_endpoint>(con,
@@ -582,7 +589,8 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
         return false;
     }
 
-    if (adsb_bin.length() == 0) {
+    // Mode S frames are 56 or 112 bits
+    if (adsb_bin.length() != 7 && adsb_bin.length() != 14) {
         return false;
     }
 
@@ -594,7 +602,7 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
     }
 
     auto icao = adsb_msg_get_icao(adsb_bin);
-    auto icao_s = fmt::format("{:x}", icao & 0x00FFFFFF);
+    auto icao_s = fmt::format("{:06x}", icao & 0x00FFFFFF);
     auto msgtype = adsb_msg_get_type(adsb_bin);
     auto msgsize = adsb_msg_len_by_type(msgtype);
 
@@ -605,7 +613,7 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
     std::string callsign;
     bool use_callsign = false;
 
-    unsigned long altitude = 0;
+    int altitude = 0;
     bool use_altitude = false;
 
     adsb_location location;
@@ -625,33 +633,20 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
             callsign = adsb_msg_get_flight(adsb_bin);
             use_callsign = true;
         } else if (msgme >= 9 && msgme <= 18) {
-            altitude = adsb_msg_get_ac12_altitude(adsb_bin);
-            use_altitude = true;
+            use_altitude = adsb_msg_get_ac12_altitude(adsb_bin, altitude);
 
             adsb_msg_get_airborne_position(adsb_bin, location);
             use_location = true;
-        } else if (msgme == 19 && (msgsubme >= 1 && msgsubme <= 4)) {
-            altitude = adsb_msg_get_ac12_altitude(adsb_bin);
-            use_altitude = true;
-
+        } else if (msgme == 19) {
+            // Velocity messages carry no altitude
             if (msgsubme == 1 || msgsubme == 2) {
-                speed = adsb_msg_get_airborne_velocity(adsb_bin);
-                use_speed = true;
-
-                if (adsb_msg_get_airborne_heading_valid(adsb_bin)) {
-                    heading = adsb_msg_get_airborne_heading(adsb_bin);
-                    use_heading = true;
-                }
+                use_speed = use_heading = adsb_msg_get_ground_velocity(adsb_bin, speed, heading);
             } else if (msgsubme == 3 || msgsubme == 4) {
-                if (adsb_msg_get_airborne_heading_valid(adsb_bin)) {
-                    heading = adsb_msg_get_airborne_heading(adsb_bin);
-                    use_heading = true;
-                }
+                use_heading = adsb_msg_get_sub3_heading(adsb_bin, heading);
             }
         }
     } else if (msgtype == 0 || msgtype == 4 || msgtype == 16 || msgtype == 20) {
-        altitude = adsb_msg_get_ac13_altitude(adsb_bin);
-        use_altitude = true;
+        use_altitude = adsb_msg_get_ac13_altitude(adsb_bin, altitude);
     }
 
     auto mac = icao_to_mac(icao);
@@ -673,7 +668,7 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
     // once the adsb device has merged it
     std::shared_ptr<kis_tracked_device_base> basedev =
         devicetracker->update_common_device(mac, this, packet,
-                (UCD_UPDATE_FREQUENCIES | UCD_UPDATE_PACKETS |
+                (UCD_UPDATE_FREQUENCIES | UCD_UPDATE_PACKETS | UCD_UPDATE_SIGNAL |
                  UCD_UPDATE_SEENBY | UCD_UPDATE_LOCATION), "ADSB");
 
     if (basedev == nullptr) {
@@ -684,12 +679,12 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
 
     basedev->set_manuf(rtl_manuf);
 
-    basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Airplane"));
+    basedev->set_display_type(devicetracker->get_cached_display_type("Airplane"));
     basedev->set_devicename(fmt::format("ADSB {}", dn));
 
     // Generate the adsb device record
     bool new_adsb = false;
-    std::stringstream new_ss;
+    censor::marked_string new_ss;
 
     auto adsbdev = 
         basedev->get_sub_as<adsb_tracked_adsb>(adsb_adsb_id);
@@ -699,7 +694,7 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
         basedev->insert(adsbdev);
         new_adsb = true;
 
-        new_ss << "Detected new ADSB device ICAO " << icao_s;
+        new_ss = censor::format("Detected new ADSB device ICAO {}", censor::ident(icao_s));
     }
 
     adsbdev->set_icao(icao_s);
@@ -719,15 +714,14 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
         }
 
         adsbdev->set_callsign(mangle_cs);
-        if (adsbdev->get_callsign() != "")
-            new_ss << adsbdev->get_callsign();
+        if (new_adsb && adsbdev->get_callsign() != "")
+            new_ss = censor::format("{}{}", new_ss, censor::ident(adsbdev->get_callsign()));
     }
 
-    if (icao_record != icaodb->get_unknown_icao()) {
-        new_ss << " " << icao_record->get_model();
-        new_ss << " " << icao_record->get_model_type();
-        new_ss << " " << icao_record->get_owner();
-        new_ss << " " << icao_record->get_atype()->get();
+    if (new_adsb && icao_record != icaodb->get_unknown_icao()) {
+        new_ss = censor::format("{} {} {} {} {}", new_ss, icao_record->get_model(),
+                icao_record->get_model_type(), censor::name(icao_record->get_owner()),
+                icao_record->get_atype()->get());
     }
 
     if (use_altitude) {
@@ -736,12 +730,13 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
     }
 
     if (use_speed) {
-        adsbdev->speed = (double) speed * 1.60934;
+        adsbdev->speed = speed * 1.852;
         adsbdev->update_location = true;
     }
 
     if (use_heading) {
         adsbdev->heading = heading;
+        adsbdev->heading_valid = true;
         adsbdev->update_location = true;
     }
 
@@ -770,36 +765,36 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
 
 
     if (new_adsb) {
-        _MSG_INFO("{}", new_ss.str());
+        _MSG_INFO("{}", new_ss);
     }
 
     if (icao_record != icaodb->get_unknown_icao()) {
         switch (icao_record->get_atype_short()) {
             case '1':
             case '7':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Glider"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Glider"));
                 break;
             case '2':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Balloon"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Balloon"));
                 break;
             case '3':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Blimp"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Blimp"));
                 break;
             case '4':
             case '5':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Airplane"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Airplane"));
                 break;
             case '6':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Helicopter"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Helicopter"));
                 break;
             case '8':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Parachute"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Parachute"));
                 break;
             case '9':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Gyroplane"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Gyroplane"));
                 break;
             default:
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Aircraft"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Aircraft"));
                 break;
         }
 
@@ -814,8 +809,11 @@ bool kis_adsb_phy::process_adsb_hex(nlohmann::json& json, const std::shared_ptr<
     if (adsbdev->update_location) {
         adsbdev->update_location = false;
 
+        // The position is as of its last decode; altitude and velocity messages in between
+        // don't make it any newer
         packet->reported_gps.set_reported(adsbdev->lat, adsbdev->lon, adsbdev->alt,
-                adsbdev->speed, adsbdev->heading, 0, packet->ts);
+                adsbdev->speed, adsbdev->heading_valid ? std::optional<double>(adsbdev->heading) : std::nullopt,
+                0, adsbdev->pos_tv);
 
         devicetracker->update_common_device(mac, this, packet, (UCD_UPDATE_REPORTED_LOCATION), "ADSB Transmitter");
     }
@@ -862,7 +860,7 @@ bool kis_adsb_phy::json_to_rtl(nlohmann::json& json, const std::shared_ptr<kis_p
     bool new_device;
     std::shared_ptr<kis_tracked_device_base> basedev =
         devicetracker->update_common_device(rtlmac, this, packet,
-                (UCD_UPDATE_FREQUENCIES | UCD_UPDATE_PACKETS |
+                (UCD_UPDATE_FREQUENCIES | UCD_UPDATE_PACKETS | UCD_UPDATE_SIGNAL |
                  UCD_UPDATE_SEENBY | UCD_UPDATE_LOCATION), "ADSB", new_device);
 
     kis_lock_guard<kis_mutex> lk(devicetracker->get_devicelist_mutex(), "adsb_json_to_rtl");
@@ -876,7 +874,7 @@ bool kis_adsb_phy::json_to_rtl(nlohmann::json& json, const std::shared_ptr<kis_p
     if (new_device) {
         basedev->set_manuf(rtl_manuf);
 
-        basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Airplane"));
+        basedev->set_display_type(devicetracker->get_cached_display_type("Airplane"));
         basedev->set_devicename(fmt::format("ADSB {}", dn));
     }
 
@@ -894,29 +892,29 @@ bool kis_adsb_phy::json_to_rtl(nlohmann::json& json, const std::shared_ptr<kis_p
         switch (icao->get_atype_short()) {
             case '1':
             case '7':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Glider"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Glider"));
                 break;
             case '2':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Balloon"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Balloon"));
                 break;
             case '3':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Blimp"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Blimp"));
                 break;
             case '4':
             case '5':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Airplane"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Airplane"));
                 break;
             case '6':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Helicopter"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Helicopter"));
                 break;
             case '8':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Parachute"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Parachute"));
                 break;
             case '9':
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Gyroplane"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Gyroplane"));
                 break;
             default:
-                basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Aircraft"));
+                basedev->set_display_type(devicetracker->get_cached_display_type("Aircraft"));
                 break;
         }
 
@@ -940,10 +938,9 @@ bool kis_adsb_phy::json_to_rtl(nlohmann::json& json, const std::shared_ptr<kis_p
     if (adsbdev->update_location) {
         adsbdev->update_location = false;
 
-        struct timeval now;
-        gettimeofday(&now, NULL);
         packet->reported_gps.set_reported(adsbdev->lat, adsbdev->lon, adsbdev->alt,
-                adsbdev->speed, adsbdev->heading, 0, now);
+                adsbdev->speed, adsbdev->heading_valid ? std::optional<double>(adsbdev->heading) : std::nullopt,
+                0, adsbdev->pos_tv);
 
         devicetracker->update_common_device(rtlmac, this, packet,
                 (UCD_UPDATE_REPORTED_LOCATION), "ADSB Transmitter");
@@ -969,7 +966,7 @@ std::shared_ptr<adsb_tracked_adsb> kis_adsb_phy::add_adsb(const std::shared_ptr<
 
     auto icao_j = json["icao"];
     bool new_adsb = false;
-    std::stringstream new_ss;
+    censor::marked_string new_ss;
 
     if (!icao_j.is_null()) {
         auto adsbdev = 
@@ -980,7 +977,7 @@ std::shared_ptr<adsb_tracked_adsb> kis_adsb_phy::add_adsb(const std::shared_ptr<
             rtlholder->insert(adsbdev);
             new_adsb = true;
 
-            new_ss << "Detected new ADSB device ICAO " << icao_j;
+            new_ss = censor::format("Detected new ADSB device ICAO {}", censor::ident(icao_j.dump()));
         }
 
         adsbdev->set_icao(icao_j);
@@ -1001,15 +998,14 @@ std::shared_ptr<adsb_tracked_adsb> kis_adsb_phy::add_adsb(const std::shared_ptr<
             }
 
             adsbdev->set_callsign(mangle_cs);
-            if (adsbdev->get_callsign() != "")
-                new_ss << adsbdev->get_callsign();
+            if (new_adsb && adsbdev->get_callsign() != "")
+                new_ss = censor::format("{}{}", new_ss, censor::ident(adsbdev->get_callsign()));
         }
 
-        if (icao_record != icaodb->get_unknown_icao()) {
-            new_ss << " " << icao_record->get_model();
-            new_ss << " " << icao_record->get_model_type();
-            new_ss << " " << icao_record->get_owner();
-            new_ss << " " << icao_record->get_atype()->get();
+        if (new_adsb && icao_record != icaodb->get_unknown_icao()) {
+            new_ss = censor::format("{} {} {} {} {}", new_ss, icao_record->get_model(),
+                    icao_record->get_model_type(), censor::name(icao_record->get_owner()),
+                    icao_record->get_atype()->get());
         }
 
         auto altitude_j = json["altitude"];
@@ -1020,13 +1016,14 @@ std::shared_ptr<adsb_tracked_adsb> kis_adsb_phy::add_adsb(const std::shared_ptr<
 
         auto speed_j = json["speed"];
         if (speed_j.is_number()) {
-            adsbdev->speed = speed_j.get<double>() * 1.60934;
+            adsbdev->speed = speed_j.get<double>() * 1.852;
             adsbdev->update_location = true;
         }
 
         auto heading_j = json["heading"];
-        if (heading_j.is_number()) {
+        if (heading_j.is_number() && heading_j.get<double>() >= 0 && heading_j.get<double>() <= 360) {
             adsbdev->heading = heading_j.get<double>();
+            adsbdev->heading_valid = true;
             adsbdev->update_location = true;
         }
 
@@ -1064,7 +1061,7 @@ std::shared_ptr<adsb_tracked_adsb> kis_adsb_phy::add_adsb(const std::shared_ptr<
         } catch (...) { }
 
         if (new_adsb) {
-            _MSG_INFO("{}", new_ss.str());
+            _MSG_INFO("{}", new_ss);
         }
         
         return adsbdev;
@@ -1260,6 +1257,7 @@ void kis_adsb_phy::decode_cpr(const std::shared_ptr<adsb_tracked_adsb>& adsb,
     if (adsb->lon > 180)
         adsb->lon -= 360;
 
+    adsb->pos_tv = packet->ts;
     adsb->update_location = true;
 }
 
@@ -1351,6 +1349,8 @@ size_t kis_adsb_phy::adsb_msg_len_by_type(uint8_t type) {
     switch (type) {
         case 16:
         case 7:
+        case 17:
+        case 18:
         case 19:
         case 20:
         case 21:
@@ -1395,11 +1395,6 @@ uint32_t kis_adsb_phy::adsb_msg_get_icao(const std::string& u8_buf) const {
     return icao;
 }
 
-uint8_t kis_adsb_phy::adsb_msg_get_fs(const std::string& u8_buf) const {
-    auto buf = reinterpret_cast<const uint8_t *>(u8_buf.data());
-    return buf[0] & 7;
-}
-
 uint8_t kis_adsb_phy::adsb_msg_get_me_type(const std::string& u8_buf) const {
     auto buf = reinterpret_cast<const uint8_t *>(u8_buf.data());
     return buf[4] >> 3;
@@ -1410,39 +1405,37 @@ uint8_t kis_adsb_phy::adsb_msg_get_me_subtype(const std::string& u8_buf) const {
     return buf[4] & 7;
 }
 
-int kis_adsb_phy::adsb_msg_get_ac13_altitude(const std::string& u8_buf) const {
+bool kis_adsb_phy::adsb_msg_get_ac13_altitude(const std::string& u8_buf, int& alt) const {
     auto buf = reinterpret_cast<const uint8_t *>(u8_buf.data());
     int m_bit = buf[3] & (1 << 6);
     int q_bit = buf[3] & (1 << 4);
 
-    if (!m_bit) {
-        if (q_bit) {
-            int n = (buf[2] & 31) << 6;
-            n |= (buf[3] & 0x80) >> 2;
-            n |= (buf[3] & 0x20) >> 1;
-            n |= (buf[3] & 0x15);
+    // Metric and Gillham coded altitudes aren't decoded
+    if (m_bit || !q_bit)
+        return false;
 
-            return n * 25 - 1000;
-        }
-    }
+    int n = (buf[2] & 31) << 6;
+    n |= (buf[3] & 0x80) >> 2;
+    n |= (buf[3] & 0x20) >> 1;
+    n |= (buf[3] & 0x0F);
 
-    return 0;
+    alt = n * 25 - 1000;
+    return true;
 }
 
-int kis_adsb_phy::adsb_msg_get_ac12_altitude(const std::string& u8_buf) const {
+bool kis_adsb_phy::adsb_msg_get_ac12_altitude(const std::string& u8_buf, int& alt) const {
     auto buf = reinterpret_cast<const uint8_t *>(u8_buf.data());
     int q_bit = buf[5] & 1;
-    int n = 0;
 
-    if (q_bit) {
-        // Extract the 11bit integer after removing bit 0
-        n = (buf[5] >> 1) << 4;
-        n |= (buf[6] & 0xF0) >> 4;
+    if (!q_bit)
+        return false;
 
-        return n * 25 - 1000;
-    }
+    // Extract the 11bit integer after removing bit 0
+    int n = (buf[5] >> 1) << 4;
+    n |= (buf[6] & 0xF0) >> 4;
 
-    return 0;
+    alt = n * 25 - 1000;
+    return true;
 }
 
 std::string kis_adsb_phy::adsb_msg_get_flight(const std::string& u8_buf) const {
@@ -1485,29 +1478,10 @@ void kis_adsb_phy::adsb_msg_get_airborne_position(const std::string& u8_buf, kis
 
 }
 
-double kis_adsb_phy::adsb_msg_get_airborne_velocity(const std::string& u8_buf) const {
-    // Get airborne velocity from message 17
-    // Synthesized from the EW/NS velocities
-    auto buf = reinterpret_cast<const uint8_t *>(u8_buf.data());
-
-    // int ew_dir = (buf[5] & 4) >> 2;
-    int ew_velocity = ((buf[5] & 3) << 8) | buf[6];
-    // int ns_dir = (buf[7] & 0x80) >> 7;
-    int ns_velocity = ((buf[7] & 0x7f) << 3) | ((buf[8] & 0xe0) >> 5);
-
-    double velocity = sqrt(ns_velocity * ns_velocity + ew_velocity * ew_velocity);
-
-    return velocity;
-}
-
-bool kis_adsb_phy::adsb_msg_get_airborne_heading_valid(const std::string& u8_buf) const {
-    auto buf = reinterpret_cast<const uint8_t *>(u8_buf.data());
-    return buf[5] & (1 << 2);
-}
-
-double kis_adsb_phy::adsb_msg_get_airborne_heading(const std::string& u8_buf) const {
-    // Airborne heading from message 17 
-    // Synthesized from EW/NS headings
+bool kis_adsb_phy::adsb_msg_get_ground_velocity(const std::string& u8_buf, double& speed,
+        double& heading) const {
+    // East-west and north-south velocity from msg17 type 19 subtypes 1 and 2, in knots;
+    // 0 is no velocity, otherwise the velocity is one less, and 4 times that for subtype 2
     auto buf = reinterpret_cast<const uint8_t *>(u8_buf.data());
 
     int ew_dir = (buf[5] & 4) >> 2;
@@ -1515,38 +1489,33 @@ double kis_adsb_phy::adsb_msg_get_airborne_heading(const std::string& u8_buf) co
     int ns_dir = (buf[7] & 0x80) >> 7;
     int ns_velocity = ((buf[7] & 0x7f) << 3) | ((buf[8] & 0xe0) >> 5);
 
-    if (ew_dir)
-        ew_velocity *= -1;
-    
-    if (ns_dir)
-        ns_velocity *= -1;
-    
-    double heading = atan2(ew_velocity, ns_velocity);
+    if (ew_velocity == 0 || ns_velocity == 0)
+        return false;
 
-    heading = heading * 360 / (M_PI * 2);
-    
+    const int scale = adsb_msg_get_me_subtype(u8_buf) == 2 ? 4 : 1;
+    double ew = (ew_velocity - 1) * scale * (ew_dir ? -1 : 1);
+    double ns = (ns_velocity - 1) * scale * (ns_dir ? -1 : 1);
+
+    speed = sqrt(ew * ew + ns * ns);
+
+    heading = atan2(ew, ns) * 360 / (M_PI * 2);
     if (heading < 0)
         heading += 360;
-    
-    return heading;
+
+    return true;
 }
 
-double kis_adsb_phy::adsb_msg_get_sub3_heading(const std::string& u8_buf) const {
-    // Direct heading from msg17 sub3 and sub4
+bool kis_adsb_phy::adsb_msg_get_sub3_heading(const std::string& u8_buf, double& heading) const {
+    // Magnetic heading from msg17 type 19 subtypes 3 and 4, when its status bit is set
     auto buf = reinterpret_cast<const uint8_t *>(u8_buf.data());
-       
+
     if (!(buf[5] & (1 << 2)))
-        return -1;
+        return false;
 
-    int iheading = (buf[5] & 3) << 5;
-    iheading |= buf[6] >> 3;
-    double heading = iheading * (double) (360.0 / 128);
+    int iheading = ((buf[5] & 3) << 8) | buf[6];
+    heading = iheading * (360.0 / 1024);
 
-    if (heading < 0)
-        heading += 360;
-
-    return heading;
-
+    return true;
 }
 
 uint32_t kis_adsb_phy::modes_checksum(const std::string& u8_buf) {
@@ -1554,8 +1523,8 @@ uint32_t kis_adsb_phy::modes_checksum(const std::string& u8_buf) {
     uint32_t crc = 0;
     size_t offset = 0; 
 
-    if (u8_buf.size() < 7)
-        return 0; 
+    if (u8_buf.size() != 7 && u8_buf.size() != 14)
+        return 0;
 
     if (u8_buf.size() != 14) 
         offset = 112 - 56;

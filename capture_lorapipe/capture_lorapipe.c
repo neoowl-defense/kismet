@@ -18,6 +18,7 @@
 
 #include "../capture_framework.h"
 #include "../config.h"
+#include "../device_open.h"
 
 #define BUFFER_SIZE     4096
 
@@ -214,6 +215,31 @@ int get_baud(int baud) {
         case 4000000: return B4000000;
         default: return -1;
     }
+}
+
+/* A decimal baud= value up to the highest rate get_baud() knows; signs,
+ * trailing junk and values that would wrap are -1; spaces around it are
+ * skipped */
+static int parse_baud(const char *str) {
+    char *end;
+    long v;
+
+    if (str == NULL)
+        return -1;
+
+    str += strspn(str, " \t\r\n");
+
+    if (str[0] < '0' || str[0] > '9')
+        return -1;
+
+    errno = 0;
+    v = strtol(str, &end, 10);
+    end += strspn(end, " \t\r\n");
+
+    if (errno != 0 || *end != '\0' || v <= 0 || v > 4000000)
+        return -1;
+
+    return (int) v;
 }
 
 static uint64_t monotonic_ms(void) {
@@ -894,17 +920,6 @@ static void lock_serial_cmd(local_lorapipe_t *local) {
     atomic_fetch_sub(&local->cmd_waiting, 1);
 }
 
-bool send_command(kis_capture_handler_t *caph, const char *command, size_t len, char *msg) {
-    local_lorapipe_t *local = (local_lorapipe_t *) caph->userdata;
-    bool ret;
-
-    lock_serial_cmd(local);
-    ret = send_command_locked(local, command, len, msg) > 0;
-    pthread_mutex_unlock(&local->serial_mutex);
-
-    return ret;
-}
-
 /* returns 1 on success, 0 if the radio rejected the channel, and -1 on failure */
 int set_channel(kis_capture_handler_t *caph, const char *channel, char *msg) {
     local_lorapipe_t *local = (local_lorapipe_t *) caph->userdata;
@@ -1181,7 +1196,7 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
     interface = strndup(placeholder, placeholder_len);
     if (interface == NULL) {
         snprintf(msg, STATUS_MAX, "Out of memory");
-        return 0;
+        return -1;
     }
 
     if (strstr(interface, "lorapipe") != interface) {
@@ -1196,7 +1211,7 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
         device = strndup(placeholder, placeholder_len);
         if (device == NULL) {
             snprintf(msg, STATUS_MAX, "Out of memory");
-            return 0;
+            return -1;
         }
     } else {
         snprintf(msg, STATUS_MAX, "Expected device= path to serial device in definition");
@@ -1214,6 +1229,11 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
     }
 
     free(device);
+
+    if (*uuid == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
 
     /* channels depend on region= and are provided at open */
 
@@ -1244,12 +1264,20 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return -1;
     }
 
-    local->interface = strndup(placeholder, placeholder_len);
+    if ((local->interface = strndup(placeholder, placeholder_len)) == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
 
     if ((placeholder_len = cf_find_flag(&placeholder, "name", definition)) > 0) {
         local->name = strndup(placeholder, placeholder_len);
     } else {
         local->name = strdup(local->interface);
+    }
+
+    if (local->name == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
     }
 
     if ((placeholder_len = cf_find_flag(&placeholder, "device", definition)) > 0) {
@@ -1271,11 +1299,18 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
             free(device);
             return -1;
         }
-        int req_baud = atoi(localbaudratestr);
+        int req_baud = parse_baud(localbaudratestr);
+        if (req_baud < 0) {
+            snprintf(msg, STATUS_MAX, "%s invalid baud= value in source definition",
+                    local->name);
+            free(localbaudratestr);
+            free(device);
+            return -1;
+        }
         free(localbaudratestr);
         int b = get_baud(req_baud);
         if (b < 0) {
-            snprintf(msg, STATUS_MAX, "%s unsupported baud= value", local->name);
+            snprintf(msg, STATUS_MAX, "%s unsupported baud=%d", local->name, req_baud);
             free(device);
             return -1;
         }
@@ -1321,6 +1356,12 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
                 strlen("kismet_cap_lorapipe")) & 0xFFFFFFFF,
             adler32_csum((unsigned char *) device, strlen(device)));
         *uuid = strdup(errstr);
+    }
+
+    if (*uuid == NULL) {
+        snprintf(msg, STATUS_MAX, "%s out of memory", local->name);
+        free(device);
+        return -1;
     }
 
     /* start on channel=, or the first usable channels= entry, or the region default */
@@ -1394,11 +1435,11 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
     pthread_mutex_lock(&local->serial_mutex);
 
-    local->fd = open(device, O_RDWR | O_NOCTTY);
+    local->fd = cf_open_device(device, O_RDWR, CF_DEVICE_TTY, errstr, STATUS_MAX);
 
     if (local->fd < 0) {
         snprintf(msg, STATUS_MAX, "%s failed to open serial device - %s",
-            local->name, strerror(errno));
+            local->name, errstr);
         pthread_mutex_unlock(&(local->serial_mutex));
         free(device);
         free(localchan);
@@ -1406,6 +1447,16 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     }
 
     free(device);
+
+    /* Root was needed only for the open */
+    if (cf_drop_to_real_ids() < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not drop root privileges", local->name);
+        close(local->fd);
+        local->fd = -1;
+        pthread_mutex_unlock(&(local->serial_mutex));
+        free(localchan);
+        return -1;
+    }
 
     tcgetattr(local->fd, &local->oldtio);
     local->newtio = local->oldtio;
@@ -1581,6 +1632,18 @@ int main(int argc, char *argv[]) {
     }
 
     cf_handler_remote_capture(caph);
+
+    /* Jail our ns */
+    cf_jail_filesystem(caph);
+
+    /* Strip our privs */
+    cf_drop_most_caps(caph);
+
+    /* So the capture threads lose their capabilities too when the open drops root */
+    if (cf_clear_keepcaps() < 0) {
+        fprintf(stderr, "FATAL: could not clear keep-caps: %s\n", strerror(errno));
+        return -1;
+    }
 
     cf_handler_loop(caph);
 

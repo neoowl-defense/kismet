@@ -1,14 +1,15 @@
 include ../Makefile.inc
 
 MONITOR_OBJS = \
-	capture_ubertooth_one.c.o
+	capture_ubertooth_one.c.o \
+	ubertooth_bredr.c.o
 
 MONITOR_BIN = kismet_cap_ubertooth_one
 
 all: $(MONITOR_BIN)
 
 $(MONITOR_BIN):	$(MONITOR_OBJS) $(patsubst %c.o,%c.d,$(MONITOR_OBJS)) ../libkismetdatasource.a
-		$(CCLD) $(LDFLAGS) -o $(MONITOR_BIN) $(MONITOR_OBJS) ../libkismetdatasource.a $(LIBUBERTOOTHLIBS) $(LIBUSBLIBS) $(DATASOURCE_LIBS) -fPIC
+		$(CCLD) $(LDFLAGS) -o $(MONITOR_BIN) $(MONITOR_OBJS) ../libkismetdatasource.a $(LIBUBERTOOTHLIBS) $(LIBBTBBLIBS) $(LIBUSBLIBS) $(DATASOURCE_LIBS) -fPIC
 
 clean:
 	@-rm -f $(MONITOR_BIN)
@@ -17,10 +18,9 @@ clean:
 
 %.c.o:	%.c
 %.c.o : %.c %.c.d
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) $(LIBUBERTOOTHCFLAGS) $(LIBBTBBCFLAGS) -c $*.c -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIBUSBCFLAGS) $(LIBUBERTOOTHCFLAGS) $(LIBBTBBCFLAGS) -c $*.c -o $@ -MMD -MP -MT $@ -MF $(@:.o=.d)
 
-%.c.d:	%.c
-	$(CC) -MM $(CFLAGS) $(LIBUSBCFLAGS) $(LIBUBERTOOTHCFLAGS) $(LIBBTBBCFLAGS) $(CPPFLAGS) $*.c | sed -e "s/\.o/\.c.o/" > $*.c.d
+%.c.d: ;
 
 .PRECIOUS: %.c.d
 

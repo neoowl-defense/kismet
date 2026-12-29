@@ -22,6 +22,7 @@
 
 #include "configfile.h"
 #include "entrytracker.h"
+#include "kis_net_beast_httpd.h"
 #include "messagebus.h"
 
 size_t kis_bt_id_table::load(gzFile file) {
@@ -87,30 +88,37 @@ kis_bt_oid::kis_bt_oid() {
     auto entrytracker = Globalreg::fetch_mandatory_global_as<entry_tracker>();
 
     oid_id =
-        entrytracker->register_field("kismet.device.base.btoid",
-                tracker_element_factory<tracker_element_string>(), "Bluetooth OID name");
+        entrytracker->register_field("bluetooth.uuid_name",
+                tracker_element_factory<tracker_element_string>(), "Bluetooth UUID name");
 
     unknown_oid = std::make_shared<tracker_element_string>(oid_id);
     unknown_oid->set("Unknown");
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("btoid_lookup", true) == false) {
+    auto httpd = Globalreg::fetch_mandatory_global_as<kis_net_beast_httpd>();
+    httpd->register_route("/phy/bluetooth/uuid_names", {"POST"}, httpd->RO_ROLE, {},
+            std::make_shared<kis_net_web_tracked_endpoint>(
+                [this](std::shared_ptr<kis_net_beast_httpd_connection> con) {
+                    return uuid_names_endpoint(con);
+                }));
+
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.btoid.lookup", true) == false) {
         _MSG_INFO("Disabling Bluetooth OID name lookup");
         return;
     }
 
-    for (auto o : Globalreg::globalreg->kismet_config->fetch_opt_vec("btoid")) {
+    for (auto o : Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.btoid.entry")) {
         auto o_pair = str_tokenize(o, ",");
         unsigned int oid;
 
         if (o_pair.size() != 2) {
-            _MSG_ERROR("Expected 'btoid=AABB,Name' for a config file OID record.");
+            _MSG_ERROR("Expected 'kismet.btoid.entry=AABB,Name' for a config file OID record.");
             continue;
         }
 
         try {
-            oid = string_to_n<unsigned int>(o_pair[0], std::hex);
+            oid = string_to_n<unsigned int>(o_pair[0], 16);
         } catch (const std::runtime_error& e) {
-            _MSG_ERROR("Expected 'btoid=AABB,Name' for a config file OID record.");
+            _MSG_ERROR("Expected 'kismet.btoid.entry=AABB,Name' for a config file OID record.");
             continue;
         }
 
@@ -121,7 +129,7 @@ kis_bt_oid::kis_bt_oid() {
     }
 
     auto fname = 
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("btoidfile", "%S/kismet/kismet_bluetooth_ids.txt");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("kismet.btoid.file", "%S/kismet/kismet_bluetooth_ids.txt.gz");
 
     auto expanded = Globalreg::globalreg->kismet_config->expand_log_path(fname, "", "", 0, 1);
 
@@ -181,6 +189,73 @@ bool kis_bt_oid::is_unknown_oid(std::shared_ptr<tracker_element_string> in_oid) 
     return in_oid == unknown_oid;
 }
 
+namespace {
+
+constexpr size_t max_uuid_names = 64;
+
+constexpr bool all_hex(const char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        const char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return false;
+    }
+    return len > 0;
+}
+
+// The assigned 16-bit number of a lowercase UUID: 'feaf', '0000feaf', or the 128-bit
+// Bluetooth base form '0000feaf-0000-1000-8000-00805f9b34fb'
+bool assigned_uuid16(const std::string& u, uint32_t& out) {
+    static constexpr char base_suffix[] = "-0000-1000-8000-00805f9b34fb";
+    std::string hex;
+
+    if (u.size() == 4 && all_hex(u.data(), 4))
+        hex = u;
+    else if (u.size() == 8 && all_hex(u.data(), 8) && u.compare(0, 4, "0000") == 0)
+        hex = u.substr(4);
+    else if (u.size() == 36 && all_hex(u.data(), 8) && u.compare(0, 4, "0000") == 0 &&
+            u.compare(8, std::string::npos, base_suffix) == 0)
+        hex = u.substr(4, 4);
+    else
+        return false;
+
+    out = std::stoul(hex, nullptr, 16);
+    return true;
+}
+
+}
+
+std::shared_ptr<tracker_element> kis_bt_oid::uuid_names_endpoint(
+        std::shared_ptr<kis_net_beast_httpd_connection> con) {
+    auto ret = std::make_shared<tracker_element_string_map>();
+
+    const auto& j = con->json();
+    const auto ju = j.is_object() ? j.find("uuids") : j.end();
+    if (ju == j.end() || !ju->is_array() || ju->size() > max_uuid_names) {
+        con->set_status(400);
+        return ret;
+    }
+
+    for (const auto& e : *ju) {
+        if (!e.is_string())
+            continue;
+
+        auto u = e.get<std::string>();
+        if (u.size() > 36)
+            continue;
+        std::transform(u.begin(), u.end(), u.begin(), [](unsigned char c) { return std::tolower(c); });
+
+        uint32_t id;
+        if (!assigned_uuid16(u, id))
+            continue;
+
+        auto name = lookup_oid(id);
+        if (name != nullptr && !is_unknown_oid(name))
+            ret->replace(u, name);
+    }
+
+    return ret;
+}
+
 
 kis_bt_manuf::kis_bt_manuf() {
     mutex.set_name("kis_bt_manuf");
@@ -188,30 +263,34 @@ kis_bt_manuf::kis_bt_manuf() {
     auto entrytracker = Globalreg::fetch_mandatory_global_as<entry_tracker>();
 
     manuf_id =
-        entrytracker->register_field("kismet.device.base.btmanuf",
-                tracker_element_factory<tracker_element_string>(), "Bluetooth manufacturer name");
+        entrytracker->register_field("bluetooth.company_name",
+                tracker_element_factory<tracker_element_string>(), "Bluetooth company name");
+
+    device_manuf_id =
+        entrytracker->register_field("kismet.device.base.manuf",
+                tracker_element_factory<tracker_element_string>(), "manufacturer name");
 
     unknown_manuf = std::make_shared<tracker_element_string>(manuf_id);
     unknown_manuf->set("Unknown");
 
-    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("btmanuf_lookup", true) == false) {
+    if (Globalreg::globalreg->kismet_config->fetch_opt_bool("kismet.btmanuf.lookup", true) == false) {
         _MSG_INFO("Disabling Bluetooth manufacturer name lookup");
         return;
     }
 
-    for (auto m : Globalreg::globalreg->kismet_config->fetch_opt_vec("btmanuf")) {
+    for (auto m : Globalreg::globalreg->kismet_config->fetch_opt_vec("kismet.btmanuf.entry")) {
         auto m_pair = str_tokenize(m, ",");
         unsigned int id;
 
         if (m_pair.size() != 2) {
-            _MSG_ERROR("Expected 'btmanuf=AABB,Name' for a config file manufacturer record.");
+            _MSG_ERROR("Expected 'kismet.btmanuf.entry=AABB,Name' for a config file manufacturer record.");
             continue;
         }
 
         try {
-            id = string_to_n<unsigned int>(m_pair[0], std::hex);
+            id = string_to_n<unsigned int>(m_pair[0], 16);
         } catch (const std::runtime_error& e) {
-            _MSG_ERROR("Expected 'btmanuf=AABB,Name' for a config file manufacturer record.");
+            _MSG_ERROR("Expected 'kismet.btmanuf.entry=AABB,Name' for a config file manufacturer record.");
             continue;
         }
 
@@ -222,7 +301,7 @@ kis_bt_manuf::kis_bt_manuf() {
     }
 
     auto fname = 
-        Globalreg::globalreg->kismet_config->fetch_opt_dfl("btmanuffile", "%S/kismet/kismet_bluetooth_manuf.txt");
+        Globalreg::globalreg->kismet_config->fetch_opt_dfl("kismet.btmanuf.file", "%S/kismet/kismet_bluetooth_manuf.txt.gz");
 
     auto expanded = Globalreg::globalreg->kismet_config->expand_log_path(fname, "", "", 0, 1);
 
@@ -276,6 +355,25 @@ std::shared_ptr<tracker_element_string> kis_bt_manuf::lookup_manuf(uint32_t in_i
     // Another thread may have resolved it first; keep one shared record per ID
     kis_lock_guard<kis_mutex> lk(mutex, "kis_bt_manuf lookup_manuf insert");
     return manuf_map.try_emplace(in_id, manuf_data{in_id, manuf}).first->second.manuf;
+}
+
+std::shared_ptr<tracker_element_string> kis_bt_manuf::lookup_device_manuf(uint32_t in_manuf) {
+    auto name = lookup_manuf(in_manuf);
+
+    if (name == unknown_manuf)
+        return nullptr;
+
+    // One record per company, shared by every device
+    kis_lock_guard<kis_mutex> lk(mutex, "kis_bt_manuf lookup_device_manuf");
+
+    auto di = device_manuf_map.find(in_manuf);
+    if (di != device_manuf_map.end())
+        return di->second;
+
+    auto m = std::make_shared<tracker_element_string>(device_manuf_id, name->get());
+    device_manuf_map.emplace(in_manuf, m);
+
+    return m;
 }
 
 bool kis_bt_manuf::is_unknown_manuf(std::shared_ptr<tracker_element_string> in_manuf) {

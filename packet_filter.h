@@ -23,6 +23,10 @@
 #include "trackedcomponent.h"
 #include "eventbus.h"
 #include "kis_net_beast_httpd.h"
+#include "mac_filter_request.h"
+
+#include <atomic>
+#include <shared_mutex>
 
 // Common packet filter mechanism which can be used in multiple locations;
 // implements basic default behavior, filtering by address, and REST endpoints.
@@ -40,14 +44,19 @@ public:
     __ProxyGet(filter_id, std::string, std::string, filter_id);
     __ProxyGet(filter_description, std::string, std::string, filter_description);
     __ProxyGet(filter_type, std::string, std::string, filter_type);
-    __Proxy(filter_default, uint8_t, bool, bool, filter_default);
+
+    // The packet path reads the default from an atomic copy; the tracked element is what the
+    // REST API shows, and set_filter_default changes both under mutex.  Relaxed: the flag
+    // publishes no other data.
+    bool get_filter_default() const {
+        return filter_default_fast.load(std::memory_order_relaxed);
+    }
+    void set_filter_default(bool in_default);
 
     virtual bool filter_packet(std::shared_ptr<kis_packet> packet) = 0;
     virtual bool filter_packet(const kis_packet* packet) = 0;
 
 protected:
-    bool filterstring_to_bool(const std::string& str);
-
     __ProxySet(filter_id, std::string, std::string, filter_id);
     __ProxySet(filter_description, std::string, std::string, filter_description);
     __ProxySet(filter_type, std::string, std::string, filter_type);
@@ -69,6 +78,7 @@ protected:
     std::shared_ptr<tracker_element_string> filter_description;
     std::shared_ptr<tracker_element_string> filter_type;
     std::shared_ptr<tracker_element_uint8> filter_default;
+    std::atomic<bool> filter_default_fast{false};
 
     // Default endpoint
     void default_set_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con);
@@ -84,7 +94,8 @@ protected:
 // Filters can be applied to 'ANY', source, destination, network, or transmitter
 // (in wifi terms, source, dest, bssid, or 4mac transmitter for wds).
 // Filters are true (filter/reject packet), or false (pass packet).  Packets not matched
-// by any filter are passed to the default filter term.
+// by any address filter take the phy's '*' entry, the first set of source, destination,
+// network, other and any, and then the default filter term.
 class packet_filter_mac_addr : public packet_filter {
 public:
     packet_filter_mac_addr(const std::string& in_id, const std::string& in_description);
@@ -93,12 +104,18 @@ public:
     virtual bool filter_packet(std::shared_ptr<kis_packet> packet) override;
     virtual bool filter_packet(const kis_packet* packet) override;
 
-    // We use strings for blocks here for maximum flexibility in the future since
-    // *adding* a filter should be a relatively non-realtime task
+    // One-entry wrappers around set_filters/remove_filters, which the REST routes call;
+    // subclasses override those
     virtual void set_filter(mac_addr in_mac, const std::string& in_phy,
             const std::string& in_block, bool value);
     virtual void remove_filter(mac_addr in_mac, const std::string &in_phy,
             const std::string& in_block);
+
+    // A whole batch under one hold of each lock, so the packet path never sees part of it
+    virtual void set_filters(const std::vector<std::pair<mac_addr, bool>>& in_entries,
+            const std::string& in_phy, mac_filter_block in_block);
+    virtual void remove_filters(const std::vector<mac_addr>& in_macs, const std::string& in_phy,
+            mac_filter_block in_block);
 
 protected:
     virtual void register_fields() override {
@@ -107,6 +124,14 @@ protected:
 		// Phy-based map
         register_field("kismet.packetfilter.macaddr.blocks_by_phy",
                 "MAC address filters", &filter_phy_blocks);
+
+        register_field("kismet.packetfilter.macaddr.phy_wide",
+                "Phy-wide ('*') filters by block, used when no address filter matches", &filter_phy_wide);
+
+        filter_phy_wide_blocks_id =
+            register_field("kismet.packetfilter.macaddr.phy_wide_blocks",
+                    tracker_element_factory<tracker_element_string_map>(),
+                    "Phy-wide filter values by block");
 
         filter_sub_value_id =
             register_field("kismet.packetfilter.macaddr.value",
@@ -145,24 +170,48 @@ protected:
 
 	void update_phy_map(std::shared_ptr<eventbus_event> evt);
 
-    int filter_sub_value_id, filter_source_id, filter_dest_id,
-        filter_network_id, filter_other_id, filter_any_id;
+    int filter_sub_value_id = -1, filter_source_id = -1, filter_dest_id = -1,
+        filter_network_id = -1, filter_other_id = -1, filter_any_id = -1,
+        filter_phy_wide_blocks_id = -1;
 
-    // Externally exposed tracked table
+    // Externally exposed tracked tables; the phy-wide one is phy -> block name -> value
     std::shared_ptr<tracker_element_string_map> filter_phy_blocks;
+    std::shared_ptr<tracker_element_string_map> filter_phy_wide;
 
     struct phy_filter_group {
-        std::map<mac_addr, bool> filter_source;
-        std::map<mac_addr, bool> filter_dest;
-        std::map<mac_addr, bool> filter_network;
-        std::map<mac_addr, bool> filter_other;
-        std::map<mac_addr, bool> filter_any;
+        mac_filter_entries filter_source;
+        mac_filter_entries filter_dest;
+        mac_filter_entries filter_network;
+        mac_filter_entries filter_other;
+        mac_filter_entries filter_any;
     };
 
-	// Internal fast lookup tables per-phy we use for actual filtering
+    // Lock order: mutex, then the device tracker's phy lookup, then phy_mac_filter_mutex.
+    // filter_packet takes only the shared phy_mac_filter_mutex and the default atomic.
+
+	// Internal fast lookup tables per-phy we use for actual filtering; read per packet
+	// under a shared lock, changed under an exclusive one with mutex held
 	std::map<int, struct phy_filter_group> phy_mac_filter_map;
-	// Internal unknown phy map for filters registered before we had a phy ID
+	std::shared_mutex phy_mac_filter_mutex;
+	// Internal unknown phy map for filters registered before we had a phy ID; under mutex
 	std::map<std::string, struct phy_filter_group> unknown_phy_mac_filter_map;
+
+    static mac_filter_entries phy_filter_group::*group_block(mac_filter_block in_block);
+    int block_field_id(mac_filter_block in_block) const;
+
+    // Sets or removes the tracked phy-wide entry of a block.  Needs mutex.
+    void set_tracked_phy_wide(const std::string& in_phy, mac_filter_block in_block, bool in_value);
+    void remove_tracked_phy_wide(const std::string& in_phy, mac_filter_block in_block);
+
+    // The tracked block map shown by the REST API, created with all five blocks of the phy when
+    // in_create is set; nullptr when it doesn't exist.  Needs mutex.
+    std::shared_ptr<tracker_element_macfilter_map> tracked_block(const std::string& in_phy,
+            mac_filter_block in_block, bool in_create);
+
+    // The fast-table group of a registered phy, with any filters cached under its name before
+    // it registered folded in (entries already in the group win); nullptr when there is none
+    // and in_create is false.  Needs mutex and the exclusive phy_mac_filter_mutex.
+    phy_filter_group *known_group(int in_phy_id, const std::string& in_phy_name, bool in_create);
 
     // Address management endpoint keyed on path
     void edit_endp_handler(std::shared_ptr<kis_net_beast_httpd_connection> con);

@@ -12,21 +12,14 @@
 
 #include "../capture_framework.h"
 #include "../config.h"
+#include "../device_open.h"
 #include "nrf_51822.h"
 
 #define BUFFER_SIZE 256
 
-#if defined(SYS_OPENBSD)
-#define MODEMDEVICE "/dev/cuaU0"
-#else
-#define MODEMDEVICE "/dev/ttyUSB0"
-#endif
-
 #ifndef CRTSCTS
 #define CRTSCTS 020000000000 /*should be defined but isn't with the C99*/
 #endif
-
-#define CHECK_BIT(var, pos) ((var) & (1 << (pos)))
 
 /* Unique instance data passed around by capframework */
 typedef struct {
@@ -89,6 +82,31 @@ int get_baud(int baud) {
         default:
             return -1;
     }
+}
+
+/* A decimal baudrate= value up to the highest rate get_baud() knows; signs,
+ * trailing junk and values that would wrap are -1; spaces around it are
+ * skipped */
+static int parse_baud(const char *str) {
+    char *end;
+    long v;
+
+    if (str == NULL)
+        return -1;
+
+    str += strspn(str, " \t\r\n");
+
+    if (str[0] < '0' || str[0] > '9')
+        return -1;
+
+    errno = 0;
+    v = strtol(str, &end, 10);
+    end += strspn(end, " \t\r\n");
+
+    if (errno != 0 || *end != '\0' || v <= 0 || v > 4000000)
+        return -1;
+
+    return (int) v;
 }
 
 bool ping_check(kis_capture_handler_t *caph) {
@@ -184,6 +202,10 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
     }
 
     interface = strndup(placeholder, placeholder_len);
+    if (interface == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
 
     /* Look for the interface type */
     if (strstr(interface, "nrf51822") != interface) {
@@ -192,8 +214,14 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
         return 0;
     }
 
+    free(interface);
+
     if ((placeholder_len = cf_find_flag(&placeholder, "device", definition)) > 0) {
         device = strndup(placeholder, placeholder_len);
+        if (device == NULL) {
+            snprintf(msg, STATUS_MAX, "Out of memory");
+            return -1;
+        }
     } else {
         snprintf(msg, STATUS_MAX, "Expected device= path to serial device in definition");
         return 0;
@@ -212,15 +240,29 @@ int probe_callback(kis_capture_handler_t *caph, uint32_t seqno,
         *uuid = strdup(errstr);
     }
 
-    /* TI CC 2540 supports 37-39 */
-    (*ret_interface)->channels = (char **) malloc(sizeof(char *) * 3);
+    free(device);
+
+    if (*uuid == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
+
+    /* TI CC 2540 supports 37-39; the framework frees the list after the probe,
+     * as far as channels_len */
+    if (((*ret_interface)->channels = (char **) calloc(3, sizeof(char *))) == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
+
     for (int i = 37; i < 40; i++) {
         char chstr[4];
         snprintf(chstr, 4, "%d", i);
-        (*ret_interface)->channels[i - 37] = strdup(chstr);
+        if (((*ret_interface)->channels[i - 37] = strdup(chstr)) == NULL) {
+            snprintf(msg, STATUS_MAX, "Out of memory");
+            return -1;
+        }
+        (*ret_interface)->channels_len++;
     }
-
-    (*ret_interface)->channels_len = 3;
 
     return 1;
 }
@@ -235,7 +277,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     char errstr[STATUS_MAX];
 
     char *localbaudratestr = NULL;
-    unsigned int *localbaudrate = NULL;
+    int localbaudrate;
+    int b;
 
     local_nrf_t *localnrf = (local_nrf_t *) caph->userdata;
 
@@ -244,7 +287,10 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         return -1;
     }
 
-    localnrf->interface = strndup(placeholder, placeholder_len);
+    if ((localnrf->interface = strndup(placeholder, placeholder_len)) == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
 
     if ((placeholder_len = cf_find_flag(&placeholder, "name", definition)) >
         0) {
@@ -253,9 +299,19 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         localnrf->name = strdup(localnrf->interface);
     }
 
+    if (localnrf->name == NULL) {
+        snprintf(msg, STATUS_MAX, "Out of memory");
+        return -1;
+    }
+
     if ((placeholder_len = cf_find_flag(&placeholder, "device", definition)) >
         0) {
         device = strndup(placeholder, placeholder_len);
+
+        if (device == NULL) {
+            snprintf(msg, STATUS_MAX, "%s out of memory", localnrf->name);
+            return -1;
+        }
     } else {
         snprintf(msg, STATUS_MAX,
             "%s expected device= path to serial device in definition",
@@ -267,18 +323,36 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     if ((placeholder_len = cf_find_flag(&placeholder, "baudrate", definition)) >
         0) {
         localbaudratestr = strndup(placeholder, placeholder_len);
-        localbaudrate = (unsigned int *) malloc(sizeof(unsigned int));
-        *localbaudrate = atoi(localbaudratestr);
-        free(localbaudratestr);
 
-        if (localbaudrate == NULL) {
+        if (localbaudratestr == NULL) {
             snprintf(msg, STATUS_MAX,
                 "nrf51822 could not parse baudrate= option provided in source "
                 "definition");
+            free(device);
             return -1;
         }
-        // better way of doing this?
-        localnrf->baudrate = get_baud(*localbaudrate);
+
+        localbaudrate = parse_baud(localbaudratestr);
+        free(localbaudratestr);
+
+        if (localbaudrate < 0) {
+            snprintf(msg, STATUS_MAX,
+                "nrf51822 invalid baudrate= value in source definition");
+            free(device);
+            return -1;
+        }
+
+        b = get_baud(localbaudrate);
+
+        if (b < 0) {
+            snprintf(msg, STATUS_MAX,
+                "nrf51822 unsupported baudrate=%d in source definition",
+                localbaudrate);
+            free(device);
+            return -1;
+        }
+
+        localnrf->baudrate = (speed_t) b;
     } else {
         localnrf->baudrate = D_BAUDRATE;
     }
@@ -298,14 +372,32 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
         *uuid = strdup(errstr);
     }
 
+    if (*uuid == NULL) {
+        snprintf(msg, STATUS_MAX, "%s out of memory", localnrf->name);
+        free(device);
+        return -1;
+    }
+
 	pthread_mutex_lock(&localnrf->serial_mutex);
 
-    /* open for r/w but no tty */
-    localnrf->fd = open(device, O_RDWR | O_NOCTTY);
+    localnrf->fd = cf_open_device(device, O_RDWR, CF_DEVICE_TTY, errstr, STATUS_MAX);
 
     if (localnrf->fd < 0) {
         snprintf(msg, STATUS_MAX, "%s failed to open serial device - %s",
-            localnrf->name, strerror(errno));
+            localnrf->name, errstr);
+        pthread_mutex_unlock(&(localnrf->serial_mutex));
+        free(device);
+        return -1;
+    }
+
+    free(device);
+
+    /* Root was needed only for the open */
+    if (cf_drop_to_real_ids() < 0) {
+        snprintf(msg, STATUS_MAX, "%s could not drop root privileges", localnrf->name);
+        close(localnrf->fd);
+        localnrf->fd = -1;
+        pthread_mutex_unlock(&(localnrf->serial_mutex));
         return -1;
     }
 
@@ -314,8 +406,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 
 	cfmakeraw(&localnrf->newtio);
 
-	cfsetispeed(&localnrf->newtio, B115200);
-	cfsetospeed(&localnrf->newtio, B115200);
+	cfsetispeed(&localnrf->newtio, localnrf->baudrate);
+	cfsetospeed(&localnrf->newtio, localnrf->baudrate);
 
 	localnrf->newtio.c_cflag |= (CLOCAL | CREAD | CS8);
 	localnrf->newtio.c_cflag &= ~(PARENB | PARODD | CSTOPB | CRTSCTS);
@@ -329,6 +421,8 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
 	if (tcsetattr(localnrf->fd, TCSANOW, &localnrf->newtio) < 0) {
 		snprintf(msg, STATUS_MAX, "%s tcsetattr failed - %s",
 				localnrf->name, strerror(errno));
+		close(localnrf->fd);
+		localnrf->fd = -1;
 		pthread_mutex_unlock(&(localnrf->serial_mutex));
 		return -1;
 	}
@@ -346,24 +440,71 @@ int open_callback(kis_capture_handler_t *caph, uint32_t seqno, char *definition,
     return 1;
 }
 
+/* Hand one decoded frame (sniffer header and payload) to the data source.  Returns
+ * false if the capture is shutting down. */
+static bool nrf_send_frame(kis_capture_handler_t *caph, uint8_t *frame, size_t frame_len) {
+    unsigned int hdr_len;
+    unsigned int pld_len;
+    int r;
+
+    if (frame_len < NRF_HEADER_LEN)
+        return true;
+
+    /* check the protocol version */
+    if (frame[NRF_PROTOVER_POS] == 0x01) {
+        hdr_len = frame[0];
+        pld_len = frame[1];
+    } else if (frame[NRF_PROTOVER_POS] == 0x02 || frame[NRF_PROTOVER_POS] == 0x03) {
+        hdr_len = NRF_HEADER_LEN;
+        pld_len = frame[0] | (frame[1] << 8);
+    } else {
+        return true;
+    }
+
+    /* check the packet_type from the header */
+    if (frame[NRF_ID_POS] != EVENT_PACKET_DATA &&
+            !(frame[NRF_PROTOVER_POS] == 0x03 && frame[NRF_ID_POS] == EVENT_PACKET_ADVERTISING))
+        return true;
+
+    /* the payload length has to match the decoded frame */
+    if (hdr_len < NRF_HEADER_LEN || pld_len == 0 || hdr_len + pld_len != frame_len)
+        return true;
+
+    while (1) {
+        struct timeval tv;
+
+        gettimeofday(&tv, NULL);
+
+        if ((r = cf_send_data(caph, NULL, 0,
+                        NULL, NULL, tv, 0,
+                        pld_len, pld_len, frame + hdr_len)) < 0) {
+            cf_send_error(caph, 0, "unable to send DATA frame");
+            cf_handler_spindown(caph);
+            return false;
+        } else if (r == 0) {
+            cf_handler_wait_ringbuffer(caph);
+            continue;
+        }
+
+        return true;
+    }
+}
+
 /* Run a standard glib mainloop inside the capture thread */
 void capture_thread(kis_capture_handler_t *caph) {
     local_nrf_t *localnrf = (local_nrf_t *) caph->userdata;
 
-    char errstr[STATUS_MAX];
     uint8_t buf[BUFFER_SIZE];
     int buf_rx_len = 0;
-    unsigned char pkt[BUFFER_SIZE-1];
-    memset(pkt, 0x00, sizeof(pkt));
 
-    int pkt_start = 0;
-    int hdr_len = 0;
-    int pkt_len = 0;
-    /* int pld_ctr = 0; */
-    int pkt_ctr = 0;
-    bool valid_pkt = false;
-
-    int r = 0;
+    /* The sniffer sends SLIP frames: SLIP_START, the frame with SLIP_START, SLIP_END and
+     * SLIP_ESC escaped as SLIP_ESC + byte + 1, SLIP_END.  A frame can span reads, and a
+     * read can hold several frames, so the decoder keeps its state across reads. */
+    uint8_t frame[NRF_MAX_FRAME];
+    size_t frame_len = 0;
+    bool in_frame = false;
+    bool escaped = false;
+    bool overflow = false;
 
     while (1) {
         if (atomic_load(&caph->spindown)) {
@@ -372,89 +513,62 @@ void capture_thread(kis_capture_handler_t *caph) {
             break;
         }
 
-        valid_pkt = false;
-		memset(buf, 0, sizeof(buf));
         buf_rx_len = nrf_receive_payload(caph, buf, BUFFER_SIZE);
 
         if (buf_rx_len < 0) {
-            cf_send_error(caph, 0, errstr);
+            cf_send_error(caph, 0, "nrf51822 device not responding");
             cf_handler_spindown(caph);
             break;
         }
 
-        if (buf_rx_len > 0 ) {
-	    if (buf[0] == SLIP_START && buf[buf_rx_len - 1] != SLIP_END) {
-		while(buf[buf_rx_len - 1] != SLIP_END && buf_rx_len < BUFFER_SIZE)
-		{
-		    int size_read = 0, size_to_read = BUFFER_SIZE - buf_rx_len;
-                    size_read = nrf_receive_payload(caph, &buf[buf_rx_len], size_to_read);
-		    buf_rx_len += size_read;
-		}
-	    }
-        }
+        for (int xp = 0; xp < buf_rx_len; xp++) {
+            uint8_t b = buf[xp];
 
-        /* multiple packets can be returned at the same time.
-         * I had tried passing it all to the data source, but
-         * that caused some issues. It was easier to break them
-         * apart here and send along to the data source.
-         */
-        /* do some parsing or validation */
-
-        if (buf[0] == SLIP_START && buf[buf_rx_len - 1] == SLIP_END) {
-            for (int xp = 0; xp < buf_rx_len; xp++) {
-                if ((buf[xp] == SLIP_START && xp == 0) ||
-                    (buf[xp] == SLIP_START && buf[xp - 1] == SLIP_END)) {
-                    pkt_start = xp;
-                    xp++;
-                    /* check the protocol version */
-                    if (buf[pkt_start + 3] == 0x01) {
-                        hdr_len = buf[pkt_start + 1];
-                        pkt_len = buf[pkt_start + 2];
-                    } else if (buf[pkt_start + 3] == 0x02 ||
-                        buf[pkt_start + 3] == 0x03) {
-                        hdr_len = 0x06;
-                        pkt_len = buf[pkt_start + 1];
-                    }
-                }
-
-                /* check the packet_type from the header */
-                if (buf[pkt_start + 6] == EVENT_PACKET_DATA ||
-                        (buf[pkt_start + 3] == 0x03 &&
-                         buf[pkt_start + 6] == EVENT_PACKET_ADVERTISING)) {
-                    valid_pkt = true;
-                    /* pld_ctr = 0; */
-                    pkt_ctr = 0;
-                    memset(pkt, 0x00, sizeof(pkt));
-
-                    for (int hctr = (pkt_start + 1 + hdr_len);
-                         hctr < (pkt_len + pkt_start + 1 + hdr_len); hctr++) {
-                        xp++;
-                        pkt[pkt_ctr] = buf[hctr];
-                        pkt_ctr++;
-                    }
-                }
-
-                /* send the packet along */
-                if (pkt_ctr > 0 && valid_pkt) {
-                    while (1) {
-                        struct timeval tv;
-
-                        gettimeofday(&tv, NULL);
-
-                        if ((r = cf_send_data(caph, NULL, 0,
-                                        NULL, NULL, tv, 0,
-                                        pkt_ctr, pkt_ctr, pkt)) < 0) {
-                            cf_send_error(caph, 0, "unable to send DATA frame");
-                            cf_handler_spindown(caph);
-                        } else if (r == 0) {
-                            cf_handler_wait_ringbuffer(caph);
-                            continue;
-                        } else {
-                            break;
-                        }
-                    }
-                }
+            if (b == SLIP_START) {
+                /* a start always begins a new frame, even inside a broken one */
+                in_frame = true;
+                escaped = false;
+                overflow = false;
+                frame_len = 0;
+                continue;
             }
+
+            if (!in_frame)
+                continue;
+
+            if (b == SLIP_END) {
+                in_frame = false;
+
+                /* stop at a failed send; the loop sees the spindown */
+                if (!escaped && !overflow && !nrf_send_frame(caph, frame, frame_len))
+                    break;
+
+                continue;
+            }
+
+            if (escaped) {
+                escaped = false;
+
+                if (b == SLIP_ESC_START) {
+                    b = SLIP_START;
+                } else if (b == SLIP_ESC_END) {
+                    b = SLIP_END;
+                } else if (b == SLIP_ESC_ESC) {
+                    b = SLIP_ESC;
+                } else {
+                    /* invalid escape; drop the frame */
+                    in_frame = false;
+                    continue;
+                }
+            } else if (b == SLIP_ESC) {
+                escaped = true;
+                continue;
+            }
+
+            if (frame_len < sizeof(frame))
+                frame[frame_len++] = b;
+            else
+                overflow = true;
         }
     }
     cf_handler_spindown(caph);
@@ -514,6 +628,12 @@ int main(int argc, char *argv[]) {
 
     /* Strip our privs */
     cf_drop_most_caps(caph);
+
+    /* So the capture threads lose their capabilities too when the open drops root */
+    if (cf_clear_keepcaps() < 0) {
+        fprintf(stderr, "FATAL: could not clear keep-caps: %s\n", strerror(errno));
+        return -1;
+    }
 
     cf_handler_loop(caph);
 

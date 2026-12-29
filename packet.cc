@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "globalregistry.h"
@@ -40,11 +41,15 @@
 kis_packet::kis_packet() {
     packet_no = 0;
     arrival_no = 0;
+    arrival_us = 0;
 	error = 0;
     crc_ok = 0;
     checksum_valid = false;
 	filtered = 0;
     duplicate = 0;
+    dedupe_exempt = false;
+    chanswitch = false;
+    dedupe_source = nullptr;
     hash = 0;
     hash_frame = std::string_view();
 
@@ -62,25 +67,28 @@ kis_packet::kis_packet() {
     signal_info.reset();
 }
 
-kis_packet::~kis_packet() {
-    try {
-        mutex.unlock();
-    } catch (...) { }
-}
+// The packet lock is only held by scoped guards that keep the packet alive, so it's never
+// held here; unlocking a mutex we don't own is undefined
+kis_packet::~kis_packet() = default;
 
 void kis_packet::reset() {
     assignment_id = 0;
     packet_no = 0;
     arrival_no = 0;
+    arrival_us = 0;
     error = 0;
     crc_ok = false;
     checksum_valid = false;
     filtered = 0;
     duplicate = 0;
+    dedupe_exempt = false;
+    chanswitch = false;
 
     common_info.reset();
 
     original.reset();
+    dedupe_sources.clear();
+    dedupe_source = nullptr;
 
     suppress_gps = false;
     gps_info.reset();
@@ -102,6 +110,9 @@ void kis_packet::reset() {
         content_vec[x].reset();
 
     tag_map.clear();
+
+    // Dedupe locks packets newest first; this object's next packet is a new one in that order
+    mutex.recycled();
 }
 
    
@@ -113,12 +124,20 @@ void kis_packet::insert(const unsigned int index, std::shared_ptr<packet_compone
         throw std::runtime_error(e);
     }
 
-	content_vec[index] = data;
-
-    if (original != nullptr) {
-        kis_lock_guard<kis_mutex> lg(original->mutex);
-        original->insert(index, data);
+    if (original == nullptr) {
+        content_vec[index] = std::move(data);
+        return;
     }
+
+    content_vec[index] = data;
+
+    // The original's chain is done (dedupe waited for it) and its other duplicates may be
+    // inserting too; an original is never a duplicate, so there's no further original.
+    // The replaced component is released after the leaf lock.
+    std::shared_ptr<packet_component> replaced;
+
+    std::lock_guard<std::mutex> lk(original->content_mutex);
+    replaced = std::exchange(original->content_vec[index], std::move(data));
 }
 
 void kis_packet::erase(const unsigned int index) {

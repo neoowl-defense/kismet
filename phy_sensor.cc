@@ -27,6 +27,8 @@
 #include "manuf.h"
 #include "messagebus.h"
 #include "phy_meter.h"
+#include "rtl433_json.h"
+#include "rtl433_signal.h"
 
 kis_sensor_phy::kis_sensor_phy(int in_phyid) :
     kis_phy_handler(in_phyid) {
@@ -39,6 +41,7 @@ kis_sensor_phy::kis_sensor_phy(int in_phyid) :
         Globalreg::fetch_mandatory_global_as<entry_tracker>();
     devicetracker = 
         Globalreg::fetch_mandatory_global_as<device_tracker>();
+    devicetracker->get_cached_display_type("RF Sensor", "Sensor");
 
     pack_comp_json =
         packetchain->register_packet_component("JSON");
@@ -106,7 +109,7 @@ kis_sensor_phy::kis_sensor_phy(int in_phyid) :
 	packetchain->register_handler(&packet_handler, this, CHAINPOS_CLASSIFIER, -100);
 
     track_last_record = 
-        Globalreg::globalreg->kismet_config->fetch_opt_bool("rtl433_track_last", false);
+        Globalreg::globalreg->kismet_config->fetch_opt_bool("rtl433.track_last", false);
 }
 
 kis_sensor_phy::~kis_sensor_phy() {
@@ -142,8 +145,8 @@ mac_addr kis_sensor_phy::json_to_mac(nlohmann::json json) {
     bool set_model = false;
 
     auto idmem = json["id"];
-    if (idmem.is_number()) {
-        *model = kis_hton16((uint16_t) idmem.get<unsigned int>());
+    if (auto id = rtl433_json::id_bits(idmem)) {
+        *model = kis_hton16(*id);
         set_model = true;
     } else if (idmem.is_string()) {
         smodel = munge_to_printable(idmem.get<std::string>());
@@ -161,9 +164,8 @@ mac_addr kis_sensor_phy::json_to_mac(nlohmann::json json) {
     }
 
     if (!set_model && !json["device"].is_null()) {
-        auto d = json["device"];
-        if (d.is_number()) {
-            *model = kis_hton16((uint16_t) d.get<unsigned int>());
+        if (auto d = rtl433_json::id_bits(json["device"])) {
+            *model = kis_hton16(*d);
             set_model = true;
         }
     }
@@ -198,24 +200,16 @@ bool kis_sensor_phy::json_to_rtl(nlohmann::json json, std::shared_ptr<kis_packet
     auto channel_j = json["channel"];
 
     if (channel_j.is_string())
-        packet->common_info.channel = munge_to_printable(channel_j);
-    else if (channel_j.is_number()) 
-        packet->common_info.channel = fmt::format("{}", channel_j.get<int>());
+        packet->common_info.channel = rtl433_json::printable(channel_j);
+    else if (auto channel = rtl433_json::integer_text(channel_j); !channel.empty())
+        packet->common_info.channel = channel;
 
-    auto freq_j = json["freq"];
-
-    if (!freq_j.is_number())
-        freq_j = json["freq1"];
-
-    if (!freq_j.is_number())
-        freq_j = json["freq2"];
-
-    if (freq_j.is_number() && freq_j.get<double>() != 0) {
-        packet->common_info.freq_khz = freq_j.get<double>() * 1000;
-    }
+    packet->common_info.freq_khz = rtl433_json::freq_khz(json);
 
     packet->common_info.source = rtlmac;
     packet->common_info.transmitter = rtlmac;
+
+    rtl433_json::apply_levels(json, packet->signal_info, packet->common_info.freq_khz);
 
     std::shared_ptr<kis_tracked_device_base> basedev =
         devicetracker->update_common_device(rtlmac, this, packet,
@@ -225,26 +219,26 @@ bool kis_sensor_phy::json_to_rtl(nlohmann::json json, std::shared_ptr<kis_packet
     kis_lock_guard<kis_mutex> lk(devicetracker->get_devicelist_mutex(), "sensor_json_to_rtl");
 
     std::string dn = "Sensor";
+    const auto id_text = rtl433_json::integer_text(json["id"]);
 
     if (json["model"].is_string()) {
         if (json["id"].is_string()) {
-            dn = fmt::format("{}-{}", munge_to_printable(json["model"]), 
-                    munge_to_printable(json["id"]));
-        } else if (json["id"].is_number()) {
-            dn = fmt::format("{}-{}", munge_to_printable(json["model"]), 
-                    json["id"].get<unsigned int>());
+            dn = fmt::format("{}-{}", rtl433_json::printable(json["model"]),
+                    rtl433_json::printable(json["id"]));
+        } else if (!id_text.empty()) {
+            dn = fmt::format("{}-{}", rtl433_json::printable(json["model"]), id_text);
         } else {
-            dn = munge_to_printable(json["model"]);
+            dn = rtl433_json::printable(json["model"]);
         }
     } else if (json["id"].is_string()) {
-        dn = munge_to_printable(json["id"]);
-    } else if (json["id"].is_number()) {
-        dn = fmt::format("{}", json["id"].get<unsigned int>());
+        dn = rtl433_json::printable(json["id"]);
+    } else if (!id_text.empty()) {
+        dn = id_text;
     }
 
     basedev->set_manuf(sensor_manuf);
 
-    basedev->set_tracker_type_string(devicetracker->get_cached_devicetype("Sensor"));
+    basedev->set_display_type({});
     basedev->set_devicename(dn);
 
     auto rtlholder = basedev->get_sub_as<tracker_element_map>(sensor_holder_id);
@@ -266,31 +260,14 @@ bool kis_sensor_phy::json_to_rtl(nlohmann::json json, std::shared_ptr<kis_packet
 
         commondev->set_model(dn);
 
-        bool set_id = false;
-        auto id_j = json["id"];
+        auto rtlid_j = rtl433_json::rtlid_field(json);
 
-        if (id_j.is_number())
-            commondev->set_rtlid(fmt::format("{}", id_j.get<int>()));
-        else if (id_j.is_string()) {
-            commondev->set_rtlid(munge_to_printable(id_j));
-            set_id = true;
-        }
-
-        if (!set_id) {
-            auto device_j = json["device"];
-
-            if (device_j.is_number())
-                commondev->set_rtlid(fmt::format("{}", device_j.get<int>()));
-            else if (device_j.is_string()) {
-                commondev->set_rtlid(munge_to_printable(device_j));
-                set_id = true;
-            }
-
-        }
-
-        if (!set_id) {
+        if (rtlid_j == nullptr)
             commondev->set_rtlid("");
-        }
+        else if (rtlid_j->is_string())
+            commondev->set_rtlid(rtl433_json::printable(rtlid_j->get_ref<const std::string&>()));
+        else
+            commondev->set_rtlid(rtl433_json::integer_text(*rtlid_j));
 
         commondev->set_subchannel("0");
     }
@@ -302,9 +279,9 @@ bool kis_sensor_phy::json_to_rtl(nlohmann::json json, std::shared_ptr<kis_packet
 
 
     if (channel_j.is_number())
-        commondev->set_subchannel(fmt::format("{}", channel_j.get<int>()));
+        commondev->set_subchannel(rtl433_json::integer_text(channel_j));
     else if (channel_j.is_string())
-        commondev->set_subchannel(munge_to_printable(channel_j));
+        commondev->set_subchannel(rtl433_json::printable(channel_j));
     
 
     auto battery_j = json["battery"];
@@ -320,24 +297,14 @@ bool kis_sensor_phy::json_to_rtl(nlohmann::json json, std::shared_ptr<kis_packet
         commondev->set_battery(fmt::format("{}", battery_j.get<bool>()));
     }
 
-    auto rssi_j = json["rssi"];
-    if (rssi_j.is_number())
-        commondev->set_rssi(fmt::format("{}", rssi_j.get<int>()));
-    else if (rssi_j.is_string())
-        commondev->set_rssi(munge_to_printable(rssi_j));
+    if (auto t = rtl433_json::level_text(json, "rssi", rtl433_json::level_min_dbfs, rtl433_json::level_max_dbfs))
+        commondev->set_rssi(munge_to_printable(*t));
 
-    auto snr_j = json["snr"];
-    if (snr_j.is_number())
-        commondev->set_snr(fmt::format("{}", snr_j.get<int>()));
-    else if (snr_j.is_string())
-        commondev->set_snr(munge_to_printable(snr_j));
+    if (auto t = rtl433_json::level_text(json, "snr", rtl433_json::snr_min_db, rtl433_json::snr_max_db))
+        commondev->set_snr(munge_to_printable(*t));
 
-
-    auto noise_j = json["noise"];
-    if (noise_j.is_number())
-        commondev->set_noise(fmt::format("{}", noise_j.get<int>()));
-    else if (noise_j.is_string())
-        commondev->set_noise(munge_to_printable(noise_j));
+    if (auto t = rtl433_json::level_text(json, "noise", rtl433_json::level_min_dbfs, rtl433_json::level_max_dbfs))
+        commondev->set_noise(munge_to_printable(*t));
 
     if (is_thermometer(json))
         add_thermometer(json, rtlholder);
@@ -364,13 +331,13 @@ bool kis_sensor_phy::json_to_rtl(nlohmann::json json, std::shared_ptr<kis_packet
         add_aqi(json, rtlholder);
 
     if (newrtl && commondev != NULL) {
-        std::string info = "Detected new RF sensor device '" + commondev->get_model() + "'";
+        auto info = censor::format("Detected new RF sensor device '{}'", commondev->get_model());
 
         if (commondev->get_rtlid() != "") 
-            info += " ID " + commondev->get_rtlid();
+            info = censor::format("{} ID {}", info, censor::ident(commondev->get_rtlid()));
 
         if (commondev->get_subchannel() != "0")
-            info += " Channel " + commondev->get_subchannel();
+            info = censor::format("{} Channel {}", info, commondev->get_subchannel());
 
         _MSG(info, MSGFLAG_INFO);
     }
@@ -851,7 +818,8 @@ int kis_sensor_phy::packet_handler(CHAINCALL_PARMS) {
     if (json == NULL)
         return 0;
 
-    if (json->type != "RTL433")
+    // Live rtl_433 data is RTL433; a kismetdb replay has it under the type it was logged with
+    if (json->type != "RTL433" && json->type != "sensor")
         return 0;
 
     std::stringstream ss(json->json_string);
