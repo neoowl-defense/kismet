@@ -16,9 +16,9 @@ if [ -n "$KEEP" ]; then echo "work dir: $WORK"; else trap 'rm -rf "$WORK"' EXIT;
 LOGIN=headerstest:headerstest   # the test Kismet's web login, local only
 
 python3 -I "$HERE/frames.py" write "$WORK/test.pcap" || exit 1
-SETTING=$(grep '^hidedata=' "$HERE/../../neoowl/kismet_site.conf")
+SETTING=$(grep '^dot11.hide_data=' "$HERE/../../neoowl/kismet_site.conf")
 
-# replay <name> <port> <cut|whole> <hidedata line>
+# replay <name> <port> <cut|whole> <dot11.hide_data line>
 replay() {
     local dir="$WORK/$1" url="http://127.0.0.1:$2" pid up=0
     mkdir -p "$dir/home" "$dir/ring" "$dir/captures"
@@ -46,7 +46,7 @@ replay() {
 
 fail=0
 replay hub "$PORT" cut "$SETTING" > "$WORK/hub.out" 2>&1 & hub=$!
-replay without-setting "$((PORT + 1))" whole "hidedata=false" > "$WORK/without.out" 2>&1 & without=$!
+replay without-setting "$((PORT + 1))" whole "dot11.hide_data=false" > "$WORK/without.out" 2>&1 & without=$!
 wait $hub || fail=1
 wait $without || fail=1
 cat "$WORK/hub.out" "$WORK/without.out"

@@ -1,4 +1,4 @@
-Checks that a hub keeps no contents of anyone's Wi-Fi traffic (`hidedata=true` in
+Checks that a hub keeps no contents of anyone's Wi-Fi traffic (`dot11.hide_data=true` in
 `neoowl/kismet_site.conf`): data frames in the per-BSSID stream and in evidence snapshots end
 after their 802.11 header, while beacons and disconnects stay whole.
 
