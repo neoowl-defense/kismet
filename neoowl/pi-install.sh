@@ -63,7 +63,8 @@ if ! getent group kismet >/dev/null; then
     log "recreated the kismet group and reinstalled the capture helpers"
 fi
 id -nG "$RUN_USER" | tr ' ' '\n' | grep -qx kismet || { usermod -aG kismet "$RUN_USER"; log "added $RUN_USER to the kismet group"; }
-install -d -o "$RUN_USER" -g "$RUN_USER" -m 755 /var/lib/kismet /var/lib/kismet/ring /var/lib/kismet/captures
+# Only the runtime user reads what was captured from the air
+install -d -o "$RUN_USER" -g "$RUN_USER" -m 700 /var/lib/kismet /var/lib/kismet/ring /var/lib/kismet/captures
 
 # 5. leftovers
 for f in "$PREFIX"/bin/kismet.prev-* "$PREFIX"/bin/kismet.vanilla-* "$PREFIX"/etc/kismet_site.conf.bak*; do
