@@ -370,6 +370,7 @@ public:
             __ImportField(llc_packets, p);
             __ImportField(error_packets, p);
             __ImportField(data_packets, p);
+            __ImportField(tx_data_packets, p);
             __ImportField(crypt_packets, p);
             __ImportField(filter_packets, p);
 
@@ -381,6 +382,7 @@ public:
 
             __ImportId(packets_tx_rrd_id, p);
             __ImportId(packets_rx_rrd_id, p);
+            __ImportId(tx_data_rrd_id, p);
 
             __ImportField(channel, p);
             __ImportField(frequency, p);
@@ -680,6 +682,9 @@ public:
     __Proxy(data_packets, uint64_t, uint64_t, uint64_t, data_packets);
     __ProxyIncDec(data_packets, uint64_t, uint64_t, data_packets);
 
+    __Proxy(tx_data_packets, uint64_t, uint64_t, uint64_t, tx_data_packets);
+    __ProxyIncDec(tx_data_packets, uint64_t, uint64_t, tx_data_packets);
+
     __Proxy(crypt_packets, uint64_t, uint64_t, uint64_t, crypt_packets);
     __ProxyIncDec(crypt_packets, uint64_t, uint64_t, crypt_packets);
 
@@ -693,6 +698,7 @@ public:
     __ProxyFullyDynamicTrackable(packets_rrd, kis_tracked_rrd<>, packets_rrd_id);
     __ProxyFullyDynamicTrackable(tx_packets_rrd, kis_tracked_rrd<>, packets_tx_rrd_id);
     __ProxyFullyDynamicTrackable(rx_packets_rrd, kis_tracked_rrd<>, packets_rx_rrd_id);
+    __ProxyFullyDynamicTrackable(tx_data_rrd, kis_tracked_rrd<>, tx_data_rrd_id);
 
     __ProxyFullyDynamicTrackable(location, kis_tracked_location, location_id);
     __ProxyFullyDynamicTrackable(data_rrd, rrdt, data_rrd_id);
@@ -951,6 +957,7 @@ protected:
     std::shared_ptr<tracker_element_uint64> llc_packets;
     std::shared_ptr<tracker_element_uint64> error_packets;
     std::shared_ptr<tracker_element_uint64> data_packets;
+    std::shared_ptr<tracker_element_uint64> tx_data_packets;
     std::shared_ptr<tracker_element_uint64> crypt_packets;
     std::shared_ptr<tracker_element_uint64> filter_packets;
 
@@ -962,6 +969,7 @@ protected:
 
     uint16_t packets_rx_rrd_id;
     uint16_t packets_tx_rrd_id;
+    uint16_t tx_data_rrd_id;
 
 	// Channel and frequency as per PHY type
     std::shared_ptr<tracker_element_string> channel;

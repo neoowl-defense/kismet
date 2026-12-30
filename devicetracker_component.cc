@@ -508,6 +508,7 @@ void kis_tracked_device_base::register_fields() {
     register_field("kismet.device.base.packets.llc", "observed protocol control packets", &llc_packets);
     register_field("kismet.device.base.packets.error", "corrupt/error packets", &error_packets);
     register_field("kismet.device.base.packets.data", "data packets", &data_packets);
+    register_field("kismet.device.base.packets.tx_data", "data packets the device transmitted itself", &tx_data_packets);
     register_field("kismet.device.base.packets.crypt", "data packets using encryption", &crypt_packets);
     register_field("kismet.device.base.packets.filtered", "packets dropped by filter", &filter_packets);
     register_field("kismet.device.base.datasize", "transmitted data in bytes", &datasize);
@@ -520,6 +521,8 @@ void kis_tracked_device_base::register_fields() {
         register_dynamic_field<kis_tracked_rrd<>>("kismet.device.base.rx_packets.rrd", "received packet rate rrd");
     packets_tx_rrd_id =
         register_dynamic_field<kis_tracked_rrd<>>("kismet.device.base.tx_packets.rrd", "transmitted packet rate rrd");
+    tx_data_rrd_id =
+        register_dynamic_field<kis_tracked_rrd<>>("kismet.device.base.tx_data.rrd", "rate rrd of the data packets the device transmitted itself");
 
     signal_data_id =
         register_dynamic_field("kismet.device.base.signal", "signal data", &signal_data);
