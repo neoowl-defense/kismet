@@ -1,5 +1,5 @@
 /* Shared sequence counter detection (phy_80211_seqstream.h) under arbitrary beacons: each
- * 6-byte record is one beacon (BSSID index, sequence number, time step, frequency, whether a
+ * 6-byte record is one beacon (BSSID index, sequence number, time step, frequency, clock, whether a
  * raised alert failed and which reported BSSIDs' devices took the id).  After every frame the
  * streams are consistent: 2 to max_members
  * members, unique non-zero ids up to max_stream_id (also across their wrap), members unique
@@ -77,7 +77,12 @@ static void run(const uint8_t *data, size_t size) {
         us = capture_us((us + step) / 1'000'000, (us + step) % 1'000'000);
         const uint32_t freq = static_cast<uint32_t>(p[4] & 0x03) * 5000 + 2'412'000;
 
-        auto r = t.observe(mac, seq, us, freq);
+        /* No timestamp, one of a few clocks, or anything */
+        const uint64_t tsf = (p[5] & 0x30) == 0 ? 0 :
+            (p[5] & 0x30) == 0x30 ? ~static_cast<uint64_t>(0) / (p[1] + 1U) :
+            static_cast<uint64_t>(us) - (p[5] >> 6) * 3'600'000'000ULL;
+
+        auto r = t.observe(mac, seq, us, freq, tsf);
         if (r) {
             if (r->macs.size() > max_members)
                 abort();

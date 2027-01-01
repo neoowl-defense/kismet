@@ -136,6 +136,24 @@ constexpr uint32_t freq_key(double khz) {
     return khz >= 1 && khz < 100'000'000 ? static_cast<uint32_t>(khz) : 0;
 }
 
+// Separate access points whose counters drift past the same numbers interleave like a pool for
+// a while, so the members' clocks are compared too (the beacons' TSF timestamps).  Each real
+// access point counts from its own start, while BSSIDs beaconed by one radio share its clock.
+// A BSSID on a steady clock counts with those on the same clock only; one without (no
+// timestamp, a made-up or constant one) says nothing and counts with any of them.  A tool which
+// gives every network its own steady clock isn't found by its counter.
+//
+// The clock is steady while it advances with the capture time, to clock_slack_us (capture
+// jitter; drift adds microseconds), over at least clock_min_gap_us, which a constant timestamp
+// can't.  Each such beacon scores one and each other takes one.
+inline constexpr int64_t clock_slack_us = 20'000;
+inline constexpr int64_t clock_min_gap_us = 3 * clock_slack_us;
+inline constexpr uint8_t clock_steady_score = 3;
+inline constexpr uint8_t clock_max_score = 6;
+// Steady clocks this close are one: the networks of one radio differ by less, two access
+// points started independently by far more
+inline constexpr int64_t clock_same_us = 200'000;
+
 inline constexpr uint8_t no_member = 0xff;
 
 struct member {
@@ -143,6 +161,11 @@ struct member {
     int64_t last_us = 0;
     uint16_t last_seq = 0;
     uint8_t hits = 0;
+    // Capture time less the beacon's timestamp, which stays put for a real clock; the capture
+    // time it was taken at, 0 for never; and how steady it has been (clock_steady_score)
+    int64_t clock = 0;
+    int64_t clock_us = 0;
+    uint8_t clock_score = 0;
     // Its device took the stream's id from a report (tracker::carried), so it's remembered
     // with it when it leaves
     bool marked = false;
@@ -176,7 +199,7 @@ struct stream {
 // The caller passes back the BSSIDs whose devices took stream_id (tracker::carried).
 struct report {
     uint64_t stream_id = 0;
-    // Qualified members of the stream
+    // Qualified members of the stream which can be one radio, by their clocks
     unsigned int bssids = 0;
     bool alert = false;
     // With an alert, every qualified member; otherwise the one which just qualified
@@ -195,9 +218,9 @@ public:
         formers_(max_former) { }
 
     // A broadcast beacon from BSSID mac (longmac, non-zero) with sequence number seq at
-    // capture time us (capture_us), received on freq (freq_key).  A BSSID is a member of at
-    // most one stream per frequency.
-    std::optional<report> observe(uint64_t mac, uint16_t seq, int64_t us, uint32_t freq) {
+    // capture time us (capture_us), received on freq (freq_key), with the beacon's timestamp
+    // tsf, 0 when unknown.  A BSSID is a member of at most one stream per frequency.
+    std::optional<report> observe(uint64_t mac, uint16_t seq, int64_t us, uint32_t freq, uint64_t tsf = 0) {
         seq &= seq_mod - 1;
 
         if (mac == 0)
@@ -231,6 +254,7 @@ public:
                 case placement::recorded:
                 case placement::resynced:
                     placed = true;
+                    follow_clock(s.members[mi], us, tsf);
                     r = after_frame(s, mi, hit, us, p == placement::resynced);
                     break;
                 case placement::left:
@@ -520,6 +544,89 @@ private:
         return placement::recorded;
     }
 
+    static bool steady(const member& m) {
+        return m.clock_score >= clock_steady_score;
+    }
+
+    static void follow_clock(member& m, int64_t us, uint64_t tsf) {
+        if (tsf == 0) {
+            if (m.clock_score > 0)
+                m.clock_score--;
+            return;
+        }
+
+        // The timestamp is anything a sender likes: unsigned arithmetic can't overflow
+        const auto clock = static_cast<int64_t>(static_cast<uint64_t>(us) - tsf);
+
+        if (m.clock_us != 0) {
+            // Too close, in or out of order: can't tell a clock from a constant
+            if (abs_diff(us, m.clock_us) < clock_min_gap_us)
+                return;
+
+            if (clock_distance(clock, m.clock) <= static_cast<uint64_t>(clock_slack_us)) {
+                if (m.clock_score < clock_max_score)
+                    m.clock_score++;
+            } else if (m.clock_score > 0) {
+                m.clock_score--;
+            }
+        }
+
+        m.clock = clock;
+        m.clock_us = us;
+    }
+
+    static uint64_t clock_distance(int64_t a, int64_t b) {
+        const auto d = static_cast<uint64_t>(a) - static_cast<uint64_t>(b);
+        return std::min(d, 0 - d);
+    }
+
+    // The qualified members which can be one radio, as a bit per member: those on the clock
+    // most of them share, and those without a steady one
+    static uint64_t one_radio(const stream& s) {
+        static_assert(max_members <= 64);
+        uint64_t unsteady = 0, best = 0;
+        unsigned int best_n = 0;
+
+        for (uint8_t a = 0; a < s.count; a++) {
+            const auto& m = s.members[a];
+
+            if (m.hits < min_member_hits)
+                continue;
+
+            if (!steady(m)) {
+                unsteady |= 1ULL << a;
+                continue;
+            }
+
+            uint64_t same = 0;
+            unsigned int n = 0;
+
+            for (uint8_t b = 0; b < s.count; b++) {
+                const auto& o = s.members[b];
+
+                if (o.hits >= min_member_hits && steady(o) &&
+                        clock_distance(m.clock, o.clock) <= static_cast<uint64_t>(clock_same_us)) {
+                    same |= 1ULL << b;
+                    n++;
+                }
+            }
+
+            if (n > best_n) {
+                best = same;
+                best_n = n;
+            }
+        }
+
+        return best | unsteady;
+    }
+
+    static unsigned int count_bits(uint64_t v) {
+        unsigned int n = 0;
+        for (; v != 0; v &= v - 1)
+            n++;
+        return n;
+    }
+
     static uint8_t add_member(stream& s, uint64_t mac) {
         const auto mi = s.count++;
         s.members[mi] = member{};
@@ -601,20 +708,32 @@ private:
             if (!just_qualified)
                 return std::nullopt;
 
-            return report{s.id, s.qualified, false, {mac}};
+            const auto radio = one_radio(s);
+
+            // Another access point whose counter passes the pool's
+            if ((radio & (1ULL << mi)) == 0)
+                return std::nullopt;
+
+            return report{s.id, count_bits(radio), false, {mac}};
         }
 
         if (s.qualified < min_bssids_ || us < s.retry_us)
             return std::nullopt;
 
+        const auto radio = one_radio(s);
+        const auto bssids = count_bits(radio);
+
+        if (bssids < min_bssids_)
+            return std::nullopt;
+
         s.alerted = true;
         s.retry_us = us + alert_retry_us;
 
-        report r{0, s.qualified, true, {}};
-        r.macs.reserve(s.qualified);
+        report r{0, bssids, true, {}};
+        r.macs.reserve(bssids);
 
         for (uint8_t m = 0; m < s.count; m++)
-            if (s.members[m].hits >= min_member_hits)
+            if ((radio & (1ULL << m)) != 0)
                 r.macs.push_back(s.members[m].mac);
 
         if (!s.reported)

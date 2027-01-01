@@ -63,6 +63,7 @@ struct frame {
     uint16_t seq;
     int64_t us;
     uint32_t freq = CH6;
+    uint64_t tsf = 0;
 };
 
 struct outcome {
@@ -118,7 +119,7 @@ static outcome feed(tracker& t, std::vector<frame> frames, bool sort = true, boo
 
     for (size_t i = 0; i < frames.size(); i++) {
         const auto& f = frames[i];
-        auto r = t.observe(f.mac, f.seq, f.us, f.freq);
+        auto r = t.observe(f.mac, f.seq, f.us, f.freq, f.tsf);
 
         if (r) {
             if (r->alert)
@@ -1017,6 +1018,110 @@ static void test_random_sweep() {
     }
 }
 
+// Frames of one radio, their timestamps from a clock started at start_us before T0
+static std::vector<frame> clocked(std::vector<frame> frames, int64_t start_us) {
+    for (auto& f : frames)
+        f.tsf = static_cast<uint64_t>(f.us - T0 + start_us);
+    return frames;
+}
+
+static constexpr int64_t HOUR = 3600LL * 1'000'000;
+
+// Three access points of four networks each, their counters running side by side: as seen on
+// 2027-01-01, when counters of different speeds passed each other
+static std::vector<frame> neighbours(int64_t up_a, int64_t up_b, int64_t up_c) {
+    std::vector<frame> out;
+    const int64_t up[] = {up_a, up_b, up_c};
+
+    for (unsigned int k = 0; k < 200; k++) {
+        for (unsigned int a = 0; a < 3; a++) {
+            std::vector<frame> burst;
+            for (unsigned int i = 0; i < 4; i++)
+                burst.push_back(frame{bss(0x400 + a * 16 + i),
+                        static_cast<uint16_t>((500 + k * 12 + a * 4 + i) & 0xfff),
+                        T0 + k * 100 * TU + a * 30 * MS + i * MS});
+            burst = clocked(burst, up[a]);
+            out.insert(out.end(), burst.begin(), burst.end());
+        }
+    }
+
+    return out;
+}
+
+static void test_separate_clocks_quiet() {
+    tracker t(default_min_bssids);
+    auto o = feed(t, neighbours(269 * HOUR, 2003 * HOUR, 590 * HOUR), true, true);
+    CHECK(o.alerts == 0);
+    CHECK(o.marked.empty());
+    // The counters alone do look like one radio
+    CHECK(max_qualified(t) >= default_min_bssids);
+
+    // The same frames from one radio's clock alert
+    tracker t2(default_min_bssids);
+    CHECK(feed(t2, neighbours(HOUR, HOUR, HOUR)).alerts == 1);
+
+    // and so they do without timestamps
+    auto blind = neighbours(HOUR, 2 * HOUR, 3 * HOUR);
+    for (auto& f : blind)
+        f.tsf = 0;
+    tracker t3(default_min_bssids);
+    CHECK(feed(t3, blind).alerts == 1);
+
+    // Two sensors reordering them, or a hopping one, don't change it
+    for (unsigned int seed = 1; seed <= 20; seed++) {
+        auto frames = neighbours(269 * HOUR, 2003 * HOUR, 590 * HOUR);
+        shuffle_blocks(frames, 6, seed);
+        tracker t4(default_min_bssids);
+        CHECK(feed(t4, frames, false).alerts == 0);
+    }
+}
+
+static void test_pool_clocks_fire() {
+    const auto frames = pool(0x100, 12, 40, 100, T0, 8 * MS);
+
+    // The radio fills in its own clock
+    tracker own(default_min_bssids);
+    auto o = feed(own, clocked(frames, 5 * HOUR), true, true);
+    CHECK(o.alerts == 1);
+    CHECK(o.marked.size() == 12);
+
+    // A constant timestamp, a random one, and one counting beacons
+    auto constant = frames, random = frames, counting = frames;
+    std::mt19937_64 rng(7);
+    uint64_t n = 1;
+    for (size_t i = 0; i < frames.size(); i++) {
+        constant[i].tsf = 0x1122334455ULL;
+        random[i].tsf = rng();
+        counting[i].tsf = n++;
+    }
+    for (const auto& f : {constant, random, counting}) {
+        tracker t(default_min_bssids);
+        CHECK(feed(t, f, true, true).alerts == 1);
+    }
+}
+
+// An access point whose counter runs with the pool's isn't named as part of it
+static void test_pool_beside_ap() {
+    auto frames = clocked(pool(0x100, 12, 60, 100, T0, 8 * MS, 2), HOUR);
+    std::vector<frame> ap;
+    for (size_t i = 6; i < frames.size(); i += 12) {
+        auto f = frames[i];
+        // The numbers the pool left unseen
+        f.seq = static_cast<uint16_t>((f.seq + 1) & 0xfff);
+        f.mac = bss(0x900);
+        f.us += MS;
+        f.tsf = static_cast<uint64_t>(f.us - T0 + 900 * HOUR);
+        ap.push_back(f);
+    }
+    frames.insert(frames.end(), ap.begin(), ap.end());
+
+    tracker t(default_min_bssids);
+    auto o = feed(t, frames, true, true);
+    CHECK(o.alerts == 1);
+    CHECK(o.marked.size() == 12);
+    CHECK(o.marked.count(bss(0x900)) == 0);
+}
+
 int main() {
     test_pool_fires();
     test_pool_under_threshold();
@@ -1046,6 +1151,9 @@ int main() {
     test_relearn_unknown_devices();
     test_carried_marks();
     test_random_sweep();
+    test_separate_clocks_quiet();
+    test_pool_clocks_fire();
+    test_pool_beside_ap();
 
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
