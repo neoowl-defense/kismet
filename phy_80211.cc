@@ -1330,7 +1330,7 @@ kis_80211_phy::kis_80211_phy(int in_phyid) :
 
     register_its();
 
-    // One radio beaconing as many BSSIDs, found by their shared sequence counter; about 225 KB
+    // One radio beaconing as many BSSIDs, found by their shared sequence counter; about 320 KB
     // when on
     if (karma_detect && Globalreg::globalreg->kismet_config->fetch_opt_bool("dot11.karma.seq_detect", true)) {
         // Stream ids start at random, so ids of different runs (kismetdb device records)
@@ -6283,7 +6283,7 @@ void kis_80211_phy::handle_seq_stream(const std::shared_ptr<kis_packet>& in_pack
     {
         kis_lock_guard<kis_mutex> lk(seqstream_mutex, "dot11 seqstream");
         r = seqstream->observe(dot11info->bssid_mac.longmac,
-                static_cast<uint16_t>(dot11info->sequence_number), us, freq);
+                static_cast<uint16_t>(dot11info->sequence_number), us, freq, dot11info->timestamp);
     }
 
     if (r)
